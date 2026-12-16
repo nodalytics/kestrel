@@ -37,19 +37,11 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   It cashes less often and finishes high more often (`kestrel/docs/design.md`, Connector files).
 - **The question:** should it be off by default, so a connector has to turn it on, or stay on?
 
-### 3. Editing connectors through the public host name
+## Notes, no decision needed
 
-- **Now:**
-  - Adding or removing a connector (`POST` and `DELETE /v1/connectors`) works only from the computer Kestrel runs on,
-    and never through a `--public-host` name, even with the access token.
-  - The reason is that a connector says where Kestrel connects and which `KESTREL_*` variables (API keys) it sends
-    there.
-  - `--connector-edits token` lifts the restriction for anyone holding the token. The lab deployment doesn't set it.
-- **The question:** should the lab's Kestrel accept connector edits through its public name? If not, connectors stay
-  added on the lab itself.
-
-## Ideas, no decision needed
-
+- **Connector edits through the public host are already on in Docker.** The image starts Kestrel with
+  `--connector-edits token` (`kestrel/Dockerfile`, since 0.5.7), so on the lab any device with the access token can
+  add or remove connectors. A bare `kestreld serve` still allows it only from its own computer.
 - **The lab GPU is idle.** The pro rule cycle settled on nm51-pro2, the pro family's champion
   (`research/results/rules/cycle_pro2.json`). Training again needs a new recipe or idea.
 - **nm17-pro is not shipped:** it passed 3 of 9 poker-sense checks, and 4 are needed
