@@ -156,3 +156,14 @@ jobs:
           /usr/bin/time -f "Rust %es" kestrel/rust/target/release/connectors_check --plan conn-plan.json \
             --dir "$PWD/conn-rust" --dump "$PWD/conn-rust/out.json"
           python3 kestrel/tools/compare_connectors.py "$PWD/conn-cpp" "$PWD/conn-rust"
+      - name: connector files and templates, the C++ (full build) against the Rust
+        run: |
+          sudo apt-get install -y -q libssl-dev > /dev/null
+          cmake -S kestrel -B build-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_QT=OFF > /dev/null
+          cmake --build build-full --target kestrel_connector_dump -j 4
+          python3 kestrel/tools/connector_cases.py kestrel/connectors cf-cases
+          mkdir -p cf-cpp cf-rust
+          export KESTREL_T=tv
+          build-full/kestrel_connector_dump --cases cf-cases --dir "$PWD/cf-cpp" --dump cf-cpp.json
+          kestrel/rust/target/release/connector_check --cases cf-cases --dir "$PWD/cf-rust" --dump cf-rust.json
+          python3 kestrel/tools/compare_connector_files.py cf-cpp.json cf-rust.json "$PWD/cf-cpp" "$PWD/cf-rust"

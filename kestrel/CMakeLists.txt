@@ -128,6 +128,8 @@ if(NOT KESTREL_CORE_ONLY)
     target_link_libraries(kestreld PRIVATE OpenMP::OpenMP_CXX)
   endif()
   list(APPEND KESTREL_BINARIES kestreld)
+  add_executable(kestrel_connector_dump tools/connector_dump.cpp)  # the Rust port's connector-file checks
+  target_link_libraries(kestrel_connector_dump PRIVATE kestrel_connectors)
   add_executable(kestrel_behaviour_check tools/behaviour_check.cpp)  # the collusion detector on synthetic tables
   target_link_libraries(kestrel_behaviour_check PRIVATE kestrel_connectors)
   add_test(NAME behaviour_check COMMAND kestrel_behaviour_check --hands 4000)

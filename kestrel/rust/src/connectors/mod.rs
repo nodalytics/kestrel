@@ -2,7 +2,9 @@
 
 pub mod behaviour;
 pub mod codec_acpc;
+pub mod connector;
 pub mod json_util;
 pub mod opponents;
 pub mod profile;
 pub mod store;
+pub mod yaml;

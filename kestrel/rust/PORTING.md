@@ -90,11 +90,20 @@ database row and the saved book.
 - One difference in the text, not the values: nlohmann writes an exponent with two digits (`e-07`), serde_json
   with one (`e-7`). Every reader parses the files, so it is left.
 
+- connector files (`connector.cpp`, `connector.rs`): loading and checking a file, the folder, installing and
+  removing one, and `render`. The YAML reader (`yaml.rs`) is yaml-rust2's event parser with yaml-cpp's rules for
+  scalars, numbers through the C library's strtoll and strtod as the C++ reads them.
+  - Checked on the shipped files and 319 others (`tools/connector_cases.py`): mutations that break each check, odd
+    scalars, JSON forms. Every spec, error, render and install step is identical
+    (`tools/compare_connector_files.py`), except the wording of the 3 syntax errors: each parser rejects the same
+    files in its own words.
+  - The transports are still to do.
+
 To do:
 
+- the transports: HTTP, a WebSocket, the patient wrapper (`connector.cpp`);
 - the server and its REST API (`server.cpp`);
 - sessions (`session.cpp`);
-- connector files (`connector.cpp`);
 - the gateway: WebSocket, TCP and MCP (`gateway.cpp`).
 
 ## 3. The programs (`tools/`, `app/`)

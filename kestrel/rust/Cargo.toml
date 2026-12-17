@@ -13,6 +13,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = "1.0.230"
 # float_roundtrip: decimals read to the nearest double, as the C++ (nlohmann) reads them
 serde_json = { version = "1", features = ["float_roundtrip"] }
+yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [profile.release]
 # the C++ is built at -O2/-O3 for the baseline CPU; no target-cpu here either, so the comparison is like for like
