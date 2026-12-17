@@ -9,6 +9,15 @@ Each part is checked against the C++ before it counts as ported:
 
 The order: the core, then the connectors, then the programs, then the tests, then deployment.
 
+The layout follows the C++. Each C++ folder is a module folder of the same name, and each C++ file is a module of the
+same name inside it:
+
+| C++ | Rust |
+| --- | --- |
+| `core/src/table.cpp` | `src/core/table.rs` |
+| `connectors/src/server.cpp` | `src/connectors/server.rs` |
+| `tools/selftest.cpp` | `src/bin/selftest.rs` (a program is a binary) |
+
 ## 1. The core (`core/`)
 
 | C++ | Rust | Status |
