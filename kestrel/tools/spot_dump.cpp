@@ -166,7 +166,7 @@ json make_spots(int want, int search_every) {
         json sp = out[k * 7];
         if (k == 0) sp["hole"][0] = "Xx";
         if (k == 1) sp["button"] = "nobody";
-        if (k == 2) sp["me"] = sp["players"][0]["id"].get<std::string>() == sp["me"] ? "p1" : "p0";
+        if (k == 2) sp["me"] = sp["players"][0]["id"].get<std::string>() == sp["me"].get<std::string>() ? "p1" : "p0";
         if (k == 3) sp["board"] = {"As", "As", "Kd"};
         if (k == 4) sp["actions"].push_back({{"player", "p0"}, {"kind", "dance"}});
         if (k == 5) sp["bb"] = 0;
