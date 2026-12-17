@@ -6,10 +6,10 @@
 
 use std::time::Instant;
 
-use kestrel_core::icm::{icm, icm_mw};
-use kestrel_core::net::{features, start_equity, strength, Net, TourneyCtx};
-use kestrel_core::play_rules::{apply_mined_rules, apply_play_rules, parse_mined_rules};
-use kestrel_core::table::{Menu, Table};
+use kestrel::core::icm::{icm, icm_mw};
+use kestrel::core::net::{features, start_equity, strength, Net, TourneyCtx};
+use kestrel::core::play_rules::{apply_mined_rules, apply_play_rules, parse_mined_rules};
+use kestrel::core::table::{Menu, Table};
 use serde_json::{json, Value};
 
 struct Check {

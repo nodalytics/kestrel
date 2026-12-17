@@ -13,13 +13,13 @@ The order: the core, then the connectors, then the programs, then the tests, the
 
 | C++ | Rust | Status |
 | --- | --- | --- |
-| `table.cpp`: the hand, legal moves, menus, payoffs | `src/table.rs` | ported |
-| `icm.cpp`: Malmuth-Harville, Malmuth-Weitzman, end stacks | `src/icm.rs` | ported |
+| `table.cpp`: the hand, legal moves, menus, payoffs | `src/core/table.rs` | ported |
+| `icm.cpp`: Malmuth-Harville, Malmuth-Weitzman, end stacks | `src/core/icm.rs` | ported |
 | `icm.cpp`: `field_icm` (sampled) | | to do. It uses the C++ library's random distributions, so it can only be matched statistically, as `kestrel_field_icm_check` does. |
-| `net.cpp`: features, strength, net.bin, the MLP forward pass, policy, start/end equity | `src/net.rs` | ported |
+| `net.cpp`: features, strength, net.bin, the MLP forward pass, policy, start/end equity | `src/core/net.rs` | ported |
 | `net.cpp`: the sets and attn architectures, the size head | | to do. No shipped model uses them, and there are no vectors to check them against yet. |
 | `net.cpp`: `forward_batch`, `embed_hidden`, `cosine` | | to do, with the search |
-| `play_rules.cpp`: purify, the three-way fold, the pro's set, the reads, mined rules | `src/play_rules.rs` | ported |
+| `play_rules.cpp`: purify, the three-way fold, the pro's set, the reads, mined rules | `src/core/play_rules.rs` | ported |
 | `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | | to do |
 | `ninemax_search.cpp`: search | | to do |
 | `buckets.cpp`: card buckets (hand-isomorphism, PokerHandEvaluator) | | to do |

@@ -2,7 +2,7 @@
 //! reads of over-shovers, calling stations and over-bluffers, and mined rules. A port of `core/src/play_rules.cpp`;
 //! the evidence for each rule is in its header (`play_rules.hpp`) and research/.
 
-use crate::table::{Table, BB};
+use crate::core::table::{Table, BB};
 
 pub const PURIFY: f64 = 0.05;
 

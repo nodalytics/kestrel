@@ -1,8 +1,8 @@
 [package]
-name = "kestrel-core"
+name = "kestrel"
 version = "0.1.0"
 edition = "2021"
-description = "Kestrel's core in Rust: the 9-max table, ICM, the network's inputs and forward pass, the play rules"
+description = "Kestrel, the poker advisor and bot, in Rust (the port of the C++ Kestrel; PORTING.md)"
 license = "MIT"
 publish = false
 

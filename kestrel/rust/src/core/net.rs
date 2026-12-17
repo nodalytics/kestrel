@@ -3,9 +3,9 @@
 //! every shipped model uses; a model with the sets or attn architecture, or a size head, is refused at load. The
 //! batched forward pass (`forward_batch`, for search) comes with the search port.
 
-use crate::icm::{end_stacks, icm};
-use crate::play_rules::{parse_mined_rules, MinedRule};
-use crate::table::{Rules, Table, BB, STACK};
+use crate::core::icm::{end_stacks, icm};
+use crate::core::play_rules::{parse_mined_rules, MinedRule};
+use crate::core::table::{Rules, Table, BB, STACK};
 
 #[derive(Clone, Debug, Default)]
 pub struct NetInfo {
@@ -477,7 +477,7 @@ impl Ln {
 }
 
 fn gelu(z: f32) -> f32 {
-    0.5f32 * z * (1.0f32 + crate::erff(z * std::f32::consts::FRAC_1_SQRT_2)) // the C++ 0.70710678118654752f
+    0.5f32 * z * (1.0f32 + super::erff(z * std::f32::consts::FRAC_1_SQRT_2)) // the C++ 0.70710678118654752f
 }
 
 pub struct Net {
