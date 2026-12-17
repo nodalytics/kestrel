@@ -97,15 +97,15 @@ pub fn evaluate(cards: &[u8]) -> u32 {
         return 323 + five_ranks()[top(fm, 5) as usize] as u32;
     }
     let (mut quads, mut trips, mut pairs, mut any) = (0u16, 0u16, 0u16, 0u16);
-    for r in 0..13 {
+    for (r, &n) in count.iter().enumerate() {
         let bit = 1u16 << r;
-        match count[r] {
+        match n {
             4 => quads |= bit,
             3 => trips |= bit,
             2 => pairs |= bit,
             _ => {}
         }
-        if count[r] > 0 {
+        if n > 0 {
             any |= bit;
         }
     }

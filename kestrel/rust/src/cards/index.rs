@@ -96,7 +96,6 @@ fn statics() -> &'static Static {
 pub struct HandIndexer {
     rounds: usize,
     cards_per_round: Vec<u8>,
-    configuration: Vec<Vec<[u32; SUITS]>>,
     configuration_to_offset: Vec<Vec<u64>>,
     configuration_to_equal: Vec<Vec<u32>>,
     permutation_to_configuration: Vec<Vec<u32>>,
@@ -300,7 +299,6 @@ impl HandIndexer {
         Some(HandIndexer {
             rounds,
             cards_per_round: cards_per_round.to_vec(),
-            configuration,
             configuration_to_offset,
             configuration_to_equal,
             permutation_to_configuration,
@@ -363,7 +361,7 @@ impl HandIndexer {
                 sm[i] = suit_multiplier_st[pi[i]];
             }
             let eq = &st.equal[equal_index];
-            let mut swap = |si: &mut [u64; SUITS], u: usize, v: usize| {
+            let swap = |si: &mut [u64; SUITS], u: usize, v: usize| {
                 if si[u] > si[v] {
                     si.swap(u, v);
                 }
