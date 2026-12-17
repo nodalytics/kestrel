@@ -87,6 +87,16 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - We could also write a faster evaluator of our own, with a perfect-hash table like PokerHandEvaluator's, checked the
     same way.
 
+- **A better random number generator.** For the port, `kestrel/rust/src/core/random.rs` copies the C++ standard
+  library's generators (mt19937_64 and libstdc++'s distributions), so field ICM matches the C++ exactly. Once the C++ is
+  retired, replace them:
+  - a cryptographically secure generator (CSPRNG), such as ChaCha20 (`rand_chacha`), for everything sampled: field ICM,
+    search's deals and practice tables. It can still be seeded, so results stay reproducible where they need to be.
+  - quantum or hardware entropy (a QRNG device or service, or the OS's hardware source) to seed it, or to deal practice
+    tables directly where unpredictability matters more than reproducibility.
+  - Check each change the way the port is checked: field ICM's values against the old generator's, within the sampling
+    error.
+
 ## Notes, no decision needed
 
 - **Connector edits through the public host are already on in Docker.** The image starts Kestrel with
