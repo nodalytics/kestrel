@@ -7,10 +7,24 @@
 //! rules (`play_rules.cpp`).
 
 pub mod buckets;
+pub mod headsup;
 pub mod icm;
 pub mod net;
+pub mod ninemax_search;
+pub mod ninemax_spot;
 pub mod play_rules;
+pub mod practice;
+pub mod random;
 pub mod table;
+
+/// The C library's log-gamma, the one the C++ `std::lgamma` calls (Rust's std has none).
+pub(crate) fn lgamma(x: f64) -> f64 {
+    extern "C" {
+        fn lgamma(x: f64) -> f64;
+    }
+    // SAFETY: lgamma reads only its argument (it also sets the C library's signgam, which nothing here reads)
+    unsafe { lgamma(x) }
+}
 
 /// The C library's single-precision error function, the one the C++ `std::erf(float)` calls (Rust's std has none).
 pub(crate) fn erff(x: f32) -> f32 {

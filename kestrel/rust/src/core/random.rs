@@ -1,0 +1,185 @@
+//! The C++ standard library's random numbers, as libstdc++ (GCC's, the Linux build's) makes them: mt19937_64 and the
+//! uniform, exponential, normal and Poisson distributions. `field_icm` samples with them, so with the same seed the
+//! Rust draws the same numbers as the Linux C++ and the two can be compared value by value. (Other standard libraries,
+//! macOS's libc++ and MSVC's, make different numbers from the same distributions; the engine itself is standard.)
+
+/// std::mt19937_64
+pub struct Mt64 {
+    mt: [u64; 312],
+    i: usize,
+}
+
+impl Mt64 {
+    pub fn new(seed: u64) -> Mt64 {
+        let mut mt = [0u64; 312];
+        mt[0] = seed;
+        for i in 1..312 {
+            mt[i] = 6364136223846793005u64
+                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 62))
+                .wrapping_add(i as u64);
+        }
+        Mt64 { mt, i: 312 }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        const UPPER: u64 = 0xffff_ffff_8000_0000;
+        const LOWER: u64 = 0x7fff_ffff;
+        const A: u64 = 0xb502_6f5a_a966_19e9;
+        if self.i >= 312 {
+            for k in 0..312 {
+                let y = (self.mt[k] & UPPER) | (self.mt[(k + 1) % 312] & LOWER);
+                self.mt[k] = self.mt[(k + 156) % 312] ^ (y >> 1) ^ if y & 1 != 0 { A } else { 0 };
+            }
+            self.i = 0;
+        }
+        let mut z = self.mt[self.i];
+        self.i += 1;
+        z ^= (z >> 29) & 0x5555_5555_5555_5555;
+        z ^= (z << 17) & 0x71d6_7fff_eda6_0000;
+        z ^= (z << 37) & 0xfff7_eee0_0000_0000;
+        z ^ (z >> 43)
+    }
+
+    /// std::generate_canonical<double, 53>: one 64-bit draw over 2^64, below 1
+    pub fn canonical(&mut self) -> f64 {
+        let r = self.next_u64() as f64 / 18_446_744_073_709_551_616.0;
+        if r >= 1.0 {
+            1.0 - f64::EPSILON / 2.0
+        } else {
+            r
+        }
+    }
+
+    /// std::uniform_real_distribution<double>(0, 1)
+    pub fn uniform(&mut self) -> f64 {
+        self.canonical()
+    }
+
+    /// std::exponential_distribution<double>(1)
+    pub fn exponential(&mut self) -> f64 {
+        -(1.0 - self.canonical()).ln()
+    }
+}
+
+/// std::normal_distribution<double>(0, 1): the polar method, keeping the second number of each pair
+#[derive(Default)]
+pub struct Normal {
+    saved: Option<f64>,
+}
+
+impl Normal {
+    pub fn sample(&mut self, g: &mut Mt64) -> f64 {
+        if let Some(s) = self.saved.take() {
+            return s;
+        }
+        let (mut x, mut y, mut r2);
+        loop {
+            x = 2.0 * g.canonical() - 1.0;
+            y = 2.0 * g.canonical() - 1.0;
+            r2 = x * x + y * y;
+            if !(r2 > 1.0 || r2 == 0.0) {
+                break;
+            }
+        }
+        let mult = (-2.0 * r2.ln() / r2).sqrt();
+        self.saved = Some(x * mult);
+        y * mult
+    }
+}
+
+/// a draw of std::poisson_distribution<long>(mean), made fresh (as field_icm makes one per draw)
+pub fn poisson(g: &mut Mt64, mean: f64) -> i64 {
+    if mean < 12.0 {
+        let thr = (-mean).exp();
+        let (mut x, mut prod) = (0i64, 1.0f64);
+        loop {
+            prod *= g.canonical();
+            x += 1;
+            if prod <= thr {
+                return x - 1;
+            }
+        }
+    }
+    // Devroye's rejection algorithm, step for step as libstdc++ has it
+    let m = mean.floor();
+    let lm_thr = mean.ln();
+    let lfm = super::lgamma(m + 1.0);
+    let sm = m.sqrt();
+    let pi_4 = std::f64::consts::FRAC_PI_4;
+    let dx = (2.0 * m * (32.0 * m / pi_4).ln()).sqrt();
+    let d = 6.0f64.max(m.min(dx)).round();
+    let cx = 2.0 * m + d;
+    let scx = (cx / 2.0).sqrt();
+    let one_cx = 1.0 / cx;
+    let c2b = (pi_4 * cx).sqrt() * one_cx.exp();
+    let cb = 2.0 * cx * (-d * one_cx * (1.0 + d / 2.0)).exp() / d;
+
+    let naf = (1.0 - f64::EPSILON) / 2.0;
+    let thr = i64::MAX as f64 + naf;
+    let spi_2 = 1.253_314_137_315_500_3_f64;
+    let c1 = sm * spi_2;
+    let c2 = c2b + c1;
+    let c3 = c2 + 1.0;
+    let c4 = c3 + 1.0;
+    let r178 = 0.012_820_512_820_512_82_f64;
+    let e178 = 1.012_903_047_932_001_9_f64;
+    let c5 = c4 + e178;
+    let c = cb + c5;
+    let two_cx = 2.0 * (2.0 * m + d);
+    let mut nd = Normal::default();
+    loop {
+        let u = c * g.canonical();
+        let e = -(1.0 - g.canonical()).ln();
+        let mut w = 0.0;
+        let x;
+        if u <= c1 {
+            let n = nd.sample(g);
+            let y = -n.abs() * sm - 1.0;
+            x = y.floor();
+            w = -n * n / 2.0;
+            if x < -m {
+                continue;
+            }
+        } else if u <= c2 {
+            let n = nd.sample(g);
+            let y = 1.0 + n.abs() * scx;
+            x = y.ceil();
+            w = y * (2.0 - y) * one_cx;
+            if x > d {
+                continue;
+            }
+        } else if u <= c3 {
+            x = -1.0;
+        } else if u <= c4 {
+            x = 0.0;
+        } else if u <= c5 {
+            x = 1.0;
+            w = r178;
+        } else {
+            let v = -(1.0 - g.canonical()).ln();
+            let y = d + v * two_cx / d;
+            x = y.ceil();
+            w = -d * one_cx * (1.0 + y / 2.0);
+        }
+        let mut reject = w - e - x * lm_thr > lfm - super::lgamma(x + m + 1.0);
+        reject |= x + m >= thr;
+        if !reject {
+            return (x + m + naf) as i64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt19937_64_matches_the_standard() {
+        // the C++ standard's check: the 10000th number from the default seed
+        let mut g = Mt64::new(5489);
+        for _ in 0..9999 {
+            g.next_u64();
+        }
+        assert_eq!(g.next_u64(), 9981545732273789042);
+    }
+}

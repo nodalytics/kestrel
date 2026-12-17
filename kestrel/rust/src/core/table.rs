@@ -245,6 +245,9 @@ impl Table {
     pub fn rules(&self) -> &Rules {
         &self.rules
     }
+    pub fn set_rules(&mut self, r: &Rules) {
+        self.rules = r.clone();
+    }
 
     pub fn needs(&self) -> Vec<bool> {
         (0..self.p)

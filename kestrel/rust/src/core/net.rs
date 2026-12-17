@@ -745,3 +745,79 @@ impl Net {
         p
     }
 }
+
+/// the length of a spot's embedding
+pub const EMBED_DIM: usize = 128;
+
+/// a spot's embedding: the last hidden layer projected to EMBED_DIM numbers by a fixed random Gaussian matrix
+/// (splitmix64 and Box-Muller from a fixed seed, as the C++ makes it), then scaled to length 1
+pub fn embed_hidden(h: &[f32]) -> Vec<f32> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock};
+    static MATS: OnceLock<Mutex<HashMap<usize, Arc<Vec<f32>>>>> = OnceLock::new();
+    let n = h.len();
+    let m = {
+        let mut mats = MATS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap();
+        mats.entry(n)
+            .or_insert_with(|| {
+                let mut x: u64 = 0x6b65_7374_726c_3132;
+                let mut next = || {
+                    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                    let mut z = x;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                    ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / 9_007_199_254_740_992.0)
+                };
+                let len = EMBED_DIM * n;
+                let mut m = vec![0.0f32; len];
+                let mut k = 0;
+                while k < len {
+                    let (u1, u2) = (next().max(1e-300), next());
+                    let r = (-2.0 * u1.ln()).sqrt();
+                    m[k] = (r * (std::f64::consts::TAU * u2).cos()) as f32;
+                    if k + 1 < len {
+                        m[k + 1] = (r * (std::f64::consts::TAU * u2).sin()) as f32;
+                    }
+                    k += 2;
+                }
+                Arc::new(m)
+            })
+            .clone()
+    };
+    let mut e = vec![0.0f32; EMBED_DIM];
+    let mut norm = 0.0f64;
+    for (o, x) in e.iter_mut().enumerate() {
+        let row = &m[o * n..(o + 1) * n];
+        let mut s = 0.0f64;
+        for k in 0..n {
+            s += row[k] as f64 * h[k] as f64;
+        }
+        *x = s as f32;
+        norm += s * s;
+    }
+    norm = norm.sqrt();
+    if norm > 0.0 {
+        for v in e.iter_mut() {
+            *v = (*v as f64 / norm) as f32;
+        }
+    }
+    e
+}
+
+/// the cosine of two embeddings (0 if either is zero)
+pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+    let (mut ab, mut aa, mut bb) = (0.0f64, 0.0f64, 0.0f64);
+    for k in 0..a.len().min(b.len()) {
+        ab += a[k] as f64 * b[k] as f64;
+        aa += a[k] as f64 * a[k] as f64;
+        bb += b[k] as f64 * b[k] as f64;
+    }
+    if aa > 0.0 && bb > 0.0 {
+        (ab / (aa * bb).sqrt()) as f32
+    } else {
+        0.0
+    }
+}

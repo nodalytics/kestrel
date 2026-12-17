@@ -26,12 +26,13 @@ same name inside it:
 | --- | --- | --- |
 | `table.cpp`: the hand, legal moves, menus, payoffs | `src/core/table.rs` | ported |
 | `icm.cpp`: Malmuth-Harville, Malmuth-Weitzman, end stacks | `src/core/icm.rs` | ported |
-| `icm.cpp`: `field_icm` (sampled) | | to do. It uses the C++ library's random distributions, so it can only be matched statistically, as `kestrel_field_icm_check` does. |
+| `icm.cpp`: `field_icm` (sampled) | `src/core/icm.rs`, `src/core/random.rs` | ported: the random numbers are made as libstdc++ makes them, so it matches the Linux C++ exactly |
 | `net.cpp`: features, strength, net.bin, the MLP forward pass, policy, start/end equity | `src/core/net.rs` | ported |
 | `net.cpp`: the sets and attn architectures, the size head | | to do. No shipped model uses them, and there are no vectors to check them against yet. |
-| `net.cpp`: `forward_batch`, `embed_hidden`, `cosine` | | to do, with the search |
+| `net.cpp`: `embed_hidden`, `cosine` | `src/core/net.rs` | ported |
+| `net.cpp`: `forward_batch` | | to do, with the search |
 | `play_rules.cpp`: purify, the three-way fold, the pro's set, the reads, mined rules | `src/core/play_rules.rs` | ported |
-| `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | | to do |
+| `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | `src/core/ninemax_spot.rs` | ported, without search (it follows with `ninemax_search.cpp`) |
 | `ninemax_search.cpp`: search | | to do |
 | `buckets.cpp`: card buckets | `src/core/buckets.rs` | ported |
 | the C libraries: PokerHandEvaluator (seven-card ranks), hand-isomorphism (hand indices) | `src/cards/` | ported: Kestrel's own, numbered as the C libraries number |
@@ -43,6 +44,9 @@ same name inside it:
 - The cards: `cards_check` and `kestrel_cards_dump` print hashes over every seven-card hand's rank, every preflop, flop
   and turn hand's index, 20 million random river hands and the data pack's buckets on random hands; the two outputs
   must be identical.
+- The spots: `kestrel_spot_dump --make` writes 3,000 random platform spots (2-9 players, chips at several scales, antes,
+  chip and prize tournaments, multi-table fields, knockouts, reads, off-menu sizes, broken spots). The C++ and the Rust
+  decide each with six models, and `tools/compare_json.py` compares the advice, every number at tolerance 0.
 
 - `cargo build --release`, then `core_check --vectors kestrel/testdata/vectors_nm51.json --model research/models/ninemax/nm51`.
   This replays research's vectors with the C++ self-test's tolerances.
