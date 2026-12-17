@@ -33,15 +33,22 @@ it reads, before it runs.
 
 ## Interfaces: REST, WebSocket, TCP and MCP
 
-Kestrel serves the same methods over four interfaces, all bound to `127.0.0.1`. The methods are `decide`,
-`icm_equity`, `pushfold`, `list_connectors`, `start_session`, `session_status`, `stop_session` and `health`.
+Kestrel serves the same methods over four interfaces. The methods are `health`, `list_connectors`, `list_engines`,
+`start_session`, `list_sessions`, `session_status`, `stop_session`, `start_practice`, `practice_act`, `decide` and
+`icm_equity` (`connectors/src/gateway.cpp`). WebSocket, TCP and MCP are front doors to REST: each request is passed to the
+REST API on this computer, so the same checks apply.
 
 | Interface | Shape | For |
 |---|---|---|
-| REST | `POST /v1/decide`, `GET /v1/sessions/{id}`, ... | scripts, dashboards, anything with HTTP |
-| WebSocket | `ws://127.0.0.1:<port>/v1/ws`, JSON-RPC 2.0 messages, plus pushed events (`hand_finished`, `session_progress`, `error`) | live views, the GUI, long-running clients |
-| TCP socket | newline-delimited JSON-RPC 2.0 on a plain socket | the lowest overhead, other languages without HTTP, simulators |
-| MCP | the same methods as MCP tools, over stdio or streamable HTTP | LLMs and agents |
+| REST | `http://127.0.0.1:<port>/v1/...` (8790 by default; on the network too with `--lan on`), e.g. `POST /v1/decide`, `GET /v1/sessions/{id}`; the live events as server-sent events on `GET /v1/events` | scripts, dashboards, the web app |
+| WebSocket | `ws://127.0.0.1:<ws-port>/` (`--ws-port`, 8791 by default; any path), JSON-RPC 2.0; after `{"method": "subscribe"}` each live event arrives as a `{"method": "event", "params": ...}` notification | live views, long-running clients |
+| TCP socket | `127.0.0.1:<tcp-port>` (`--tcp-port`, 8792 by default), newline-delimited JSON-RPC 2.0 | the lowest overhead, other languages without HTTP, simulators |
+| MCP | the same methods as MCP tools, over stdio (`kestreld mcp`) | LLMs and agents |
+
+The live events are those of `/v1/events`, each with its `seq`: `table` (a table's status changed: `starting`, `playing`,
+`finished`, `stopped` or `failed`), `deal`, `decision` and `hand` from sessions, `tournament`, `transport`,
+`platform_error` and `replay_error`, and `practice_hand`, `practice_decision` and `practice_your_turn` from practice
+tables.
 
 Connectors use the same set of transports towards a platform: `http`, `websocket`, `tcp` (line-delimited JSON) and
 `mcp`.

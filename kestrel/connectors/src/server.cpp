@@ -354,6 +354,24 @@ int table_id(const std::string& digits) {
 int serve(const ServeOptions& o) {
     Hub hub;
     g_hub = &hub;
+    // ended tables (finished, stopped, failed) stay listed for the app, the newest kEndedKept of them; older ones are
+    // dropped when a table starts. Each is joined first: a TableRun destroyed with a joinable thread ends the process
+    constexpr size_t kEndedKept = 50;
+    auto prune_ended = [&hub] {
+        std::vector<std::shared_ptr<TableRun>> gone;
+        {
+            std::lock_guard<std::mutex> lk(hub.mu);
+            std::vector<int> ended;  // ids ascend, so oldest first
+            for (auto& [id, t] : hub.tables)
+                if (t->status == "finished" || t->status == "stopped" || t->status == "failed") ended.push_back(id);
+            for (size_t k = 0; k + kEndedKept < ended.size(); ++k) {
+                gone.push_back(hub.tables[ended[k]]);
+                hub.tables.erase(ended[k]);
+            }
+        }
+        for (auto& t : gone)  // outside the lock: a table's thread publishes its last event under it
+            if (t->th.joinable()) t->th.join();
+    };
     Engines engines;
     std::string pack_problem;
     if (!std::filesystem::exists(std::filesystem::path(o.pack) / "tree.tsv"))
@@ -586,18 +604,7 @@ int serve(const ServeOptions& o) {
             if (!known) return reply(res, {{"error", "solver " + solver + " is not available"}}, 400);
         }
         const int tournaments = std::clamp(body.value("tournaments", 1), 1, 10000);
-        auto t = std::make_shared<TableRun>();
-        {
-            std::lock_guard<std::mutex> lk(hub.mu);
-            t->id = hub.next_id++;
-            t->spec = *it;
-            t->hands = hands;
-            t->model = model, t->solver = solver;
-            t->players = it->players;  // the connector's table size: the web app draws 2 as heads-up, more as a 9-max table
-            hub.tables[t->id] = t;
-        }
-        hub.publish({{"type", "table"}, {"table", t->id}, {"connector", name}, {"status", "starting"}, {"model", model},
-                     {"solver", solver}, {"players", t->players}});
+        // everything that can refuse the request comes before the table exists: a refusal leaves no table behind
         if (!pack_problem.empty()) return reply(res, {{"error", pack_problem}}, 400);
         std::shared_ptr<HUBlueprint> engine;
         std::shared_ptr<Net> net;
@@ -611,6 +618,19 @@ int serve(const ServeOptions& o) {
         } catch (const std::exception& e) {
             return reply(res, {{"error", e.what()}}, 400);
         }
+        prune_ended();
+        auto t = std::make_shared<TableRun>();
+        {
+            std::lock_guard<std::mutex> lk(hub.mu);
+            t->id = hub.next_id++;
+            t->spec = *it;
+            t->hands = hands;
+            t->model = model, t->solver = solver;
+            t->players = it->players;  // the connector's table size: the web app draws 2 as heads-up, more as a 9-max table
+            hub.tables[t->id] = t;
+        }
+        hub.publish({{"type", "table"}, {"table", t->id}, {"connector", name}, {"status", "starting"}, {"model", model},
+                     {"solver", solver}, {"players", t->players}});
         t->th = std::thread([&hub, engine, net, tournaments, &o, t, db] {
             SessionPlan plan;
             plan.model = t->model, plan.solver = t->solver;
@@ -758,6 +778,7 @@ int serve(const ServeOptions& o) {
         }
         // knockout bounties: a PKO model plays with the share it trained with unless told otherwise; others never
         pc.bounty = net->info().feat_bounty > 0 ? std::clamp(body.value("bounty", net->info().feat_bounty), 0.0, 0.9) : 0.0;
+        prune_ended();
         auto t = std::make_shared<TableRun>();
         {
             std::lock_guard<std::mutex> lk(hub.mu);
@@ -1153,8 +1174,9 @@ int serve(const ServeOptions& o) {
         throw std::runtime_error("port " + std::to_string(o.port) + " is in use by another program");
     FILE* out = o.quiet ? stderr : stdout;
     std::fprintf(out, "kestreld %s: %s  (Ctrl-C to stop)\n", VERSION, url.c_str());
-    if (o.ws_port) start_websocket(o.port, o.ws_port, hub.quit), std::fprintf(out, "  WebSocket ws://127.0.0.1:%d/\n", o.ws_port);
-    if (o.tcp_port) start_tcp(o.port, o.tcp_port, hub.quit), std::fprintf(out, "  TCP 127.0.0.1:%d (JSON-RPC, a line each)\n", o.tcp_port);
+    auto gateways_quit = std::make_shared<std::atomic<bool>>(false);
+    if (o.ws_port) start_websocket(o.port, o.ws_port, gateways_quit), std::fprintf(out, "  WebSocket ws://127.0.0.1:%d/\n", o.ws_port);
+    if (o.tcp_port) start_tcp(o.port, o.tcp_port, gateways_quit), std::fprintf(out, "  TCP 127.0.0.1:%d (JSON-RPC, a line each)\n", o.tcp_port);
     if (!pack_problem.empty()) std::fprintf(out, "  note: %s; heads-up tables are unavailable\n", pack_problem.c_str());
     if (o.lan) {
         std::fprintf(out, "  on your network (open once per device; the link carries the access token):\n");
@@ -1165,6 +1187,7 @@ int serve(const ServeOptions& o) {
     bool ok = srv.listen_after_bind();
     opponents.flush();
     hub.quit = true;
+    *gateways_quit = true;
     hub.cv.notify_all();
     std::vector<std::shared_ptr<TableRun>> ts;
     {
@@ -1174,6 +1197,7 @@ int serve(const ServeOptions& o) {
     std::printf("kestreld: finishing the hands in play\n");
     for (auto& t : ts)
         if (t->th.joinable()) t->th.join();
+    g_hub = nullptr, g_srv = nullptr;  // a later signal must not reach this hub and server, which end with this call
     return ok ? 0 : 1;
 }
 

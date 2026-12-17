@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 # Probe a local kestreld for the server hardening checks: malformed input is a 400 (not a 500), and the shutdown route
 # refuses a request that came through a public host name, even from this computer (a reverse proxy on the same machine).
-# Adding and removing connectors: this computer only, checked, never a shipped name, and seen at once.
+# A refused session leaves no table. Adding and removing connectors: this computer only, checked, never a shipped name, and seen at once.
 # Starts its own server on a free port with a scratch config, sessions folder and no database, and stops it by its PID.
 #   kestrel/tools/server_check.sh path/to/kestreld          (exits 1 on a failure)
 set -u
 KD=${1:?usage: server_check.sh KESTRELD}
 T=$(mktemp -d)
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+SHIPPED=$(cd "$(dirname "$0")/../connectors" && pwd)  # the repo's connector files (slumbot: a heads-up one)
 XDG_CONFIG_HOME="$T/xdg" "$KD" serve --port "$PORT" --lan on --public-host kestrel.test --config "$T/cfg" --out "$T/out" --db off \
-    --ws-port 0 --tcp-port 0 --pack "$T/nopack" > "$T/server.log" 2>&1 &
+    --ws-port 0 --tcp-port 0 --pack "$T/nopack" --connectors "$SHIPPED" > "$T/server.log" 2>&1 &
 PID=$!
 cleanup() {
     kill "$PID" 2> /dev/null && wait "$PID" 2> /dev/null
@@ -48,6 +49,14 @@ expect 400 'POST /v1/sessions {"connector":"x","hands":"lots"}' "${J[@]}" -d '{"
 expect 400 'POST /v1/sessions {"connector":"x","model":7}' "${J[@]}" -d '{"connector":"x","model":7}' "$B/v1/sessions"
 expect 400 'POST /v1/practice {"model":[]}' "${J[@]}" -d '{"model":[]}' "$B/v1/practice"
 expect 400 'POST /v1/decide {"game":5}' "${J[@]}" -d '{"game":5}' "$B/v1/decide"
+# a session refused after its checks (here: no data pack) must leave no table behind
+expect 400 'POST /v1/sessions {"connector":"slumbot"}, no data pack' "${J[@]}" -d '{"connector":"slumbot"}' "$B/v1/sessions"
+if grep -q 'data pack' "$T/body" && curl -s "$B/v1/sessions" | grep -q '"sessions":\[\]'; then
+    echo "  ok   the refused session left no table"
+else
+    echo "  FAIL a refused session left a table, or was refused before the pack check: $(curl -s "$B/v1/sessions" | head -c 160)"
+    fails=$((fails + 1))
+fi
 expect 403 "public host, wrong token" -H 'Host: kestrel.test' -H 'X-Kestrel-Token: 0000' "$B/v1/health"
 expect 200 "public host, the token" -H 'Host: kestrel.test' -H "X-Kestrel-Token: $TOKEN" "$B/v1/health"
 expect 403 "POST /v1/admin/shutdown through the public host (a proxy on this computer)" "${J[@]}" \
