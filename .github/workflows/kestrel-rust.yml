@@ -34,6 +34,11 @@ jobs:
           cargo fmt --check
           cargo build --release
           cargo clippy --release --all-targets -- -D warnings
+      - name: binary sizes (the same job in each language, stripped)
+        run: |
+          strip -o cpp-core.bin build/kestrel_core_dump && strip -o rust-core.bin kestrel/rust/target/release/core_check
+          ls -l cpp-core.bin rust-core.bin | awk '{printf "  %-14s %8.0f KB\n", $NF, $5 / 1024}'
+          echo "linked: C++ $(ldd build/kestrel_core_dump | grep -c '=>') shared libraries, Rust $(ldd kestrel/rust/target/release/core_check | grep -c '=>')"
       - name: research's vectors, and the C++ against the Rust, model by model
         run: |
           M=research/models/ninemax T=kestrel/testdata R=kestrel/rust/target/release/core_check
