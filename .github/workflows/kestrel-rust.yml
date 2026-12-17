@@ -85,7 +85,7 @@ jobs:
           tail -1 cards-rust.txt
           if diff cards-cpp.txt cards-rust.txt > cards.diff; then echo "cards: identical"; else
             echo "cards: $(grep -c '^<' cards.diff) lines differ"; head -40 cards.diff; exit 1; fi
-      - name: platform spots (200 searched), the C++ ninemax_decide against the Rust, model by model
+      - name: platform spots, the C++ ninemax_decide against the Rust, model by model
         run: |
           M=research/models/ninemax P=research/blueprint/pack
           build/kestrel_spot_dump --make 3000 --out spots.json
@@ -95,8 +95,28 @@ jobs:
             /usr/bin/time -f "C++  %es" build/kestrel_spot_dump --model $M/$m --pack $P --spots spots.json --dump spot-cpp-$m.json
             /usr/bin/time -f "Rust %es" kestrel/rust/target/release/spot_check --model $M/$m --pack $P --spots spots.json --dump spot-rust-$m.json
             python3 kestrel/tools/compare_json.py spot-cpp-$m.json spot-rust-$m.json --tol 0 || fails=$((fails + 1))
-            python3 -c "import json,collections; r=json.load(open('spot-cpp-$m.json')); print(collections.Counter('throw' if 'throw' in x else x['advice'].get('error','searched' if x['advice'].get('searched') else 'advice') for x in r).most_common(12))"
             echo "::endgroup::"
           done
           echo "spot failures: $fails"
+          test "$fails" = 0
+      - name: searched spots, the C++
+        run: |
+          M=research/models/ninemax P=research/blueprint/pack
+          build/kestrel_spot_dump --make 60 --search-every 1 --out search.json
+          for m in nm51 nm51-pro; do
+            /usr/bin/time -f "C++ $m %es" build/kestrel_spot_dump --model $M/$m --pack $P --spots search.json --dump search-cpp-$m.json
+          done
+      - name: searched spots, the Rust
+        run: |
+          M=research/models/ninemax P=research/blueprint/pack
+          for m in nm51 nm51-pro; do
+            /usr/bin/time -f "Rust $m %es" kestrel/rust/target/release/spot_check --model $M/$m --pack $P --spots search.json --dump search-rust-$m.json
+          done
+      - name: searched spots, compared
+        run: |
+          fails=0
+          for m in nm51 nm51-pro; do
+            python3 kestrel/tools/compare_json.py search-cpp-$m.json search-rust-$m.json --tol 0 || fails=$((fails + 1))
+            python3 -c "import json,collections; r=json.load(open('search-cpp-$m.json')); print(collections.Counter('throw' if 'throw' in x else x['advice'].get('error','searched' if x['advice'].get('searched') else 'not searched') for x in r).most_common(12))"
+          done
           test "$fails" = 0

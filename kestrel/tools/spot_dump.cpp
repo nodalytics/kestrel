@@ -2,7 +2,7 @@
 // scales, antes, chip and prize tournaments, multi-table fields, knockouts, reads, translated sizes, broken spots); then
 // each side decides every spot (ninemax_decide here, rust/src/bin/spot_check.rs there) and writes the advice, compared
 // by tools/compare_json.py.
-//   kestrel_spot_dump --make N --out SPOTS.json
+//   kestrel_spot_dump --make N [--search-every K] --out SPOTS.json   (K: every K-th spot searched; 0 none)
 //   kestrel_spot_dump --model DIR --pack DIR --spots SPOTS.json --dump OUT.json
 #include <algorithm>
 #include <cmath>
@@ -38,7 +38,7 @@ struct Mix {
     double unit() { return double(next() >> 11) / 9007199254740992.0; }
 };
 
-json make_spots(int want) {
+json make_spots(int want, int search_every) {
     Mix r{7};
     json out = json::array();
     const double scales[] = {40, 100, 1, 250, 2.5};
@@ -124,8 +124,8 @@ json make_spots(int want) {
             sp["board"] = json::array();
             for (int k = 0; k < nb[st]; ++k) sp["board"].push_back(card_str(deck[20 + k]));
             sp["actions"] = actions;
-            if (out.size() % 15 == 0) {  // search, in several settings (200 of 3,000 spots)
-                const int v = int(out.size() / 15);
+            if (search_every > 0 && out.size() % search_every == 0) {  // search, in several settings
+                const int v = int(out.size() / search_every);
                 sp["_search"] = {{"samples", v % 3 == 0 ? 128 : 64}, {"robust", v % 2 == 1}, {"oversample", v % 4 == 2 ? 2 : 1},
                                  {"crn", v % 7 != 3}, {"seed", 1 + v % 5}, {"rollout_seed", v % 6 == 4 ? 99 : 0},
                                  {"exploit_weight", v % 3 == 1 ? 0.3 : 0.0}};
@@ -179,7 +179,7 @@ json make_spots(int want) {
 
 int main(int argc, char** argv) {
     std::string model, pack, spots, out;
-    int make = 0;
+    int make = 0, search_every = 0;
     for (int k = 1; k + 1 < argc; k += 2) {
         const std::string a = argv[k], v = argv[k + 1];
         if (a == "--model") model = v;
@@ -187,9 +187,10 @@ int main(int argc, char** argv) {
         else if (a == "--spots") spots = v;
         else if (a == "--dump" || a == "--out") out = v;
         else if (a == "--make") make = std::stoi(v);
+        else if (a == "--search-every") search_every = std::stoi(v);
     }
     if (make > 0) {
-        std::ofstream(out) << make_spots(make).dump(1);
+        std::ofstream(out) << make_spots(make, search_every).dump(1);
         return 0;
     }
     buckets_init(pack);
