@@ -33,11 +33,16 @@ same name inside it:
 | `play_rules.cpp`: purify, the three-way fold, the pro's set, the reads, mined rules | `src/core/play_rules.rs` | ported |
 | `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | | to do |
 | `ninemax_search.cpp`: search | | to do |
-| `buckets.cpp`: card buckets (hand-isomorphism, PokerHandEvaluator) | | to do |
+| `buckets.cpp`: card buckets | `src/core/buckets.rs` | ported |
+| the C libraries: PokerHandEvaluator (seven-card ranks), hand-isomorphism (hand indices) | `src/cards/` | ported: Kestrel's own, numbered as the C libraries number |
 | `headsup.cpp`, `resolve.cpp`, `texassolver.cpp`: heads-up blueprint, re-solver, TexasSolver | | to do |
 | `practice.cpp`, `luck.cpp`, `models.cpp` | | to do |
 
 **How it is checked:**
+
+- The cards: `cards_check` and `kestrel_cards_dump` print hashes over every seven-card hand's rank, every preflop, flop
+  and turn hand's index, 20 million random river hands and the data pack's buckets on random hands; the two outputs
+  must be identical.
 
 - `cargo build --release`, then `core_check --vectors kestrel/testdata/vectors_nm51.json --model research/models/ninemax/nm51`.
   This replays research's vectors with the C++ self-test's tolerances.

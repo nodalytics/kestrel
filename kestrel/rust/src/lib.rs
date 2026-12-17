@@ -2,4 +2,5 @@
 //! is: `core` (the game, the networks, ICM, the play rules), and later `connectors` (the server, sessions and
 //! platforms).
 
+pub mod cards;
 pub mod core;

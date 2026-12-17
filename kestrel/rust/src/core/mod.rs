@@ -6,6 +6,7 @@
 //! its MLP forward pass (`net.cpp`; the sets and attn architectures and the size head are refused), and the play
 //! rules (`play_rules.cpp`).
 
+pub mod buckets;
 pub mod icm;
 pub mod net;
 pub mod play_rules;

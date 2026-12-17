@@ -46,6 +46,8 @@ target_link_libraries(kestrel_selftest PRIVATE kestrel_core)
 # the C++ side of the Rust port's comparison (rust/, tools/compare_core_dumps.py); not installed
 add_executable(kestrel_core_dump tools/core_dump.cpp)
 target_link_libraries(kestrel_core_dump PRIVATE kestrel_core)
+add_executable(kestrel_cards_dump tools/cards_dump.cpp)
+target_link_libraries(kestrel_cards_dump PRIVATE kestrel_core kestrel_cards)
 add_executable(kestrel_resolve_check tools/resolve_check.cpp)
 target_link_libraries(kestrel_resolve_check PRIVATE kestrel_core)
 add_executable(kestrel_hu_check tools/hu_check.cpp)  # heads-up engine checks the parity vectors cannot see

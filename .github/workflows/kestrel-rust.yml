@@ -1,7 +1,10 @@
-# The Rust port of Kestrel's core (kestrel/rust/): built, checked against research's vectors with the C++ self-test's
-# tolerances, and compared value by value with the C++ core on the same vectors (kestrel_core_dump against
-# core_check --dump, tools/compare_core_dumps.py). Both are built for the baseline x86-64 CPU without fast-math, and the
-# Rust does its sums in the C++ order, so on Linux every value should be bit-identical (tolerance 0).
+# The Rust port of Kestrel (kestrel/rust/), checked against the C++:
+# - its cards (evaluator, hand indices, buckets) against the C libraries, over every seven-card, preflop, flop and turn
+#   hand, random river hands and the data pack's buckets;
+# - its core against research's vectors with the C++ self-test's tolerances, and value by value against the C++ core on
+#   the same vectors (kestrel_core_dump against core_check --dump, tools/compare_core_dumps.py). Both are built for the
+#   baseline x86-64 CPU without fast-math, and the Rust does its sums in the C++ order, so on Linux every value should be
+#   bit-identical (tolerance 0).
 name: kestrel-rust
 on:
   push:
@@ -27,13 +30,14 @@ jobs:
       - name: the C++ core (core only, Release, as the release build)
         run: |
           cmake -S kestrel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_CORE_ONLY=ON
-          cmake --build build --target kestrel_core_dump -j 4
+          cmake --build build --target kestrel_core_dump kestrel_cards_dump -j 4
       - name: the Rust core
         working-directory: kestrel/rust
         run: |
           cargo fmt --check
           cargo build --release
           cargo clippy --release --all-targets -- -D warnings
+          cargo test --release
       - name: binary sizes (the same job in each language, stripped)
         run: |
           strip -o cpp-core.bin build/kestrel_core_dump && strip -o rust-core.bin kestrel/rust/target/release/core_check
@@ -63,3 +67,21 @@ jobs:
           run nm51-pro-mined nm51-pro $T/vectors_nm51-pro-mined.json --mined $T/mined_rules_test.json
           echo "failures: $fails"
           test "$fails" = 0
+      - name: the heads-up data pack (for the buckets)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
+            --dir pack-download
+          mkdir -p research/blueprint
+          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x -C research/blueprint/
+      - name: cards, the C libraries against the Rust (ranks, hand indices, buckets)
+        run: |
+          P=research/blueprint/pack
+          /usr/bin/time -f "C++  %es" build/kestrel_cards_dump --pack $P > cards-cpp.txt
+          /usr/bin/time -f "Rust %es" kestrel/rust/target/release/cards_check --pack $P > cards-rust.txt
+          wc -l cards-cpp.txt cards-rust.txt
+          grep -E '^(eval7 classes|sizes|index pre|buckets)' cards-rust.txt
+          tail -1 cards-rust.txt
+          if diff cards-cpp.txt cards-rust.txt > cards.diff; then echo "cards: identical"; else
+            echo "cards: $(grep -c '^<' cards.diff) lines differ"; head -40 cards.diff; exit 1; fi

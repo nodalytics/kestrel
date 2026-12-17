@@ -43,7 +43,7 @@ impl Check {
             };
         self.worst = self.worst.max(e);
         self.n += 1;
-        if !(e <= self.tol) {
+        if e.is_nan() || e > self.tol {
             if self.bad == 0 {
                 self.first = format!("{}: got {got}, want {want}", at());
             }
