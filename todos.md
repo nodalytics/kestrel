@@ -76,6 +76,17 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - Rust builds go on the lab: the local toolchain can't run clippy.
 - **The question:** port, partly port, or stay in C++ and add the sanitizer CI job?
 
+## Rust Kestrel: optional features
+
+- **Other hand evaluators, as options.** The Rust Kestrel has its own seven-card evaluator (`kestrel/rust/src/cards/`),
+  numbered as PokerHandEvaluator numbers its ranks. Add crates.io evaluators, such as `poker` (Cactus Kev's method)
+  and `aya_poker`, as optional Cargo features that can stand in for it.
+  - Any correct evaluator works, because Kestrel only compares ranks.
+  - Each option must agree with ours on every seven-card hand.
+  - Pick the default by measured speed: search and the river buckets call the evaluator the most.
+  - We could also write a faster evaluator of our own, with a perfect-hash table like PokerHandEvaluator's, checked the
+    same way.
+
 ## Notes, no decision needed
 
 - **Connector edits through the public host are already on in Docker.** The image starts Kestrel with
