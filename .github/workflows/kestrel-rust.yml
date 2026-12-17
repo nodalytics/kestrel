@@ -1,6 +1,7 @@
 # The Rust port of Kestrel (kestrel/rust/), checked against the C++:
 # - its cards (evaluator, hand indices, buckets) against the C libraries, over every seven-card, preflop, flop and turn
 #   hand, random river hands and the data pack's buckets;
+# - its heads-up engine, luck estimates, model installs and practice tournaments against the C++ on the same inputs;
 # - its core against research's vectors with the C++ self-test's tolerances, and value by value against the C++ core on
 #   the same vectors (kestrel_core_dump against core_check --dump, tools/compare_core_dumps.py). Both are built for the
 #   baseline x86-64 CPU without fast-math, and the Rust does its sums in the C++ order, so on Linux every value should be
@@ -30,7 +31,8 @@ jobs:
       - name: the C++ core (core only, Release, as the release build)
         run: |
           cmake -S kestrel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_CORE_ONLY=ON
-          cmake --build build --target kestrel_core_dump kestrel_cards_dump kestrel_spot_dump -j 4
+          cmake --build build --target kestrel_core_dump kestrel_cards_dump kestrel_spot_dump kestrel_hu_dump \
+            kestrel_luck_dump kestrel_models_dump kestrel_practice_dump -j 4
       - name: the Rust core
         working-directory: kestrel/rust
         run: |
@@ -119,4 +121,29 @@ jobs:
             python3 kestrel/tools/compare_json.py search-cpp-$m.json search-rust-$m.json --tol 0 || fails=$((fails + 1))
             python3 -c "import json,collections; r=json.load(open('search-cpp-$m.json')); print(collections.Counter('throw' if 'throw' in x else x['advice'].get('error','searched' if x['advice'].get('searched') else 'not searched') for x in r).most_common(12))"
           done
+          test "$fails" = 0
+      - name: heads-up spots, luck, models and practice tournaments, the C++ against the Rust
+        run: |
+          M=research/models/ninemax P=research/blueprint/pack R=kestrel/rust/target/release
+          same() {  # the whole record, strings included, besides the per-number report
+            python3 kestrel/tools/compare_json.py "$1" "$2" --tol 0 && \
+              python3 -c "import json,sys; sys.exit(json.load(open('$1')) != json.load(open('$2')))"
+          }
+          fails=0
+          build/kestrel_hu_dump --make 4000 --out hu.json
+          /usr/bin/time -f "heads-up C++  %es" build/kestrel_hu_dump --pack $P --spots hu.json --dump hu-cpp.json
+          /usr/bin/time -f "heads-up Rust %es" $R/hu_check --pack $P --spots hu.json --dump hu-rust.json
+          same hu-cpp.json hu-rust.json || fails=$((fails + 1))
+          build/kestrel_luck_dump --make 600 --out luck.json
+          build/kestrel_luck_dump --lines luck.json --dump luck-cpp.json
+          $R/luck_check --lines luck.json --dump luck-rust.json
+          same luck-cpp.json luck-rust.json || fails=$((fails + 1))
+          python3 kestrel/tools/models_fixtures.py mfix
+          build/kestrel_models_dump --plan mfix/plan.json --dest mfix/dest-cpp --dump models-cpp.json
+          $R/models_check --plan mfix/plan.json --dest mfix/dest-rust --dump models-rust.json
+          same models-cpp.json models-rust.json || fails=$((fails + 1))
+          build/kestrel_practice_dump --models $M --pack $P --dump practice-cpp.json
+          $R/practice_check --models $M --pack $P --dump practice-rust.json
+          same practice-cpp.json practice-rust.json || fails=$((fails + 1))
+          echo "failures: $fails"
           test "$fails" = 0

@@ -36,8 +36,12 @@ same name inside it:
 | `ninemax_search.cpp`: search | `src/core/ninemax_search.rs` | ported: std::shuffle and the distributions as libstdc++ makes them |
 | `buckets.cpp`: card buckets | `src/core/buckets.rs` | ported |
 | the C libraries: PokerHandEvaluator (seven-card ranks), hand-isomorphism (hand indices) | `src/cards/` | ported: Kestrel's own, numbered as the C libraries number |
-| `headsup.cpp`, `resolve.cpp`, `texassolver.cpp`: heads-up blueprint, re-solver, TexasSolver | | to do |
-| `practice.cpp`, `luck.cpp`, `models.cpp` | | to do |
+| `headsup.cpp`: the heads-up blueprint, off-tree mapping, defence floor | `src/core/headsup.rs` | ported |
+| `resolve.cpp`: the river re-solve | `src/core/resolve.rs` | ported: on threads at the root as the C++, its tied ranks in libstdc++'s sort order (`std_sort`); the river buckets rank each holding once per board, so it is faster than the C++ |
+| `texassolver.cpp`: TexasSolver as a separate program | `src/core/texassolver.rs` | ported |
+| `luck.cpp`: luck-adjusted heads-up results | `src/core/luck.rs` | ported |
+| `models.cpp`: SHA-256, verifying, listing and installing models | `src/core/models.rs` | ported |
+| `practice.cpp`: practice tournaments | `src/core/practice.rs` | ported: moves drawn as libstdc++'s `discrete_distribution` draws them |
 
 **How it is checked:**
 
@@ -48,6 +52,13 @@ same name inside it:
   chip and prize tournaments, multi-table fields, knockouts, reads, off-menu sizes, broken spots). The C++ and the Rust
   decide each with six models, 200 of them with search in several settings, and `tools/compare_json.py` compares the
   advice, every number at tolerance 0.
+- Heads-up: `kestrel_hu_dump --make` writes random ACPC hands with their settings (salted or deterministic off-tree
+  mappings, rounding, purification, the defence floor, river re-solves with and without it), and `hu_check` decides
+  them as the C++ does. With `--texassolver BIN --resources DIR` some go to TexasSolver (one thread, so it repeats).
+- Luck, models and practice: `kestrel_luck_dump` and `luck_check` on random log lines, some malformed;
+  `tools/models_fixtures.py` builds model folders and packages, good and bad, for `kestrel_models_dump` and
+  `models_check`; `kestrel_practice_dump` and `practice_check` play five tournaments (one model, a human seat, a
+  lineup, knockouts, heads-up) and record every event. Each pair must give the same record, strings included.
 
 - `cargo build --release`, then `core_check --vectors kestrel/testdata/vectors_nm51.json --model research/models/ninemax/nm51`.
   This replays research's vectors with the C++ self-test's tolerances.
@@ -59,12 +70,13 @@ same name inside it:
 
 ## 2. The connectors (`connectors/`)
 
+Ported: the ACPC codec (`codec_acpc.cpp`, `src/connectors/codec_acpc.rs`), which luck reads hands with.
+
 To do:
 
 - the server and its REST API (`server.cpp`);
 - sessions (`session.cpp`);
 - connector files (`connector.cpp`);
-- the ACPC codec (`codec_acpc.cpp`);
 - the gateway: WebSocket, TCP and MCP (`gateway.cpp`);
 - the store (`store.cpp`);
 - opponents, profiles and behaviour (`opponents.cpp`, `profile.cpp`, `behaviour.cpp`).

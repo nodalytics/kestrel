@@ -217,6 +217,28 @@ pub fn poisson(g: &mut Mt64, mean: f64) -> i64 {
     }
 }
 
+/// std::discrete_distribution<int>(w.begin(), w.end()) drawing once, as libstdc++: the weights over their sum (in
+/// f64), cumulated with the last set to exactly 1, then the first cumulative at or above one canonical draw. Fewer
+/// than two weights: 0, without a draw
+pub fn discrete<T: Copy + Into<f64>>(w: &[T], g: &mut Mt64) -> usize {
+    if w.len() < 2 {
+        return 0;
+    }
+    let mut sum = 0.0f64;
+    for &x in w {
+        sum += x.into();
+    }
+    let mut cp = Vec::with_capacity(w.len());
+    let mut acc = 0.0f64;
+    for &x in w {
+        acc += x.into() / sum;
+        cp.push(acc);
+    }
+    *cp.last_mut().expect("two weights at least") = 1.0;
+    let u = g.canonical();
+    cp.partition_point(|&c| c < u)
+}
+
 /// std::sort as libstdc++ does it (introsort: median-of-three quicksort down to runs of 16, a heap sort past twice
 /// log2(n) levels, then insertion sort). Not stable: where `less` ties, the order is libstdc++'s, which a later sum in
 /// that order needs to come out to the same bits.

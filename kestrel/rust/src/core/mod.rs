@@ -2,14 +2,14 @@
 //! f64 where it uses double, in the same order, so that on the same platform the two give the same bits;
 //! `tools/compare_core_dumps.py` checks that, and `core_check` checks both against research's vectors.
 //!
-//! Ported so far: the table (`table.cpp`), ICM (`icm.cpp`, without the sampled field ICM), the network's inputs and
-//! its MLP forward pass (`net.cpp`; the sets and attn architectures and the size head are refused), and the play
-//! rules (`play_rules.cpp`).
+//! Every file of the C++ core is ported (PORTING.md), except the network's sets and attn architectures and its size
+//! head, which no shipped model uses and which are refused.
 
 pub mod buckets;
 pub mod headsup;
 pub mod icm;
 pub mod luck;
+pub mod models;
 pub mod net;
 pub mod ninemax_search;
 pub mod ninemax_spot;

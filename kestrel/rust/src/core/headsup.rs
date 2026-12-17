@@ -149,7 +149,7 @@ fn read_file(p: &Path) -> Option<Vec<u8>> {
 }
 
 /// a fresh 64-bit salt from the OS (the C++ std::random_device)
-fn os_random() -> u64 {
+pub(crate) fn os_random() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u64(
