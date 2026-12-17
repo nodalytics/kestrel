@@ -55,6 +55,54 @@ impl Mt64 {
         self.canonical()
     }
 
+    /// std::uniform_int_distribution<u64>(0, b): Lemire's method, as libstdc++ draws from a 64-bit engine
+    pub fn uniform_int(&mut self, b: u64) -> u64 {
+        if b == u64::MAX {
+            return self.next_u64();
+        }
+        let range = b + 1;
+        let mut product = self.next_u64() as u128 * range as u128;
+        let mut low = product as u64;
+        if low < range {
+            let threshold = range.wrapping_neg() % range;
+            while low < threshold {
+                product = self.next_u64() as u128 * range as u128;
+                low = product as u64;
+            }
+        }
+        (product >> 64) as u64
+    }
+
+    /// std::shuffle, as libstdc++ does it: positions drawn two at a time from one draw where the range allows
+    pub fn shuffle<T>(&mut self, v: &mut [T]) {
+        let n = v.len();
+        if n == 0 {
+            return;
+        }
+        let urange = n as u64;
+        if u64::MAX / urange >= urange {
+            let mut i = 1;
+            if urange % 2 == 0 {
+                let d = self.uniform_int(1) as usize;
+                v.swap(i, d);
+                i += 1;
+            }
+            while i != n {
+                let r = i as u64 + 1;
+                let x = self.uniform_int(r * (r + 1) - 1);
+                v.swap(i, (x / (r + 1)) as usize);
+                i += 1;
+                v.swap(i, (x % (r + 1)) as usize);
+                i += 1;
+            }
+            return;
+        }
+        for i in 1..n {
+            let d = self.uniform_int(i as u64) as usize;
+            v.swap(i, d);
+        }
+    }
+
     /// std::exponential_distribution<double>(1)
     pub fn exponential(&mut self) -> f64 {
         -(1.0 - self.canonical()).ln()

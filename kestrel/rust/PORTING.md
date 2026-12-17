@@ -30,10 +30,10 @@ same name inside it:
 | `net.cpp`: features, strength, net.bin, the MLP forward pass, policy, start/end equity | `src/core/net.rs` | ported |
 | `net.cpp`: the sets and attn architectures, the size head | | to do. No shipped model uses them, and there are no vectors to check them against yet. |
 | `net.cpp`: `embed_hidden`, `cosine` | `src/core/net.rs` | ported |
-| `net.cpp`: `forward_batch` | | to do, with the search |
+| `net.cpp`: `forward_batch` | `src/core/net.rs` | ported: its sums in the order GCC's OpenMP SIMD reductions take them (four partial sums), so it matches the Linux C++ exactly |
 | `play_rules.cpp`: purify, the three-way fold, the pro's set, the reads, mined rules | `src/core/play_rules.rs` | ported |
-| `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | `src/core/ninemax_spot.rs` | ported, without search (it follows with `ninemax_search.cpp`) |
-| `ninemax_search.cpp`: search | | to do |
+| `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | `src/core/ninemax_spot.rs` | ported |
+| `ninemax_search.cpp`: search | `src/core/ninemax_search.rs` | ported: std::shuffle and the distributions as libstdc++ makes them |
 | `buckets.cpp`: card buckets | `src/core/buckets.rs` | ported |
 | the C libraries: PokerHandEvaluator (seven-card ranks), hand-isomorphism (hand indices) | `src/cards/` | ported: Kestrel's own, numbered as the C libraries number |
 | `headsup.cpp`, `resolve.cpp`, `texassolver.cpp`: heads-up blueprint, re-solver, TexasSolver | | to do |
@@ -46,7 +46,8 @@ same name inside it:
   must be identical.
 - The spots: `kestrel_spot_dump --make` writes 3,000 random platform spots (2-9 players, chips at several scales, antes,
   chip and prize tournaments, multi-table fields, knockouts, reads, off-menu sizes, broken spots). The C++ and the Rust
-  decide each with six models, and `tools/compare_json.py` compares the advice, every number at tolerance 0.
+  decide each with six models, 200 of them with search in several settings, and `tools/compare_json.py` compares the
+  advice, every number at tolerance 0.
 
 - `cargo build --release`, then `core_check --vectors kestrel/testdata/vectors_nm51.json --model research/models/ninemax/nm51`.
   This replays research's vectors with the C++ self-test's tolerances.

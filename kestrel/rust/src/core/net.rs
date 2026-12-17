@@ -448,6 +448,40 @@ impl Lin {
     }
 }
 
+/// a dot product as the C++ linear_batch takes it, compiled by GCC with OpenMP SIMD reductions: four partial sums, the
+/// k-th product into sum k mod 4, the products past the last group of four into the first, then the four added in order
+fn lane_dot(r: &[f32], x: &[f32]) -> f32 {
+    let mut l = [0.0f32; 4];
+    let (rc, xc) = (r.chunks_exact(4), x.chunks_exact(4));
+    let (rt, xt) = (rc.remainder(), xc.remainder());
+    for (a, b) in rc.zip(xc) {
+        for j in 0..4 {
+            l[j] += a[j] * b[j];
+        }
+    }
+    for (a, b) in rt.iter().zip(xt) {
+        l[0] += a * b;
+    }
+    let mut s = 0.0f32;
+    for v in l {
+        s += v;
+    }
+    s
+}
+
+impl Lin {
+    /// Y = X W' + b for a batch of rows, each sum as lane_dot takes it (the C++ linear_batch)
+    fn apply_batch(&self, x: &[f32], y: &mut [f32], rows: usize) {
+        for i in 0..rows {
+            let xi = &x[i * self.inp..(i + 1) * self.inp];
+            for o in 0..self.out {
+                y[i * self.out + o] =
+                    lane_dot(&self.w[o * self.inp..(o + 1) * self.inp], xi) + self.b[o];
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Ln {
     w: Vec<f32>,
@@ -721,6 +755,60 @@ impl Net {
             hd.extend_from_slice(&a);
         }
         value[0]
+    }
+
+    /// the logits of a batch of spots (feat: rows of nfeat; bk, street, st: one per row), as the C++ forward_batch: its
+    /// sums are taken in another order than forward's (lane_dot), so the two differ in the last bits
+    pub fn forward_batch(
+        &self,
+        feat: &[f32],
+        bk: &[[i32; 4]],
+        street: &[i32],
+        st: &[f32],
+        logits: &mut Vec<f32>,
+    ) {
+        let (rows, nf, nin, h_n) = (street.len(), self.info.nfeat, self.inp.inp, self.hidden);
+        let mut x = vec![0.0f32; rows * nin];
+        for i in 0..rows {
+            let xi = &mut x[i * nin..(i + 1) * nin];
+            xi[..nf].copy_from_slice(&feat[i * nf..(i + 1) * nf]);
+            let mut at = nf;
+            for s in 0..4 {
+                let row = (bk[i][s].max(0) as usize).min(self.emb_rows[s] - 1);
+                let on = if street[i] >= s as i32 { 1.0f32 } else { 0.0 };
+                for &w in &self.emb[s][row * self.emb_dim..(row + 1) * self.emb_dim] {
+                    xi[at] = w * on;
+                    at += 1;
+                }
+            }
+            xi[at] = st[i];
+        }
+        let (mut h, mut a, mut b) = (
+            vec![0.0f32; rows * h_n],
+            vec![0.0f32; rows * h_n],
+            vec![0.0f32; rows * h_n],
+        );
+        self.inp.apply_batch(&x, &mut h, rows);
+        for k in 0..self.b1.len() {
+            for i in 0..rows {
+                self.bln[k].apply(&h[i * h_n..(i + 1) * h_n], &mut a[i * h_n..(i + 1) * h_n]);
+            }
+            self.b1[k].apply_batch(&a, &mut b, rows);
+            for z in b.iter_mut() {
+                *z = gelu(*z);
+            }
+            self.b2[k].apply_batch(&b, &mut a, rows);
+            for (q, &d) in h.iter_mut().zip(a.iter()) {
+                *q += d;
+            }
+        }
+        for i in 0..rows {
+            self.norm
+                .apply(&h[i * h_n..(i + 1) * h_n], &mut a[i * h_n..(i + 1) * h_n]);
+        }
+        logits.clear();
+        logits.resize(rows * self.pi.out, 0.0);
+        self.pi.apply_batch(&a, logits, rows);
     }
 
     /// the move probabilities: a softmax over the legal moves (illegal ones 0)

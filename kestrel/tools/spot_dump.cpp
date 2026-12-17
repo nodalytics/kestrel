@@ -17,6 +17,7 @@
 #include "kestrel/buckets.hpp"
 #include "kestrel/headsup.hpp"
 #include "kestrel/net.hpp"
+#include "kestrel/ninemax_search.hpp"
 #include "kestrel/ninemax_spot.hpp"
 #include "kestrel/table.hpp"
 
@@ -123,6 +124,16 @@ json make_spots(int want) {
             sp["board"] = json::array();
             for (int k = 0; k < nb[st]; ++k) sp["board"].push_back(card_str(deck[20 + k]));
             sp["actions"] = actions;
+            if (out.size() % 15 == 0) {  // search, in several settings (200 of 3,000 spots)
+                const int v = int(out.size() / 15);
+                sp["_search"] = {{"samples", v % 3 == 0 ? 128 : 64}, {"robust", v % 2 == 1}, {"oversample", v % 4 == 2 ? 2 : 1},
+                                 {"crn", v % 7 != 3}, {"seed", 1 + v % 5}, {"rollout_seed", v % 6 == 4 ? 99 : 0},
+                                 {"exploit_weight", v % 3 == 1 ? 0.3 : 0.0}};
+                if (v % 3 == 1)
+                    for (int k = 0; k < n; ++k)
+                        sp["exploit"]["p" + std::to_string(k)] = {{"fold", 0.5 + r.unit()}, {"call", 0.5 + r.unit()},
+                                                                   {"raise", 0.5 + r.unit()}};
+            }
             out.push_back(sp);
             std::vector<float> t;
             auto L = T.legal(&t);
@@ -188,7 +199,16 @@ int main(int argc, char** argv) {
     json res = json::array();
     for (auto& j : S) {
         try {
-            auto adv = ninemax_decide(net, NMSpot::from_json(j));
+            SearchConfig sc;
+            const bool search = j.contains("_search");
+            if (search) {
+                const json& c = j["_search"];
+                sc.samples = c.value("samples", sc.samples), sc.oversample = c.value("oversample", 1);
+                sc.robust = c.value("robust", false), sc.crn = c.value("crn", true);
+                sc.exploit_weight = c.value("exploit_weight", 0.0);
+                sc.seed = c.value("seed", uint64_t(1)), sc.rollout_seed = c.value("rollout_seed", uint64_t(0));
+            }
+            auto adv = ninemax_decide(net, NMSpot::from_json(j), search ? &sc : nullptr);
             res.push_back({{"advice", adv.to_json()}, {"embedding", adv.embedding}});
         } catch (const std::exception& e) {
             res.push_back({{"throw", e.what()}});

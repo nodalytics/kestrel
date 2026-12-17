@@ -1,7 +1,7 @@
 //! A spot at any 2-9 handed table, described the way a platform sees it, replayed into Kestrel's table so a 9-max
 //! network can decide (`ninemax_spot.cpp`): seats placed by position from the button, chips rescaled to Kestrel's big
-//! blind, every bet replayed at its own size, and the answer turned back into the platform's chips. Search at decision
-//! time is not ported yet: the advice is the network's own policy and the play rules.
+//! blind, every bet replayed at its own size, and the answer turned back into the platform's chips. With a search
+//! config, it searches at decision time (ninemax_search.rs) before the flop and in pots of at most three players.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -12,7 +12,7 @@ use super::buckets::bucket_of;
 use super::headsup::card_from;
 use super::icm::{field_icm, FieldIcm};
 use super::net::{embed_hidden, features, start_equity, strength, Net, TourneyCtx};
-use super::ninemax_search::OpponentTilt;
+use super::ninemax_search::{ninemax_search, OppDecision, OpponentTilt, SearchConfig};
 use super::play_rules::{
     apply_bluffer_read, apply_mined_rules, apply_play_rules, apply_shove_read, apply_station_read,
     is_bluffer, is_station,
@@ -346,7 +346,11 @@ const EARLY_SHOVE_BB: f64 = 15.0;
 
 /// the advice for a spot. Err where the C++ throws (a bad card, a model the table cannot take); a spot that cannot be
 /// replayed is advice with `error` set, as the C++ returns it
-pub fn ninemax_decide(net: &Net, sp: &NMSpot) -> Result<NMAdvice, String> {
+pub fn ninemax_decide(
+    net: &Net,
+    sp: &NMSpot,
+    search: Option<&SearchConfig>,
+) -> Result<NMAdvice, String> {
     let mut adv = NMAdvice::default();
     let fail = |mut adv: NMAdvice, e: String| -> Result<NMAdvice, String> {
         adv.error = e;
@@ -473,6 +477,25 @@ pub fn ninemax_decide(net: &Net, sp: &NMSpot) -> Result<NMAdvice, String> {
     // the table counts chips over the whole hand; platforms say "to" per street
     let mut base = vec![0i64; 9];
     let mut cur = 0;
+    let me_seat = seat_of(&sp.me);
+    let mut hist: Vec<OppDecision> = Vec::new(); // the opponents' decisions as the network saw them, for search
+    let record = |hist: &mut Vec<OppDecision>,
+                  t: &Table,
+                  s: usize,
+                  slot: usize,
+                  l: &[bool]|
+     -> Result<(), String> {
+        if search.is_some() && s as i32 != me_seat {
+            hist.push(OppDecision {
+                seat: s,
+                street: t.street(),
+                slot,
+                feat: features(t, info, Some(&ctx))?,
+                legal: l.to_vec(),
+            });
+        }
+        Ok(())
+    };
     for a in &sp.actions {
         if t.done() {
             return fail(
@@ -542,6 +565,18 @@ pub fn ninemax_decide(net: &Net, sp: &NMSpot) -> Result<NMAdvice, String> {
                 on_menu = on_menu || (l[2 + k] && (tg[k] as f64 - total as f64).abs() <= 0.5);
             }
             adv.translated += !on_menu as i32;
+            let mut near = a_n - 1; // for search's weights: the menu slot closest to the platform's size
+            if total < t.avail[s] {
+                let mut gap = f64::INFINITY;
+                for k in 0..s_n {
+                    let d = (tg[k] as f64 - total as f64).abs();
+                    if l[2 + k] && d < gap {
+                        gap = d;
+                        near = 2 + k;
+                    }
+                }
+            }
+            record(&mut hist, &t, s, near, &l)?;
             let what = if total >= t.avail[s] {
                 format!("all-in {}", bb_str((t.avail[s] - base[s]) as f64))
             } else {
@@ -555,6 +590,7 @@ pub fn ninemax_decide(net: &Net, sp: &NMSpot) -> Result<NMAdvice, String> {
             t.step_to(total)?;
             continue;
         }
+        record(&mut hist, &t, s, slot, &l)?;
         t.step(slot)?;
     }
     if t.street() != cur {
@@ -607,7 +643,37 @@ pub fn ninemax_decide(net: &Net, sp: &NMSpot) -> Result<NMAdvice, String> {
     adv.embedding = embed_hidden(&hidden);
     let mut p = net.policy(&lg, &l);
     adv.value_bb = v as f64;
-    let q = vec![f64::NAN; a_n]; // search's move values, when search is ported
+    let mut q = vec![f64::NAN; a_n];
+    let mut live = 0;
+    for s in 0..9 {
+        live += (who[s] >= 0 && !t.folded[s]) as usize;
+    }
+    if let Some(cfg) = search {
+        if cfg.samples > 0 && (st == 0 || live <= 3) {
+            let bd = &cards[2..2 + nb[st as usize]]; // the street's board only
+            let mut sc = cfg.clone();
+            if sc.exploit_weight > 0.0 {
+                // each opponent's tilt at its Kestrel seat
+                sc.tilts = vec![OpponentTilt::default(); 9];
+                for s in 0..9 {
+                    if who[s] >= 0 {
+                        if let Some(&x) = sp.tilts.get(&player(s).id) {
+                            sc.tilts[s] = x;
+                        }
+                    }
+                }
+            }
+            // a spot search cannot deal: the network's own policy
+            if let Ok(r) = ninemax_search(net, &t, &ctx, &hist, me, [cards[0], cards[1]], bd, &sc) {
+                p = r.policy;
+                q = r.q;
+                adv.searched = true;
+                adv.samples = r.samples;
+                adv.ess = r.ess;
+                adv.ess_fallback = r.fell_back;
+            }
+        }
+    }
     if info.feat_tourney {
         // measured on tournaments (play_rules.rs)
         apply_play_rules(&t, me, cards[0], cards[1], &mut p, info.pro_rules);

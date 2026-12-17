@@ -1,5 +1,13 @@
-//! Search at decision time (`ninemax_search.cpp`). Ported so far: how an opponent is modelled, which a 9-max spot
-//! carries; the search itself follows.
+//! Search at decision time, ported from `ninemax_search.cpp`: deal the unknown cards many times, weight each deal by how
+//! likely the network was to take the opponents' actual moves with those cards, play every legal move out on every deal
+//! with the network, and take the move with the best mean result. Its random numbers are libstdc++'s (random.rs) and
+//! its batched network pass sums as the C++ one does (Net::forward_batch), so on Linux it matches the C++ exactly.
+
+use super::buckets::bucket_of;
+use super::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
+use super::random::Mt64;
+use super::table::{Table, BB};
+use crate::cards::eval::evaluate_7cards;
 
 /// how one opponent plays, as a tilt of the network's own policy: its fold, call and raise probabilities multiplied
 /// by these (then renormalised); 1, 1, 1 is the network itself
@@ -18,4 +26,447 @@ impl Default for OpponentTilt {
             raise: 1.0,
         }
     }
+}
+
+/// the search's settings, as the C++ SearchConfig (ninemax_search.hpp explains each)
+#[derive(Clone, Debug)]
+pub struct SearchConfig {
+    /// deals of the unknown cards, 16 to 4,096
+    pub samples: i32,
+    /// candidate deals per sample, resampled to `samples` by their weights; 1: off
+    pub oversample: i32,
+    /// the opponents may switch continuation strategy (the worst of four counts)
+    pub robust: bool,
+    /// how strongly a continuation strategy is tilted
+    pub bias: f64,
+    /// safe exploitation: each Kestrel seat's tilt, and the weight of the result against them
+    pub tilts: Vec<OpponentTilt>,
+    pub exploit_weight: f64,
+    /// common random numbers: one uniform per deal and rollout step, shared by every move and continuation
+    pub crn: bool,
+    /// the effective deals' floor, as a share of the samples: below it, the network's own policy
+    pub min_ess: f64,
+    pub seed: u64,
+    /// the rollouts' own draws (0: from seed)
+    pub rollout_seed: u64,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig {
+            samples: 1024,
+            oversample: 1,
+            robust: false,
+            bias: 5.0,
+            tilts: Vec::new(),
+            exploit_weight: 0.0,
+            crn: true,
+            min_ess: 0.02,
+            seed: 1,
+            rollout_seed: 0,
+        }
+    }
+}
+
+/// one opponent decision earlier in the hand, as the network saw it
+#[derive(Clone, Debug)]
+pub struct OppDecision {
+    pub seat: usize,
+    pub street: i32,
+    pub slot: usize,
+    pub feat: Vec<f32>,
+    pub legal: Vec<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchResult {
+    /// over the menu's slots
+    pub policy: Vec<f32>,
+    /// each legal slot's value, big blinds of ICM equity (NaN: not legal)
+    pub q: Vec<f64>,
+    /// the effective number of deals after the weights (at most samples)
+    pub ess: f64,
+    pub samples: i32,
+    /// the ESS was below the floor: the policy is the network's own
+    pub fell_back: bool,
+}
+
+const NET: usize = 0;
+const FOLD: usize = 1;
+const CALL: usize = 2;
+const RAISE: usize = 3;
+
+/// the network's probabilities tilted towards one kind of move (fold slot 0, call slot 1, raises 2+), renormalised
+fn tilt(p: &mut [f32], kind: usize, factor: f64) {
+    if kind == NET {
+        return;
+    }
+    let mut z = 0.0f64;
+    for (a, x) in p.iter_mut().enumerate() {
+        let hit = (kind == FOLD && a == 0) || (kind == CALL && a == 1) || (kind == RAISE && a >= 2);
+        if hit {
+            *x = (*x as f64 * factor) as f32;
+        }
+        z += *x as f64;
+    }
+    if z > 0.0 {
+        for x in p.iter_mut() {
+            *x = (*x as f64 / z) as f32;
+        }
+    }
+}
+
+/// the policy from logits and the legal mask, in place
+fn softmax_legal(lg: &mut [f32], legal: &[bool]) {
+    let mut mx = f32::NEG_INFINITY;
+    for (a, &x) in lg.iter().enumerate() {
+        if legal[a] {
+            mx = mx.max(x);
+        }
+    }
+    let mut z = 0.0f64;
+    for (a, x) in lg.iter_mut().enumerate() {
+        *x = if legal[a] { (*x - mx).exp() } else { 0.0 };
+        z += *x as f64;
+    }
+    for x in lg.iter_mut() {
+        *x = (*x as f64 / z) as f32;
+    }
+}
+
+#[derive(Clone)]
+struct Deal {
+    /// the whole board: the cards shown, then this deal's
+    board: [i32; 5],
+    /// every seat's buckets, pre-flop .. river
+    bk: Vec<[i32; 4]>,
+    /// every seat's showdown rank (lower wins)
+    rank: Vec<i32>,
+}
+
+/// Err where the C++ throws std::invalid_argument: the cards cannot be dealt
+#[allow(clippy::too_many_arguments)]
+pub fn ninemax_search(
+    net: &Net,
+    t: &Table,
+    ctx: &TourneyCtx,
+    hist: &[OppDecision],
+    hero: usize,
+    hole: [i32; 2],
+    board: &[i32],
+    cfg: &SearchConfig,
+) -> Result<SearchResult, String> {
+    let info = net.info();
+    let p_n = t.players();
+    let a_n = t.menu().a;
+    let n_s = cfg.samples.clamp(16, 4096) as usize;
+    let nf = info.nfeat;
+    let mut rng = Mt64::new(cfg.seed);
+    let mut res = SearchResult {
+        samples: n_s as i32,
+        ..Default::default()
+    };
+
+    // 1. deals: the opponents' cards and the rest of the board, everything else known
+    let deck: Vec<i32> = (0..52)
+        .filter(|&c| c != hole[0] && c != hole[1] && !board.contains(&c))
+        .collect();
+    let mut known = vec![hole[0], hole[1]];
+    known.extend_from_slice(board);
+    for a in 0..known.len() {
+        if !(0..=51).contains(&known[a]) {
+            return Err("search: a card out of range".into());
+        }
+        for b in a + 1..known.len() {
+            if known[a] == known[b] {
+                return Err("search: a card appears twice".into());
+            }
+        }
+    }
+    let seated = t.seated.iter().filter(|&&s| s).count();
+    if board.len() > 5
+        || hero >= p_n
+        || !t.seated[hero]
+        || deck.len() < (5 - board.len().min(5)) + 2 * seated.saturating_sub(1)
+    {
+        return Err("search: the spot cannot be dealt".into());
+    }
+    let k_n = n_s * cfg.oversample.clamp(1, 64) as usize;
+    let mut deals: Vec<Deal> = Vec::with_capacity(k_n);
+    for _ in 0..k_n {
+        let mut d = deck.clone();
+        rng.shuffle(&mut d);
+        let mut at = 0;
+        let mut full = [0i32; 5];
+        for (k, f) in full.iter_mut().enumerate() {
+            *f = if k < board.len() {
+                board[k]
+            } else {
+                at += 1;
+                d[at - 1]
+            };
+        }
+        let mut deal = Deal {
+            board: full,
+            bk: vec![[0; 4]; p_n],
+            rank: vec![i32::MAX; p_n],
+        };
+        for s in 0..p_n {
+            if !t.seated[s] {
+                continue;
+            }
+            let mut c = [0i32; 7];
+            if s == hero {
+                c[0] = hole[0];
+                c[1] = hole[1];
+            } else {
+                c[0] = d[at];
+                c[1] = d[at + 1];
+                at += 2;
+            }
+            c[2..].copy_from_slice(&full);
+            deal.bk[s] = [
+                bucket_of(&c[..2]),
+                bucket_of(&c[..5]),
+                bucket_of(&c[..6]),
+                bucket_of(&c),
+            ];
+            let u: Vec<u8> = c.iter().map(|&x| x as u8).collect();
+            deal.rank[s] = evaluate_7cards(u[0], u[1], u[2], u[3], u[4], u[5], u[6]) as i32;
+        }
+        deals.push(deal);
+    }
+
+    // 2. weights: how likely the network was to take each opponent's actual moves with that deal's cards
+    let mut logw = vec![0.0f64; k_n];
+    {
+        let mut f = vec![0.0f32; k_n * nf];
+        let (mut bk, mut street, mut st) =
+            (vec![[0i32; 4]; k_n], vec![0i32; k_n], vec![0.0f32; k_n]);
+        let mut lg = Vec::new();
+        for h in hist {
+            for n in 0..k_n {
+                f[n * nf..(n + 1) * nf].copy_from_slice(&h.feat);
+                bk[n] = deals[n].bk[h.seat];
+                street[n] = h.street;
+                st[n] = strength(info, h.street, deals[n].bk[h.seat][h.street as usize]);
+            }
+            net.forward_batch(&f, &bk, &street, &st, &mut lg);
+            for n in 0..k_n {
+                let p = &mut lg[n * a_n..(n + 1) * a_n];
+                softmax_legal(p, &h.legal);
+                logw[n] += (p[h.slot] as f64).max(1e-12).ln();
+            }
+        }
+    }
+    let mx = logw.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut w = vec![0.0f64; k_n];
+    let (mut z, mut z2) = (0.0f64, 0.0f64);
+    for n in 0..k_n {
+        w[n] = (logw[n] - mx).exp();
+        z += w[n];
+    }
+    for x in w.iter_mut() {
+        *x /= z;
+        z2 += *x * *x;
+    }
+    res.ess = (1.0 / z2).min(n_s as f64);
+    if k_n > n_s {
+        // systematic resampling: N deals in proportion to the weights, each then of weight 1 / N
+        let mut kept = Vec::with_capacity(n_s);
+        let u0 = rng.uniform() / n_s as f64;
+        let mut cum = w[0];
+        let mut j = 0;
+        for i in 0..n_s {
+            let pos = u0 + i as f64 / n_s as f64;
+            while cum < pos && j < k_n - 1 {
+                j += 1;
+                cum += w[j];
+            }
+            kept.push(deals[j].clone());
+        }
+        deals = kept;
+        w = vec![1.0 / n_s as f64; n_s];
+    }
+
+    // 3. every legal move on every deal (four times with continuation strategies), played out in lockstep
+    let (l, _) = t.legal();
+    let moves: Vec<usize> = (0..a_n).filter(|&a| l[a]).collect();
+    let c0 = if cfg.robust { 4 } else { 1 };
+    let m_n = moves.len();
+    let exploit = cfg.exploit_weight > 0.0 && cfg.tilts.len() >= p_n;
+    let c_n = c0 + exploit as usize; // continuation c0: the opponents as their profiles say
+    let r_n = m_n * c_n * n_s; // row r: move r / (C N), continuation (r / N) % C, deal r % N
+    let mut tabs: Vec<Table> = Vec::with_capacity(r_n);
+    for r in 0..r_n {
+        let mut u = t.clone();
+        u.board = deals[r % n_s].board.to_vec();
+        u.step(moves[r / (c_n * n_s)])?;
+        tabs.push(u);
+    }
+    let mut chips = 0.0f64;
+    for s in 0..p_n {
+        chips += t.stack[s] as f64;
+    }
+    let tourney = !ctx.pay.is_empty();
+    let st0: Vec<f64> = t.stack.iter().map(|&x| x as f64).collect();
+    let eq0 = if tourney {
+        start_equity(&st0, ctx)?
+    } else {
+        vec![0.0; p_n]
+    };
+    const CHUNK: usize = 2048;
+    let mut draw = vec![0.0f64; n_s];
+    let mut roll = Mt64::new(if cfg.rollout_seed != 0 {
+        cfg.rollout_seed
+    } else {
+        cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1)
+    });
+    let tctx = if tourney { Some(ctx) } else { None };
+    let mut lg = Vec::new();
+    for _guard in 0..200 {
+        let live: Vec<usize> = (0..r_n).filter(|&r| !tabs[r].done()).collect();
+        if live.is_empty() {
+            break;
+        }
+        if cfg.crn {
+            for x in draw.iter_mut() {
+                *x = roll.uniform();
+            }
+        }
+        for chunk in live.chunks(CHUNK) {
+            let b_n = chunk.len();
+            let mut f = vec![0.0f32; b_n * nf];
+            let (mut bk, mut street, mut st) =
+                (vec![[0i32; 4]; b_n], vec![0i32; b_n], vec![0.0f32; b_n]);
+            let mut legal = Vec::with_capacity(b_n);
+            for (i, &r) in chunk.iter().enumerate() {
+                let u = &tabs[r];
+                let d = &deals[r % n_s];
+                let s = u.actor() as usize;
+                f[i * nf..(i + 1) * nf].copy_from_slice(&features(u, info, tctx)?);
+                legal.push(u.legal().0);
+                bk[i] = d.bk[s];
+                street[i] = u.street();
+                st[i] = strength(info, u.street(), d.bk[s][u.street() as usize]);
+            }
+            net.forward_batch(&f, &bk, &street, &st, &mut lg);
+            for (i, &r) in chunk.iter().enumerate() {
+                let u = &mut tabs[r];
+                let p = &mut lg[i * a_n..(i + 1) * a_n];
+                softmax_legal(p, &legal[i]);
+                let cont = (r / n_s) % c_n;
+                let actor = u.actor() as usize;
+                if actor != hero && cont < c0 {
+                    tilt(p, cont, cfg.bias);
+                }
+                if actor != hero && cont == c0 {
+                    // this opponent as its profile says
+                    let o = cfg.tilts[actor];
+                    let mut z = 0.0f64;
+                    for (a, x) in p.iter_mut().enumerate() {
+                        *x = (*x as f64
+                            * if a == 0 {
+                                o.fold
+                            } else if a == 1 {
+                                o.call
+                            } else {
+                                o.raise
+                            }) as f32;
+                        z += *x as f64;
+                    }
+                    if z > 0.0 {
+                        for x in p.iter_mut() {
+                            *x = (*x as f64 / z) as f32;
+                        }
+                    }
+                }
+                let x = if cfg.crn {
+                    draw[r % n_s]
+                } else if cfg.rollout_seed != 0 {
+                    roll.uniform()
+                } else {
+                    rng.uniform()
+                };
+                let mut acc = 0.0f64;
+                let mut pick = 1;
+                for a in 0..a_n {
+                    if legal[i][a] {
+                        acc += p[a] as f64;
+                        if acc >= x {
+                            pick = a;
+                            break;
+                        }
+                    }
+                }
+                if !legal[i][pick] {
+                    for a in 0..a_n {
+                        if legal[i][a] {
+                            pick = a;
+                        }
+                    }
+                }
+                u.step(pick)?;
+            }
+        }
+    }
+
+    // 4. each move's value: the weighted mean result over the deals (the worst continuation, robust)
+    res.q = vec![f64::NAN; a_n];
+    for m in 0..m_n {
+        let (mut worst, mut profiled) = (f64::INFINITY, 0.0f64);
+        for c in 0..c_n {
+            let mut v = 0.0f64;
+            for n in 0..n_s {
+                let u = &tabs[(m * c_n + c) * n_s + n];
+                let pay = u.payoffs(&deals[n].rank);
+                let r = if tourney {
+                    (end_equity(&st0, &pay, ctx, &u.contrib, &u.folded, &deals[n].rank)?[hero]
+                        - eq0[hero])
+                        * chips
+                        / BB as f64
+                } else {
+                    pay[hero] / BB as f64
+                };
+                v += w[n] * r;
+            }
+            if c < c0 {
+                worst = worst.min(v);
+            } else {
+                profiled = v;
+            }
+        }
+        res.q[moves[m]] = if exploit {
+            (1.0 - cfg.exploit_weight) * worst + cfg.exploit_weight * profiled
+        } else {
+            worst
+        };
+    }
+    if res.ess < cfg.min_ess * n_s as f64 {
+        // too few effective deals: the values are noise, keep the network's policy
+        let mut hb = [0i32; 4];
+        let s0 = t.street();
+        hb[..=s0 as usize].copy_from_slice(&deals[0].bk[hero][..=s0 as usize]);
+        let mut out = Vec::new();
+        net.forward(
+            &features(t, info, tctx)?,
+            &hb,
+            s0,
+            strength(info, s0, hb[s0 as usize]),
+            &mut out,
+            None,
+        );
+        res.policy = net.policy(&out, &l);
+        res.fell_back = true;
+        return Ok(res);
+    }
+    let mut best = moves[0];
+    for &a in &moves {
+        if res.q[a] > res.q[best] {
+            best = a;
+        }
+    }
+    res.policy = vec![0.0; a_n];
+    res.policy[best] = 1.0; // greedy: the tested version
+    Ok(res)
 }
