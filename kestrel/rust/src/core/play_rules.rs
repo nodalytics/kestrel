@@ -227,7 +227,7 @@ pub fn postflop_aggression(aggressive: i64, passive: i64) -> f64 {
 }
 
 pub fn is_station(aggression: f64) -> bool {
-    aggression >= 0.0 && aggression < STATION_AGGRESSION
+    (0.0..STATION_AGGRESSION).contains(&aggression)
 }
 
 pub fn open_bet_rate(bets: i64, chances: i64) -> f64 {

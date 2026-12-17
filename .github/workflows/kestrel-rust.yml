@@ -31,9 +31,9 @@ jobs:
       - name: the Rust core
         working-directory: kestrel/rust
         run: |
-          cargo fmt --check || echo "::warning::cargo fmt would reformat (not failing the build yet)"
+          cargo fmt --check
           cargo build --release
-          cargo clippy --release -- -D warnings || echo "::warning::clippy has findings (not failing the build yet)"
+          cargo clippy --release --all-targets -- -D warnings
       - name: research's vectors, and the C++ against the Rust, model by model
         run: |
           M=research/models/ninemax T=kestrel/testdata R=kestrel/rust/target/release/core_check
