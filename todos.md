@@ -1,6 +1,6 @@
 # Open items
 
-As of 2026-12-16. Main is c167c22, Kestrel 0.5.8 is released and running on the lab, and no pull requests are open.
+As of 2026-12-17. Kestrel 0.5.8 is released and running on the lab, and no pull requests are open.
 Nothing is half-done: each item below is waiting on a decision or a new idea.
 
 ## Decisions
@@ -36,6 +36,45 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
 
   It cashes less often and finishes high more often (`kestrel/docs/design.md`, Connector files).
 - **The question:** should it be off by default, so a connector has to turn it on, or stay on?
+
+### 3. A Rust port of Kestrel
+
+- **The size:**
+  - About 14,000 lines of C++, including the Qt desktop app.
+  - Its dependencies would each need a Rust replacement or a wrapper: PokerHandEvaluator and hand-isomorphism
+    (which must match their C++ results exactly), cpp-httplib, IXWebSocket, yaml-cpp and SQLite.
+  - Qt's Rust bindings are weak, so the app would likely move to Tauri, or only the web app would be kept.
+  - The release workflows for Linux, macOS and Windows would need rebuilding.
+- **Speed:** about the same as C++ after tuning. The hot path is the network's matrix maths (`kestrel/core/src/net.cpp`:
+  OpenMP simd reductions, an AVX2 kernel picked at run time).
+  - Rust never reorders floating-point sums on its own, so those loops need explicit vector code: `std::arch`, `pulp`
+    or `wide`, with rayon for the threads.
+  - A different summation order moves the last bits of every output, so the self-test tolerances against research's
+    vectors need re-checking.
+- **What it would prevent:** of the issues a review found on 2026-12-17, only one.
+
+  | Issue | Prevented by Rust? |
+  | --- | --- |
+  | Detached WebSocket and TCP threads keep a reference to `hub.quit`, a local in `serve()` (`connectors/src/gateway.cpp`), and can read it after it is freed | Yes |
+  | A failed `POST /v1/sessions` leaves a table stuck at "starting" (`connectors/src/server.cpp:590-611`) | No |
+  | Finished tables are never removed from `hub.tables` | No |
+  | `docs/design.md` describes a WebSocket at `/v1/ws` with events that don't exist | No |
+  | The access-token file gets no permission restriction on Windows | No |
+
+  - Typed request parsing (serde) would also make crashes on bad input less likely.
+  - Rust's random-number crates give the same results on every platform. C++'s standard library doesn't guarantee
+    that, which is why macOS and Linux dealt different replay hands.
+- **Recommended instead, first:**
+  1. Fix the four C++ issues above that Rust wouldn't prevent automatically: the orphaned table, the tables never
+     removed, the thread lifetime and the WebSocket docs.
+  2. Add a CI job built with AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer that runs ctest and
+     `tools/server_check.sh`. It catches the class of bug Rust would prevent.
+- **If Rust is still wanted:**
+  - Port only the server and connector layer (`kestrel/connectors/`), where these bugs live, and keep the C++ core
+    behind a foreign-function interface (the `cxx` crate).
+  - Start with a time-boxed trial to measure the effort and the build complexity.
+  - Rust builds go on the lab: the local toolchain can't run clippy.
+- **The question:** port, partly port, or stay in C++ and add the sanitizer CI job?
 
 ## Notes, no decision needed
 
