@@ -1,0 +1,69 @@
+# Porting Kestrel to Rust
+
+The goal is a Rust Kestrel that does everything the C++ one does. The C++ keeps shipping until the Rust matches it.
+Each part is checked against the C++ before it counts as ported:
+
+- **Numbers** must be bit-identical to the C++ on Linux, or within the self-test's tolerances where the C++ itself
+  is not deterministic.
+- **Behaviour** must match the C++ checks: `ctest`, `tools/server_check.sh` and the connector platforms.
+
+The order: the core, then the connectors, then the programs, then the tests, then deployment.
+
+## 1. The core (`core/`)
+
+| C++ | Rust | Status |
+| --- | --- | --- |
+| `table.cpp`: the hand, legal moves, menus, payoffs | `src/table.rs` | ported |
+| `icm.cpp`: Malmuth-Harville, Malmuth-Weitzman, end stacks | `src/icm.rs` | ported |
+| `icm.cpp`: `field_icm` (sampled) | | to do. It uses the C++ library's random distributions, so it can only be matched statistically, as `kestrel_field_icm_check` does. |
+| `net.cpp`: features, strength, net.bin, the MLP forward pass, policy, start/end equity | `src/net.rs` | ported |
+| `net.cpp`: the sets and attn architectures, the size head | | to do. No shipped model uses them, and there are no vectors to check them against yet. |
+| `net.cpp`: `forward_batch`, `embed_hidden`, `cosine` | | to do, with the search |
+| `play_rules.cpp`: purify, the three-way fold, the pro's set, the reads, mined rules | `src/play_rules.rs` | ported |
+| `ninemax_spot.cpp`: a platform's spot to a table (`NMSpot`, `ninemax_decide`) | | to do |
+| `ninemax_search.cpp`: search | | to do |
+| `buckets.cpp`: card buckets (hand-isomorphism, PokerHandEvaluator) | | to do |
+| `headsup.cpp`, `resolve.cpp`, `texassolver.cpp`: heads-up blueprint, re-solver, TexasSolver | | to do |
+| `practice.cpp`, `luck.cpp`, `models.cpp` | | to do |
+
+**How it is checked:**
+
+- `cargo build --release`, then `core_check --vectors kestrel/testdata/vectors_nm51.json --model research/models/ninemax/nm51`.
+  This replays research's vectors with the C++ self-test's tolerances.
+- `--dump rust.json`, beside `kestrel_core_dump ... --dump cpp.json`, then
+  `tools/compare_core_dumps.py cpp.json rust.json --tol 0`.
+  This checks that every value matches the C++ bit for bit.
+- `--bench N` on both times the forward pass.
+- CI runs all of this for every shipped model (`.github/workflows/kestrel-rust.yml`).
+
+## 2. The connectors (`connectors/`)
+
+To do:
+
+- the server and its REST API (`server.cpp`);
+- sessions (`session.cpp`);
+- connector files (`connector.cpp`);
+- the ACPC codec (`codec_acpc.cpp`);
+- the gateway: WebSocket, TCP and MCP (`gateway.cpp`);
+- the store (`store.cpp`);
+- opponents, profiles and behaviour (`opponents.cpp`, `profile.cpp`, `behaviour.cpp`).
+
+## 3. The programs (`tools/`, `app/`)
+
+To do:
+
+- `kestreld`;
+- the self-test and the check tools;
+- the desktop app (Qt). Its replacement is still to decide: Tauri, or the web app alone.
+
+## 4. The tests
+
+To do: ctest's self-tests and checks, `server_check.sh`, and the test platforms in `testplatform/`.
+
+## 5. Deployment
+
+To do:
+
+- the Docker image and compose file;
+- the release workflow and its Linux, macOS and Windows packages;
+- the lab deploy.

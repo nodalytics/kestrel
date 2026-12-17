@@ -1,0 +1,16 @@
+[package]
+name = "kestrel-core"
+version = "0.1.0"
+edition = "2021"
+description = "Kestrel's core in Rust: the 9-max table, ICM, the network's inputs and forward pass, the play rules"
+license = "MIT"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+# the C++ is built at -O2/-O3 for the baseline CPU; no target-cpu here either, so the comparison is like for like
+opt-level = 3
+lto = true
+codegen-units = 1

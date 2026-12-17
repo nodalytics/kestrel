@@ -1,0 +1,60 @@
+# The Rust port of Kestrel's core (kestrel/rust/): built, checked against research's vectors with the C++ self-test's
+# tolerances, and compared value by value with the C++ core on the same vectors (kestrel_core_dump against
+# core_check --dump, tools/compare_core_dumps.py). Both are built for the baseline x86-64 CPU without fast-math, and the
+# Rust does its sums in the C++ order, so on Linux every value should be bit-identical (tolerance 0).
+name: kestrel-rust
+on:
+  push:
+    branches: [main]
+    paths: ["kestrel/**", ".github/workflows/kestrel-rust.yml"]
+  pull_request:
+    paths: ["kestrel/**", ".github/workflows/kestrel-rust.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+          cargo --version
+      - name: the C++ core (core only, Release, as the release build)
+        run: |
+          cmake -S kestrel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_CORE_ONLY=ON
+          cmake --build build --target kestrel_core_dump -j 4
+      - name: the Rust core
+        working-directory: kestrel/rust
+        run: |
+          cargo fmt --check || echo "::warning::cargo fmt would reformat (not failing the build yet)"
+          cargo build --release
+          cargo clippy --release -- -D warnings || echo "::warning::clippy has findings (not failing the build yet)"
+      - name: research's vectors, and the C++ against the Rust, model by model
+        run: |
+          M=research/models/ninemax T=kestrel/testdata R=kestrel/rust/target/release/core_check
+          fails=0
+          run() {  # run NAME MODEL VECTORS [extra args]
+            local name=$1 model=$2 vec=$3; shift 3
+            echo "::group::$name"
+            "$R" --vectors "$vec" --model "$M/$model" --dump "rust-$name.json" "$@" || fails=$((fails + 1))
+            build/kestrel_core_dump --vectors "$vec" --model "$M/$model" --dump "cpp-$name.json" "$@" || fails=$((fails + 1))
+            python3 kestrel/tools/compare_core_dumps.py "cpp-$name.json" "rust-$name.json" --tol 0 || fails=$((fails + 1))
+            echo "::endgroup::"
+          }
+          run nm17 nm17 $T/vectors_nm17.json
+          run nm30 nm30 $T/vectors_nm30.json
+          run nm37 nm37 $T/vectors_nm37.json
+          run nm46 nm46 $T/vectors_nm46.json
+          run nm51 nm51 $T/vectors_nm51.json --bench 20
+          run nm51-pro nm51-pro $T/vectors_nm51-pro.json
+          run nm51-pro2 nm51-pro2 $T/vectors_nm51-pro2.json
+          run nm46-pro nm46-pro $T/vectors_nm46-pro.json
+          run nm25-pro nm25-pro $T/vectors_nm25-pro.json
+          run nm51-pro-mined nm51-pro $T/vectors_nm51-pro-mined.json --mined $T/mined_rules_test.json
+          echo "failures: $fails"
+          test "$fails" = 0

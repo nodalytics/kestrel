@@ -1,0 +1,691 @@
+//! A 9-max network: its inputs from a table (`features`), its file (`Net::load`), its forward pass and move
+//! probabilities, and the equity terms it was trained on. A port of `core/src/net.cpp` for the MLP architecture, which
+//! every shipped model uses; a model with the sets or attn architecture, or a size head, is refused at load. The
+//! batched forward pass (`forward_batch`, for search) comes with the search port.
+
+use crate::icm::{end_stacks, icm};
+use crate::play_rules::{parse_mined_rules, MinedRule};
+use crate::table::{Rules, Table, BB, STACK};
+
+#[derive(Clone, Debug, Default)]
+pub struct NetInfo {
+    pub nfeat: usize,
+    pub actions: usize,
+    pub buckets: i32,
+    pub players: usize,
+    pub menu: String,
+    pub rules: Rules,
+    pub feat_stacks: bool,
+    pub feat_tourney: bool,
+    pub feat_bounty: f64,
+    pub feat_texture: bool,
+    pub feat_seat_angles: bool,
+    pub arch: String,
+    pub history: usize,
+    pub size_head: bool,
+    pub nbase: usize,
+    pub pre_strength: Vec<f32>,
+    /// net.json "play_rules": "pro"
+    pub pro_rules: bool,
+    pub mined: Vec<MinedRule>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TourneyCtx {
+    /// the regular prizes for places 1..P, as shares of the money at stake
+    pub pay: Vec<f64>,
+    /// each seat's bounty, as a share of the same money (empty: none)
+    pub bounty: Vec<f64>,
+    /// start_equity
+    pub eq0: Vec<f64>,
+}
+
+/// each seat's equity at the start of a hand: ICM on the regular prizes plus its chip share of all the bounties
+pub fn start_equity(stacks: &[f64], ctx: &TourneyCtx) -> Result<Vec<f64>, String> {
+    let mut eq = icm(stacks, &ctx.pay)?;
+    let mut total = 0.0f64;
+    for &x in stacks {
+        total += x;
+    }
+    let mut pool = 0.0f64;
+    for &b in &ctx.bounty {
+        pool += b;
+    }
+    if !ctx.bounty.is_empty() {
+        for j in 0..eq.len() {
+            eq[j] += pool * stacks[j] / total.max(1.0);
+        }
+    }
+    Ok(eq)
+}
+
+/// each seat's equity at the end of a hand (ICM on the stacks after it, plus the knockout terms with bounties)
+pub fn end_equity(
+    stacks: &[f64],
+    payoff: &[f64],
+    ctx: &TourneyCtx,
+    contrib: &[i64],
+    folded: &[bool],
+    ranks: &[i32],
+) -> Result<Vec<f64>, String> {
+    let end = end_stacks(stacks, payoff);
+    let mut eq = icm(&end, &ctx.pay)?;
+    if ctx.bounty.is_empty() {
+        return Ok(eq);
+    }
+    let p = stacks.len();
+    let bty = |j: usize| ctx.bounty.get(j).copied().unwrap_or(0.0);
+    let busted: Vec<bool> = (0..p).map(|j| stacks[j] > 0.0 && stacks[j] + payoff[j] <= 0.5).collect();
+    let mut k = vec![0.0f64; p];
+    // a busted player's bounty, half in cash, to the best live hand(s) among those who put in at least as much
+    for i in 0..p {
+        if !busted[i] {
+            continue;
+        }
+        let into = |j: usize| !folded[j] && contrib[j] >= contrib[i];
+        let best = (0..p).filter(|&j| into(j)).map(|j| ranks[j]).min().unwrap_or(i32::MAX);
+        let n = (0..p).filter(|&j| into(j) && ranks[j] == best).count() as i32;
+        for j in 0..p {
+            if into(j) && ranks[j] == best {
+                k[j] += bty(i) / n.max(1) as f64 / 2.0;
+            }
+        }
+    }
+    let mut left = vec![0.0f64; p];
+    let mut alive = vec![0.0f64; p];
+    for j in 0..p {
+        left[j] = (if busted[j] { 0.0 } else { bty(j) }) + k[j];
+        alive[j] = if busted[j] { 0.0 } else { end[j] };
+        eq[j] += k[j];
+    }
+    let (mut pool, mut chips) = (0.0f64, 0.0f64);
+    for j in 0..p {
+        pool += left[j];
+        chips += alive[j];
+    }
+    for j in 0..p {
+        eq[j] += pool * alive[j] / chips.max(1.0);
+    }
+    Ok(eq)
+}
+
+/// a hand's strength input: preflop from the model's table of 169 classes, else the bucket's place in [0, 1]
+pub fn strength(info: &NetInfo, street: i32, bucket: i32) -> f32 {
+    if street == 0 {
+        return info.pre_strength[bucket.min(168) as usize];
+    }
+    bucket as f32 / (info.buckets - 1) as f32
+}
+
+/// the network's inputs for the seat to act at T (research ninemax_engine features, in its order)
+pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<Vec<f32>, String> {
+    let p = t.players();
+    if t.actor() < 0 {
+        return Err("features: the hand is over".into());
+    }
+    let i = t.actor() as usize;
+    let pf = p as f32;
+    let stackf = STACK as f32;
+    let mut f: Vec<f32> = Vec::with_capacity(info.nfeat);
+    let c: Vec<f32> = t.contrib.iter().map(|&x| x as f32).collect();
+    let mut pot = 0.0f32;
+    for &x in &c {
+        pot += x;
+    }
+    pot += t.dead as f32;
+    let mine = c[i];
+    let bet = t.bet as f32;
+    let to_call = bet - mine;
+    let left = t.avail[i] as f32 - mine;
+    for j in 0..p {
+        f.push((j == i) as i32 as f32);
+    }
+    for s in 0..4 {
+        f.push((s == t.street()) as i32 as f32);
+    }
+    let need = t.needs();
+    let (mut n_live, mut n_allin, mut n_need) = (0i32, 0i32, 0i32);
+    for j in 0..p {
+        n_live += !t.folded[j] as i32;
+        n_allin += t.allin[j] as i32;
+        n_need += need[j] as i32;
+    }
+    f.push(pot / (p as i64 * STACK) as f32);
+    f.push(to_call / (pot + to_call).max(1.0));
+    f.push(mine / stackf);
+    f.push(left / stackf);
+    f.push((left / pot.max(1.0)).min(20.0) / 20.0);
+    f.push(t.raises as f32 / 4.0);
+    f.push(t.pre_raises as f32 / 4.0);
+    f.push(n_live as f32 / pf);
+    f.push(n_allin as f32 / pf);
+    f.push(n_need as f32 / pf);
+    let rel: Vec<usize> = (0..p - 1).map(|k| (i + 1 + k) % p).collect();
+    for &r in &rel {
+        f.push(!t.folded[r] as i32 as f32);
+    }
+    for &r in &rel {
+        f.push(t.allin[r] as i32 as f32);
+    }
+    for &r in &rel {
+        f.push(c[r] / stackf);
+    }
+    for &r in &rel {
+        f.push(t.acted[r] as i32 as f32);
+    }
+    for &r in &rel {
+        f.push((r as i32 == t.aggressor) as i32 as f32);
+    }
+    if info.feat_stacks || info.feat_tourney {
+        let behind: Vec<f32> = (0..p).map(|j| t.avail[j] as f32 - c[j]).collect();
+        f.push((t.avail[i] as f32 / BB as f32).ln() / 200.0f32.ln());
+        for &r in &rel {
+            f.push((behind[r] / stackf).clamp(0.0, 3.0));
+        }
+        let mut opp = 0.0f32;
+        let mut any = false;
+        for j in 0..p {
+            let x = if !t.folded[j] && j != i { behind[j] } else { 0.0 };
+            opp = if any { opp.max(x) } else { x };
+            any = true;
+        }
+        f.push((left.min(opp) / stackf).clamp(0.0, 3.0));
+    }
+    if info.feat_tourney {
+        let ctx = ctx.ok_or("features: a tournament network needs payouts and ICM equities")?;
+        for j in 0..p {
+            f.push(ctx.pay[j] as f32 * pf);
+        }
+        if info.feat_bounty > 0.0 {
+            // every seat's bounty, mine first
+            let b = |j: usize| if j < ctx.bounty.len() { ctx.bounty[j] as f32 * pf } else { 0.0 };
+            f.push(b(i));
+            for &r in &rel {
+                f.push(b(r));
+            }
+        }
+        f.push(ctx.eq0[i] as f32 * pf);
+        for &r in &rel {
+            f.push(ctx.eq0[r] as f32 * pf);
+        }
+        let mut tot = 0.0f32;
+        for j in 0..p {
+            tot += t.stack[j] as f32;
+        }
+        let share = (t.stack[i] as f32 / tot).max(1e-6);
+        f.push((ctx.eq0[i] as f32 / share).clamp(0.0, 5.0));
+    }
+    if info.feat_texture {
+        // the betting so far per street, then the board's texture (research board_texture)
+        for s in 0..4 {
+            for k in 0..3 {
+                f.push((t.hist[s][k] as f32 / 4.0).min(1.0));
+            }
+        }
+        let shown = [0usize, 3, 4, 5][t.street() as usize];
+        if t.board.len() < shown {
+            return Err("features: a texture network needs the board cards (Table::board)".into());
+        }
+        let mut rc = [0i32; 13];
+        let mut sc = [0i32; 4];
+        let mut top = -1i32;
+        for &card in &t.board[..shown] {
+            rc[(card / 4) as usize] += 1;
+            sc[(card % 4) as usize] += 1;
+            top = top.max(card / 4);
+        }
+        let mut present = [0i32; 14];
+        let (mut distinct, mut pair, mut trips, mut broad, mut smax, mut win) = (0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
+        present[0] = (rc[12] > 0) as i32; // the ace also low
+        for r in 0..13 {
+            present[r + 1] = (rc[r] > 0) as i32;
+            distinct += (rc[r] > 0) as i32;
+            pair |= (rc[r] >= 2) as i32;
+            trips |= (rc[r] >= 3) as i32;
+        }
+        for &n in &rc[8..13] {
+            broad += n;
+        }
+        for &n in &sc {
+            smax = smax.max(n);
+        }
+        for w in 0..=9 {
+            win = win.max(present[w..w + 5].iter().sum());
+        }
+        let on = if shown > 0 { 1.0f32 } else { 0.0 };
+        f.push(on * smax as f32 / 5.0);
+        f.push(on * pair as f32);
+        f.push(on * trips as f32);
+        f.push(on * distinct as f32 / 5.0);
+        f.push(on * win as f32 / 5.0);
+        f.push(on * top.max(0) as f32 / 12.0);
+        f.push(on * broad as f32 / 5.0);
+    }
+    // (cos, sin) of 2 pi k / n, k the position among the n seated from the button (heads-up: the small blind)
+    let angles = || {
+        let n = t.stack.iter().filter(|&&s| s > 0).count();
+        let (mut cs, mut sn) = (vec![0.0f32; p], vec![0.0f32; p]);
+        let mut rank = 0usize;
+        for j in 0..p {
+            if t.stack[j] <= 0 {
+                continue;
+            }
+            let k = if n == 2 { rank } else { (rank + 1) % n };
+            let ang = 2.0f32 * 3.14159265358979f32 * k as f32 / n as f32;
+            cs[j] = ang.cos();
+            sn[j] = ang.sin();
+            rank += 1;
+        }
+        (cs, sn)
+    };
+    if info.feat_seat_angles {
+        let (cs, sn) = angles();
+        f.push(cs[i]);
+        f.push(sn[i]);
+        for &r in &rel {
+            f.push(cs[r]);
+            f.push(sn[r]);
+        }
+    }
+    if info.history > 0 {
+        // the hand as tokens: its last actions, then every seat (research history_tokens)
+        let h = info.history as i64;
+        let nev = t.ev.len() as i64;
+        for k in 0..h {
+            // the last H actions, oldest first, empty slots first (all zero)
+            let idx = nev - h + k;
+            if idx < 0 {
+                f.extend([0.0f32; 9]);
+                continue;
+            }
+            let e = t.ev[idx as usize];
+            let r = ((e[0] as i64 - i as i64 - 1) % p as i64 + p as i64) % p as i64; // 0..P-2 the others, P-1 me
+            let kind = e[2] as i32;
+            f.push(1.0);
+            f.push(r as f32 / (p - 1) as f32);
+            f.push((r == p as i64 - 1) as i32 as f32);
+            f.push(e[1] / 3.0);
+            for q in 0..4 {
+                f.push((kind == q) as i32 as f32);
+            }
+            f.push((e[3] / 10.0).min(1.0));
+        }
+        let (cs, sn) = angles();
+        let mut order = rel.clone();
+        order.push(i); // the others after me, then me
+        for (q, &j) in order.iter().enumerate() {
+            let on = if t.stack[j] > 0 { 1.0f32 } else { 0.0 };
+            let eq = match ctx {
+                Some(cx) if j < cx.eq0.len() => cx.eq0[j] as f32 * pf,
+                _ => 0.0,
+            };
+            let behind = ((t.avail[j] as f32 - c[j]) / stackf).clamp(0.0, 3.0);
+            let v: [f32; 12] = [
+                1.0,
+                (j == i) as i32 as f32,
+                q as f32 / (p - 1) as f32,
+                !t.folded[j] as i32 as f32,
+                t.allin[j] as i32 as f32,
+                c[j] / stackf,
+                behind,
+                eq,
+                t.acted[j] as i32 as f32,
+                (j as i32 == t.aggressor) as i32 as f32,
+                cs[j],
+                sn[j],
+            ];
+            for x in v {
+                f.push(x * on);
+            }
+        }
+    }
+    let (l, tg) = t.legal();
+    let (s, a) = (t.menu().s, t.menu().a);
+    let frac: Vec<f32> = (0..s).map(|k| ((tg[k] - bet) / pot.max(1.0)).clamp(0.0, 10.0) / 10.0).collect();
+    let lf = |x: bool| x as i32 as f32;
+    if info.size_head {
+        // fold, call, all-in legal; any raise; the smallest and largest legal raise; sizes; flags
+        f.push(lf(l[0]));
+        f.push(lf(l[1]));
+        f.push(lf(l[a - 1]));
+        let mut anyr = false;
+        let (mut lo, mut hi) = (9.0f32, -9.0f32);
+        for k in 0..s {
+            if l[2 + k] {
+                anyr = true;
+                lo = lo.min(frac[k]);
+                hi = hi.max(frac[k]);
+            }
+        }
+        f.push(lf(anyr));
+        f.push(if anyr { lo } else { 0.0 });
+        f.push(if anyr { hi } else { 0.0 });
+        for k in 0..s {
+            f.push(frac[k] * lf(l[2 + k]));
+        }
+        for k in 0..s {
+            f.push(lf(l[2 + k]));
+        }
+    } else {
+        for &x in &l {
+            f.push(lf(x));
+        }
+        for k in 0..s {
+            f.push(frac[k] * lf(l[2 + k]));
+        }
+    }
+    if f.len() != info.nfeat {
+        return Err(format!("features: {} features, the network reads {}", f.len(), info.nfeat));
+    }
+    Ok(f)
+}
+
+fn half_to_float(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let mut exp = ((h >> 10) & 0x1f) as u32;
+    let mut man = (h & 0x3ff) as u32;
+    let bits = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            exp = 127 - 15 + 1;
+            while man & 0x400 == 0 {
+                man <<= 1;
+                exp -= 1;
+            }
+            sign | (exp << 23) | ((man & 0x3ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (man << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[derive(Clone, Debug, Default)]
+struct Lin {
+    out: usize,
+    inp: usize,
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Lin {
+    /// y = W x + b, each output's sum taken in order from the first input (as the C++ linear())
+    fn apply(&self, x: &[f32], y: &mut [f32]) {
+        for o in 0..self.out {
+            let r = &self.w[o * self.inp..(o + 1) * self.inp];
+            let mut s = 0.0f32;
+            for k in 0..self.inp {
+                s += r[k] * x[k];
+            }
+            y[o] = s + self.b[o];
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Ln {
+    w: Vec<f32>,
+    b: Vec<f32>,
+}
+
+impl Ln {
+    /// layer norm: the mean and variance in f64, the scaling in f32 (as the C++ layernorm())
+    fn apply(&self, x: &[f32], y: &mut [f32]) {
+        let n = x.len();
+        let mut m = 0.0f64;
+        for &v in x {
+            m += v as f64;
+        }
+        m /= n as f64;
+        let mut var = 0.0f64;
+        for &v in x {
+            var += (v as f64 - m) * (v as f64 - m);
+        }
+        var /= n as f64;
+        let inv = (1.0 / (var + 1e-5).sqrt()) as f32;
+        let mf = m as f32;
+        for k in 0..n {
+            y[k] = (x[k] - mf) * inv * self.w[k] + self.b[k];
+        }
+    }
+}
+
+fn gelu(z: f32) -> f32 {
+    0.5f32 * z * (1.0f32 + crate::erff(z * 0.707_106_781_186_547_52_f32))
+}
+
+pub struct Net {
+    info: NetInfo,
+    emb: [Vec<f32>; 4],
+    emb_rows: [usize; 4],
+    emb_dim: usize,
+    hidden: usize,
+    inp: Lin,
+    pi: Lin,
+    v: Lin,
+    bln: Vec<Ln>,
+    b1: Vec<Lin>,
+    b2: Vec<Lin>,
+    norm: Ln,
+}
+
+impl Net {
+    /// a model directory: net.json (the shapes and settings) and net.bin (every tensor in order, as float16)
+    pub fn load(dir: &str) -> Result<Net, String> {
+        let text = std::fs::read_to_string(format!("{dir}/net.json")).map_err(|_| format!("no {dir}/net.json"))?;
+        let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{dir}/net.json: {e}"))?;
+        let num = |k: &str| j[k].as_u64().ok_or(format!("net.json: no {k}"));
+        let feats = &j["features"];
+        let fbool = |k: &str| feats.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        let mut info = NetInfo {
+            nfeat: num("nfeat")? as usize,
+            actions: num("actions")? as usize,
+            buckets: num("buckets")? as i32,
+            players: j.get("players").and_then(|v| v.as_u64()).unwrap_or(9) as usize,
+            menu: j["menu"].as_str().ok_or("net.json: no menu")?.to_string(),
+            feat_stacks: fbool("stacks"),
+            feat_tourney: fbool("tourney"),
+            feat_bounty: feats.get("bounty").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            feat_seat_angles: fbool("seat_angles"),
+            feat_texture: fbool("texture"),
+            history: feats.get("history").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            size_head: j.get("size_head").and_then(|v| v.as_bool()).unwrap_or(false),
+            nbase: j.get("nbase").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
+            arch: j.get("arch").and_then(|v| v.as_str()).unwrap_or("mlp").to_string(),
+            ..Default::default()
+        };
+        info.rules = Rules {
+            ante_bb: j.get("ante_bb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            open_limp: j.get("open_limp").and_then(|v| v.as_bool()).unwrap_or(true),
+            rake: j.get("rake").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            rake_cap_bb: j.get("rake_cap_bb").and_then(|v| v.as_f64()).unwrap_or(0.0),
+            ..Rules::new()
+        };
+        info.pre_strength = j["pre_strength"]
+            .as_array()
+            .ok_or("net.json: no pre_strength")?
+            .iter()
+            .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+            .collect();
+        let rules = j.get("play_rules").and_then(|v| v.as_str()).unwrap_or("standard");
+        if rules != "standard" && rules != "pro" {
+            return Err(format!("net.json: unknown play_rules {rules}"));
+        }
+        info.pro_rules = rules == "pro";
+        if let Some(m) = j.get("mined_rules") {
+            info.mined = parse_mined_rules(m)?;
+        }
+        if info.arch != "mlp" || info.size_head {
+            return Err(format!(
+                "net.json: arch {}{} is not ported to Rust yet (the C++ Kestrel plays it)",
+                info.arch,
+                if info.size_head { " with a size head" } else { "" }
+            ));
+        }
+
+        let bin = std::fs::read(format!("{dir}/net.bin")).map_err(|_| format!("no {dir}/net.bin"))?;
+        let mut at = 0usize;
+        let tensors = j["tensors"].as_array().ok_or("net.json: no tensors")?;
+        let nblocks = tensors
+            .iter()
+            .filter_map(|t| t[0].as_str())
+            .filter_map(|n| n.strip_prefix("blocks.")?.split('.').next()?.parse::<usize>().ok())
+            .map(|k| k + 1)
+            .max()
+            .unwrap_or(0);
+        let mut net = Net {
+            info,
+            emb: Default::default(),
+            emb_rows: [0; 4],
+            emb_dim: 0,
+            hidden: 0,
+            inp: Lin::default(),
+            pi: Lin::default(),
+            v: Lin::default(),
+            bln: vec![Ln::default(); nblocks],
+            b1: vec![Lin::default(); nblocks],
+            b2: vec![Lin::default(); nblocks],
+            norm: Ln::default(),
+        };
+        for t in tensors {
+            let name = t[0].as_str().ok_or("net.json: a tensor without a name")?;
+            let shape: Vec<usize> =
+                t[1].as_array().ok_or("net.json: a tensor without a shape")?.iter().map(|d| d.as_u64().unwrap_or(0) as usize).collect();
+            let n: usize = shape.iter().product();
+            if at + 2 * n > bin.len() {
+                return Err("net.bin is shorter than net.json says".into());
+            }
+            let data: Vec<f32> =
+                bin[at..at + 2 * n].chunks_exact(2).map(|b| half_to_float(u16::from_le_bytes([b[0], b[1]]))).collect();
+            at += 2 * n;
+            let lin_w = |l: &mut Lin, data: Vec<f32>| {
+                l.out = shape[0];
+                l.inp = shape[1];
+                l.w = data;
+            };
+            if name.starts_with("belief.") {
+                continue; // a training-only output (the belief head)
+            } else if let Some(rest) = name.strip_prefix("emb.") {
+                let s = rest.as_bytes()[0] as usize - b'0' as usize;
+                net.emb_rows[s] = shape[0];
+                net.emb_dim = shape[1];
+                net.emb[s] = data;
+            } else if name == "inp.weight" {
+                net.hidden = shape[0];
+                lin_w(&mut net.inp, data);
+            } else if name == "inp.bias" {
+                net.inp.b = data;
+            } else if name == "pi.weight" {
+                lin_w(&mut net.pi, data);
+            } else if name == "pi.bias" {
+                net.pi.b = data;
+            } else if name == "v.weight" {
+                lin_w(&mut net.v, data);
+            } else if name == "v.bias" {
+                net.v.b = data;
+            } else if name == "norm.weight" {
+                net.norm.w = data;
+            } else if name == "norm.bias" {
+                net.norm.b = data;
+            } else if let Some(rest) = name.strip_prefix("blocks.") {
+                let mut it = rest.split('.');
+                let k: usize = it.next().and_then(|x| x.parse().ok()).ok_or(format!("unexpected tensor {name}"))?;
+                let part = it.next().unwrap_or("");
+                let is_w = name.ends_with(".weight");
+                match (part, is_w) {
+                    ("0", true) => net.bln[k].w = data,
+                    ("0", false) => net.bln[k].b = data,
+                    ("1", true) => lin_w(&mut net.b1[k], data),
+                    ("1", false) => net.b1[k].b = data,
+                    ("3", true) => lin_w(&mut net.b2[k], data),
+                    ("3", false) => net.b2[k].b = data,
+                    _ => return Err(format!("unexpected tensor {name}")),
+                }
+            } else {
+                return Err(format!("unexpected tensor {name} (an architecture not ported to Rust yet)"));
+            }
+        }
+        if at != bin.len() {
+            return Err("net.bin is longer than net.json says".into());
+        }
+        if net.inp.inp != net.info.nfeat + 4 * net.emb_dim + 1 {
+            return Err("net.json: input size mismatch".into());
+        }
+        Ok(net)
+    }
+
+    pub fn info(&self) -> &NetInfo {
+        &self.info
+    }
+
+    /// the move logits and the value for one spot; hidden, when given, gets the last hidden layer (after the norm)
+    pub fn forward(
+        &self,
+        feat: &[f32],
+        bk: &[i32; 4],
+        street: i32,
+        st: f32,
+        logits: &mut Vec<f32>,
+        hidden: Option<&mut Vec<f32>>,
+    ) -> f32 {
+        let mut x: Vec<f32> = Vec::with_capacity(self.inp.inp);
+        x.extend_from_slice(feat);
+        for s in 0..4 {
+            let row = (bk[s].max(0) as usize).min(self.emb_rows[s] - 1);
+            let on = if street >= s as i32 { 1.0f32 } else { 0.0 };
+            let e = &self.emb[s][row * self.emb_dim..(row + 1) * self.emb_dim];
+            x.extend(e.iter().map(|&w| w * on));
+        }
+        x.push(st);
+        let h_n = self.hidden;
+        let (mut h, mut a, mut b) = (vec![0.0f32; h_n], vec![0.0f32; h_n], vec![0.0f32; h_n]);
+        self.inp.apply(&x, &mut h);
+        for k in 0..self.b1.len() {
+            self.bln[k].apply(&h, &mut a);
+            self.b1[k].apply(&a, &mut b);
+            for z in b.iter_mut() {
+                *z = gelu(*z);
+            }
+            self.b2[k].apply(&b, &mut a);
+            for q in 0..h_n {
+                h[q] += a[q];
+            }
+        }
+        self.norm.apply(&h, &mut a);
+        logits.clear();
+        logits.resize(self.pi.out, 0.0);
+        self.pi.apply(&a, logits);
+        let mut value = [0.0f32];
+        self.v.apply(&a, &mut value);
+        if let Some(hd) = hidden {
+            hd.clear();
+            hd.extend_from_slice(&a);
+        }
+        value[0]
+    }
+
+    /// the move probabilities: a softmax over the legal moves (illegal ones 0)
+    pub fn policy(&self, logits: &[f32], legal: &[bool]) -> Vec<f32> {
+        let mut p = vec![0.0f32; logits.len()];
+        let mut mx = f32::NEG_INFINITY;
+        for k in 0..logits.len() {
+            if legal[k] {
+                mx = mx.max(logits[k]);
+            }
+        }
+        let mut z = 0.0f64;
+        for k in 0..logits.len() {
+            if legal[k] {
+                p[k] = (logits[k] - mx).exp();
+                z += p[k] as f64;
+            }
+        }
+        for q in p.iter_mut() {
+            *q = (*q as f64 / z) as f32;
+        }
+        p
+    }
+}
