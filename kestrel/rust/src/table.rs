@@ -22,7 +22,10 @@ pub struct Rules {
 
 impl Rules {
     pub fn new() -> Self {
-        Rules { open_limp: true, ..Default::default() }
+        Rules {
+            open_limp: true,
+            ..Default::default()
+        }
     }
 }
 
@@ -58,7 +61,11 @@ impl Menu {
                 m.max_post = 2;
             }
             "medium" | "mtt" => {
-                m.opens = if name == "mtt" { bb(&[2.0, 2.5, 3.0]) } else { bb(&[2.5]) };
+                m.opens = if name == "mtt" {
+                    bb(&[2.0, 2.5, 3.0])
+                } else {
+                    bb(&[2.5])
+                };
                 m.rer = vec![vec![3.0], vec![2.3]];
                 m.max_pre = 4;
                 m.hb = vec![0.33, 0.75, 1.5];
@@ -81,7 +88,9 @@ impl Menu {
                 // 16 sizes log-spaced over each range, rounded to 4 decimals as Python writes them
                 let geom = |lo: f64, hi: f64| {
                     (0..16)
-                        .map(|k| ((lo * (hi / lo).powf(k as f64 / 15.0) * 1e4).round() / 1e4) as f32)
+                        .map(|k| {
+                            ((lo * (hi / lo).powf(k as f64 / 15.0) * 1e4).round() / 1e4) as f32
+                        })
                         .collect::<Vec<f32>>()
                 };
                 m.opens = bb(&geom(2.0, 4.0));
@@ -100,7 +109,16 @@ impl Menu {
     }
 
     pub fn finish(&mut self) {
-        let mut s = [self.opens.len(), self.hb.len(), self.hr.len(), self.mb.len(), self.mr.len()].into_iter().max().unwrap();
+        let mut s = [
+            self.opens.len(),
+            self.hb.len(),
+            self.hr.len(),
+            self.mb.len(),
+            self.mr.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
         for r in &self.rer {
             s = s.max(r.len());
         }
@@ -229,7 +247,11 @@ impl Table {
     }
 
     pub fn needs(&self) -> Vec<bool> {
-        (0..self.p).map(|j| !self.folded[j] && !self.allin[j] && (!self.acted[j] || self.contrib[j] < self.bet)).collect()
+        (0..self.p)
+            .map(|j| {
+                !self.folded[j] && !self.allin[j] && (!self.acted[j] || self.contrib[j] < self.bet)
+            })
+            .collect()
     }
 
     fn advance(&mut self) {
@@ -239,7 +261,9 @@ impl Table {
                 return;
             }
             let n_live = self.folded.iter().filter(|&&f| !f).count();
-            let can_act = (0..self.p).filter(|&j| !self.folded[j] && !self.allin[j]).count();
+            let can_act = (0..self.p)
+                .filter(|&j| !self.folded[j] && !self.allin[j])
+                .count();
             let alone = n_live <= 1;
             self.actor = -1;
             if !alone {
@@ -290,7 +314,11 @@ impl Table {
             }
         } else {
             let fr = if multi {
-                if unopened { &m.mb } else { &m.mr }
+                if unopened {
+                    &m.mb
+                } else {
+                    &m.mr
+                }
             } else if unopened {
                 &m.hb
             } else {
@@ -315,8 +343,13 @@ impl Table {
         let i = self.actor as usize;
         let to_call = self.bet - self.contrib[i];
         let t = self.targets();
-        let cap = if self.street == 0 { m.max_pre } else { m.max_post };
-        let others = (0..self.p).any(|j| j != i && !self.folded[j] && !self.allin[j] && self.avail[j] > self.bet);
+        let cap = if self.street == 0 {
+            m.max_pre
+        } else {
+            m.max_post
+        };
+        let others = (0..self.p)
+            .any(|j| j != i && !self.folded[j] && !self.allin[j] && self.avail[j] > self.bet);
         let reopened = !self.acted[i] && others;
         let stk = self.avail[i];
         let mut any_size = false;
@@ -341,7 +374,9 @@ impl Table {
             && stk >= (self.rules.early_shove_bb * BB as f64).round() as i64
         {
             // players still to act: the seats after this one, then the blinds
-            let behind = (0..self.p).filter(|&j| self.stack[j] > 0 && !self.folded[j] && (j > i || j <= 1)).count();
+            let behind = (0..self.p)
+                .filter(|&j| self.stack[j] > 0 && !self.folded[j] && (j > i || j <= 1))
+                .count();
             if behind >= 6 {
                 shove = false;
             }
@@ -352,7 +387,10 @@ impl Table {
         }
         l[1] = call;
         l[m.a - 1] = shove;
-        let tout = t.iter().map(|&x| if x.is_nan() { 0.0 } else { x }).collect();
+        let tout = t
+            .iter()
+            .map(|&x| if x.is_nan() { 0.0 } else { x })
+            .collect();
         (l, tout)
     }
 
@@ -363,7 +401,7 @@ impl Table {
         }
         let i = self.actor as usize;
         let s = self.menu.s;
-        let (fold, call, size) = (a == 0, a == 1, a >= 2 && a < 2 + s);
+        let (fold, call, size) = (a == 0, a == 1, (2..2 + s).contains(&a));
         let stk = self.avail[i];
         let mut total = if size { t[a - 2] as i64 } else { stk };
         if call {
@@ -372,7 +410,15 @@ impl Table {
         if fold {
             total = self.contrib[i];
         }
-        let kind = if fold { 0 } else if call { 1 } else if size { 2 } else { 3 };
+        let kind = if fold {
+            0
+        } else if call {
+            1
+        } else if size {
+            2
+        } else {
+            3
+        };
         self.commit(i, fold, call, total, kind);
         Ok(())
     }
@@ -475,7 +521,11 @@ impl Table {
                 }
             }
             if nw == 0 && pot > 0.0 {
-                let bl = (0..p).filter(|&j| !self.folded[j]).map(|j| ranks[j]).min().unwrap_or(big);
+                let bl = (0..p)
+                    .filter(|&j| !self.folded[j])
+                    .map(|j| ranks[j])
+                    .min()
+                    .unwrap_or(big);
                 for j in 0..p {
                     if !self.folded[j] && ranks[j] == bl {
                         w[j] = true;
@@ -491,8 +541,14 @@ impl Table {
             prev = l;
         }
         if self.dead > 0 {
-            let bl = (0..p).filter(|&j| !self.folded[j]).map(|j| ranks[j]).min().unwrap_or(big);
-            let n = (0..p).filter(|&j| !self.folded[j] && ranks[j] == bl).count() as i32;
+            let bl = (0..p)
+                .filter(|&j| !self.folded[j])
+                .map(|j| ranks[j])
+                .min()
+                .unwrap_or(big);
+            let n = (0..p)
+                .filter(|&j| !self.folded[j] && ranks[j] == bl)
+                .count() as i32;
             for j in 0..p {
                 if !self.folded[j] && ranks[j] == bl {
                     win[j] += self.dead as f64 / n.max(1) as f64;

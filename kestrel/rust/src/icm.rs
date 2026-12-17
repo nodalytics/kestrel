@@ -98,7 +98,11 @@ pub fn end_stacks(start: &[f64], payoff: &[f64]) -> Vec<f64> {
         .zip(payoff)
         .map(|(&s, &p)| {
             let after = s + p;
-            if after <= 0.5 { s * 1e-9 } else { after }
+            if after <= 0.5 {
+                s * 1e-9
+            } else {
+                after
+            }
         })
         .collect()
 }

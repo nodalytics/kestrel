@@ -24,10 +24,23 @@ struct Check {
 
 impl Check {
     fn new(name: &'static str, tol: f64) -> Self {
-        Check { name, tol, relative: false, worst: 0.0, n: 0, bad: 0, first: String::new() }
+        Check {
+            name,
+            tol,
+            relative: false,
+            worst: 0.0,
+            n: 0,
+            bad: 0,
+            first: String::new(),
+        }
     }
     fn cmp(&mut self, got: f64, want: f64, at: &dyn Fn() -> String) {
-        let e = (got - want).abs() / if self.relative { want.abs().max(1.0) } else { 1.0 };
+        let e = (got - want).abs()
+            / if self.relative {
+                want.abs().max(1.0)
+            } else {
+                1.0
+            };
         self.worst = self.worst.max(e);
         self.n += 1;
         if !(e <= self.tol) {
@@ -55,23 +68,34 @@ struct Dump {
 }
 
 fn arg(args: &[String], k: &str) -> Option<String> {
-    args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned()
+    args.iter()
+        .position(|a| a == k)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
 }
 
 fn ints(v: &Value) -> Vec<i64> {
-    v.as_array().map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0)).collect()).unwrap_or_default()
+    v.as_array()
+        .map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0)).collect())
+        .unwrap_or_default()
 }
 fn floats(v: &Value) -> Vec<f64> {
-    v.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default()
+    v.as_array()
+        .map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect())
+        .unwrap_or_default()
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (Some(vfile), Some(model)) = (arg(&args, "--vectors"), arg(&args, "--model")) else {
-        eprintln!("usage: core_check --vectors FILE --model DIR [--mined FILE] [--dump OUT] [--bench N]");
+        eprintln!(
+            "usage: core_check --vectors FILE --model DIR [--mined FILE] [--dump OUT] [--bench N]"
+        );
         std::process::exit(2);
     };
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(&vfile).expect("the vectors file")).expect("JSON");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(&vfile).expect("the vectors file"))
+            .expect("JSON");
     let net = Net::load(&model).unwrap_or_else(|e| {
         eprintln!("core_check: {e}");
         std::process::exit(2)
@@ -79,21 +103,35 @@ fn main() {
     let info = net.info().clone();
     let mined = match arg(&args, "--mined") {
         Some(f) => {
-            let j: Value = serde_json::from_str(&std::fs::read_to_string(f).expect("the mined rules file")).expect("JSON");
+            let j: Value =
+                serde_json::from_str(&std::fs::read_to_string(f).expect("the mined rules file"))
+                    .expect("JSON");
             parse_mined_rules(&j["rules"]).expect("mined rules")
         }
         None => info.mined.clone(),
     };
     let menu = Menu::named(&info.menu).expect("menu");
 
-    let (mut actor, mut street, mut legal, mut targets) =
-        (Check::new("actor", 0.0), Check::new("street", 0.0), Check::new("legal", 0.0), Check::new("targets", 0.0));
+    let (mut actor, mut street, mut legal, mut targets) = (
+        Check::new("actor", 0.0),
+        Check::new("street", 0.0),
+        Check::new("legal", 0.0),
+        Check::new("targets", 0.0),
+    );
     let mut feat = Check::new("features", 2e-5);
     feat.relative = true;
-    let (mut strc, mut logit, mut value, mut pay) =
-        (Check::new("strength", 1e-5), Check::new("logits", 2e-3), Check::new("value", 2e-3), Check::new("payoffs", 1e-2));
-    let (mut eq0c, mut done, mut icmc, mut rules) =
-        (Check::new("start ICM", 1e-5), Check::new("hand over", 0.0), Check::new("ICM cases", 1e-5), Check::new("play rules (pro)", 5e-3));
+    let (mut strc, mut logit, mut value, mut pay) = (
+        Check::new("strength", 1e-5),
+        Check::new("logits", 2e-3),
+        Check::new("value", 2e-3),
+        Check::new("payoffs", 1e-2),
+    );
+    let (mut eq0c, mut done, mut icmc, mut rules) = (
+        Check::new("start ICM", 1e-5),
+        Check::new("hand over", 0.0),
+        Check::new("ICM cases", 1e-5),
+        Check::new("play rules (pro)", 5e-3),
+    );
     let mut d = Dump::default();
     // the forward pass's inputs, kept for --bench
     let mut spots: Vec<(Vec<f32>, [i32; 4], i32, f32)> = Vec::new();
@@ -102,7 +140,9 @@ fn main() {
     for (h, hd) in hands.iter().enumerate() {
         let stacks = ints(&hd["stacks"]);
         let mut t = Table::new(&stacks, &menu, &info.rules).expect("table");
-        let cards: Option<Vec<i32>> = hd.get("cards").map(|c| ints(c).iter().map(|&x| x as i32).collect());
+        let cards: Option<Vec<i32>> = hd
+            .get("cards")
+            .map(|c| ints(c).iter().map(|&x| x as i32).collect());
         if let Some(cd) = &cards {
             let at = 2 * stacks.len();
             if cd.len() >= at + 5 {
@@ -123,7 +163,12 @@ fn main() {
                 d.eq0.push(ctx.eq0[j]);
             }
         }
-        let bks: Vec<Vec<i64>> = hd["buckets"].as_array().expect("buckets").iter().map(ints).collect();
+        let bks: Vec<Vec<i64>> = hd["buckets"]
+            .as_array()
+            .expect("buckets")
+            .iter()
+            .map(ints)
+            .collect();
         for (s, st) in hd["steps"].as_array().expect("steps").iter().enumerate() {
             let w = || format!("hand {h} step {s}");
             let want_actor = st["actor"].as_i64().unwrap() as i32;
@@ -135,10 +180,14 @@ fn main() {
             }
             let (l, tg) = t.legal();
             for (k, x) in ints(&st["legal"]).iter().enumerate() {
-                legal.cmp(l[k] as i32 as f64, *x as f64, &|| format!("{} slot {k}", w()));
+                legal.cmp(l[k] as i32 as f64, *x as f64, &|| {
+                    format!("{} slot {k}", w())
+                });
             }
             for (k, x) in ints(&st["targets"]).iter().enumerate() {
-                targets.cmp(tg[k] as i64 as f64, *x as f64, &|| format!("{} size {k}", w()));
+                targets.cmp(tg[k] as i64 as f64, *x as f64, &|| {
+                    format!("{} size {k}", w())
+                });
             }
             d.legal.extend(l.iter().map(|&x| x as i32 as f64));
             d.targets.extend(tg.iter().map(|&x| x as f64));
@@ -149,7 +198,12 @@ fn main() {
             }
             d.feat.extend(f.iter().map(|&x| x as f64));
             let i = t.actor() as usize;
-            let bk = [bks[i][0] as i32, bks[i][1] as i32, bks[i][2] as i32, bks[i][3] as i32];
+            let bk = [
+                bks[i][0] as i32,
+                bks[i][1] as i32,
+                bks[i][2] as i32,
+                bks[i][3] as i32,
+            ];
             let sv = strength(&info, t.street(), bk[t.street() as usize]);
             let want_st = st["strength"].as_f64().unwrap();
             strc.cmp(sv as f64, want_st, &w);
@@ -175,10 +229,15 @@ fn main() {
                 }
                 d.rules.extend(p.iter().map(|&x| x as f64));
             }
-            t.step(st["action"].as_u64().unwrap() as usize).expect("step");
+            t.step(st["action"].as_u64().unwrap() as usize)
+                .expect("step");
         }
         done.cmp(t.done() as i32 as f64, 1.0, &|| format!("hand {h}"));
-        done.cmp(t.showdown() as i32 as f64, hd["showdown"].as_bool().unwrap() as i32 as f64, &|| format!("hand {h} showdown"));
+        done.cmp(
+            t.showdown() as i32 as f64,
+            hd["showdown"].as_bool().unwrap() as i32 as f64,
+            &|| format!("hand {h} showdown"),
+        );
         let ranks: Vec<i32> = ints(&hd["ranks"]).iter().map(|&x| x as i32).collect();
         let u = t.payoffs(&ranks);
         for (j, x) in floats(&hd["payoffs"]).iter().enumerate() {
@@ -187,7 +246,13 @@ fn main() {
         d.payoffs.extend(u);
     }
     let mut ncases = 0;
-    for (c, cs) in v["icm"].as_array().map(|a| a.as_slice()).unwrap_or(&[]).iter().enumerate() {
+    for (c, cs) in v["icm"]
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .enumerate()
+    {
         let e = icm(&floats(&cs["stacks"]), &floats(&cs["pay"])).expect("icm");
         for (j, x) in floats(&cs["eq"]).iter().enumerate() {
             icmc.cmp(e[j], *x, &|| format!("case {c}"));
@@ -230,13 +295,21 @@ fn main() {
         }
         let got = icm_mw(&st, &payv).expect("icm_mw");
         for j in 0..p {
-            mwc.cmp(got[j], reference[j], &|| format!("MW {p} players, seat {j}"));
+            mwc.cmp(got[j], reference[j], &|| {
+                format!("MW {p} players, seat {j}")
+            });
         }
     }
 
-    println!("kestrel core (Rust): {} 9-max hands, {ncases} ICM cases ({vfile})", hands.len());
+    println!(
+        "kestrel core (Rust): {} 9-max hands, {ncases} ICM cases ({vfile})",
+        hands.len()
+    );
     let mut ok = true;
-    for k in [&actor, &street, &legal, &targets, &feat, &strc, &logit, &value, &done, &pay, &eq0c, &icmc, &rules, &mwc] {
+    for k in [
+        &actor, &street, &legal, &targets, &feat, &strc, &logit, &value, &done, &pay, &eq0c, &icmc,
+        &rules, &mwc,
+    ] {
         println!(
             "  {:<6} {:<20} {:>7} checks, worst error {:.2e} (tolerance {:.0e})",
             if k.bad > 0 { "FAIL" } else { "ok" },
@@ -265,7 +338,10 @@ fn main() {
             }
         }
         let us = t0.elapsed().as_secs_f64() * 1e6 / (n * spots.len()) as f64;
-        println!("bench: forward {us:.2} us a spot ({} spots x {n}; checksum {sink:.3})", spots.len());
+        println!(
+            "bench: forward {us:.2} us a spot ({} spots x {n}; checksum {sink:.3})",
+            spots.len()
+        );
     }
     println!("{}", if ok { "PASS" } else { "FAIL" });
     std::process::exit(if ok { 0 } else { 1 });

@@ -22,8 +22,27 @@ pub const BLUFF_OPEN_BET: f64 = 0.48;
 pub const BLUFF_CALL: f64 = 0.50;
 
 pub const MINED_FEATURES: [&str; 21] = [
-    "street", "blind", "to_button", "stack_bb", "to_call_bb", "pot_bb", "odds", "spr", "raises", "pre_raises", "live",
-    "others_in", "first_in", "facing_allin", "aggressor_me", "hi", "lo", "pair", "suited", "gap", "strength",
+    "street",
+    "blind",
+    "to_button",
+    "stack_bb",
+    "to_call_bb",
+    "pot_bb",
+    "odds",
+    "spr",
+    "raises",
+    "pre_raises",
+    "live",
+    "others_in",
+    "first_in",
+    "facing_allin",
+    "aggressor_me",
+    "hi",
+    "lo",
+    "pair",
+    "suited",
+    "gap",
+    "strength",
 ];
 pub const MINED_MOVES: [&str; 5] = ["fold", "call", "raise_min", "raise_max", "allin"];
 
@@ -74,7 +93,10 @@ fn never(p: &mut [f32], slot: usize, to: Option<usize>) {
 
 /// the seat that sits last among the seated (the button)
 fn button(t: &Table) -> usize {
-    (0..t.folded.len()).filter(|&j| t.seated[j]).last().unwrap_or(0)
+    (0..t.folded.len())
+        .rev()
+        .find(|&j| t.seated[j])
+        .unwrap_or(0)
 }
 
 /// the pro's five rules before fold_3way_pro, in research pro_rules.py's order
@@ -83,7 +105,9 @@ fn pro_rules(t: &Table, me: usize, hi: i32, lo: i32, p: &mut [f32]) {
     let a = p.len();
     let s = t.menu().s;
     let pair = hi == lo;
-    let live = (0..t.folded.len()).filter(|&j| t.seated[j] && !t.folded[j]).count();
+    let live = (0..t.folded.len())
+        .filter(|&j| t.seated[j] && !t.folded[j])
+        .count();
     let btn = button(t);
     let any_raise = (0..s).any(|k| l[2 + k]);
     let first_in = t.pre_raises == 0 && t.bet == BB && me >= 2;
@@ -99,13 +123,19 @@ fn pro_rules(t: &Table, me: usize, hi: i32, lo: i32, p: &mut [f32]) {
         let two = 2.0f32 * BB as f32;
         let mut best: Option<usize> = None;
         for k in 0..s {
-            if l[2 + k] && best.map_or(true, |b| (tg[k] - two).abs() < (tg[b] - two).abs()) {
+            if l[2 + k] && best.is_none_or(|b| (tg[k] - two).abs() < (tg[b] - two).abs()) {
                 best = Some(k);
             }
         }
         only(p, 2 + best.unwrap());
     }
-    if t.pre_raises >= 1 && t.bet <= 3 * BB && pair && (3..=8).contains(&hi) && stack_bb >= 20.0 && l[1] {
+    if t.pre_raises >= 1
+        && t.bet <= 3 * BB
+        && pair
+        && (3..=8).contains(&hi)
+        && stack_bb >= 20.0
+        && l[1]
+    {
         only(p, 1); // set_mine
     }
     if me == 1 && t.pre_raises >= 1 && stack_bb >= 15.0 && l[1] {
@@ -124,7 +154,11 @@ pub fn apply_play_rules(t: &Table, me: usize, hole0: i32, hole1: i32, p: &mut [f
     }
     if kept > 0.0 {
         for x in p.iter_mut() {
-            *x = if *x as f64 >= PURIFY { (*x as f64 / kept) as f32 } else { 0.0 };
+            *x = if *x as f64 >= PURIFY {
+                (*x as f64 / kept) as f32
+            } else {
+                0.0
+            };
         }
     }
     let (hi, lo) = (hole0.max(hole1) >> 2, hole0.min(hole1) >> 2);
@@ -135,8 +169,9 @@ pub fn apply_play_rules(t: &Table, me: usize, hole0: i32, hole1: i32, p: &mut [f
     if t.street() != 0 || t.pre_raises < 1 || t.bet <= t.contrib[me] {
         return;
     }
-    let others =
-        (0..t.folded.len()).filter(|&j| j != me && t.seated[j] && !t.folded[j] && t.contrib[j] == t.bet).count();
+    let others = (0..t.folded.len())
+        .filter(|&j| j != me && t.seated[j] && !t.folded[j] && t.contrib[j] == t.bet)
+        .count();
     if others < 2 {
         return;
     }
@@ -160,13 +195,23 @@ pub fn shove_call_threshold(rate: f64) -> f64 {
     if rate < 0.25 {
         return 0.0;
     }
-    if rate >= 0.75 { 0.50 } else { 0.55 }
+    if rate >= 0.75 {
+        0.50
+    } else {
+        0.55
+    }
 }
 
 pub fn apply_shove_read(t: &Table, me: usize, strength0: f64, rate: f64, p: &mut [f32]) -> bool {
     let c = shove_call_threshold(rate);
     let a = t.aggressor;
-    if c <= 0.0 || t.street() != 0 || a < 0 || a as usize == me || !t.allin[a as usize] || t.bet <= t.contrib[me] {
+    if c <= 0.0
+        || t.street() != 0
+        || a < 0
+        || a as usize == me
+        || !t.allin[a as usize]
+        || t.bet <= t.contrib[me]
+    {
         return false;
     }
     only(p, if strength0 >= c { 1 } else { 0 });
@@ -196,9 +241,20 @@ pub fn is_bluffer(open_bet: f64) -> bool {
     open_bet >= BLUFF_OPEN_BET
 }
 
-pub fn apply_bluffer_read(t: &Table, me: usize, strength: f64, bluffer: &[bool], p: &mut [f32]) -> bool {
+pub fn apply_bluffer_read(
+    t: &Table,
+    me: usize,
+    strength: f64,
+    bluffer: &[bool],
+    p: &mut [f32],
+) -> bool {
     let a = t.aggressor;
-    if t.street() == 0 || a < 0 || a as usize == me || a as usize >= bluffer.len() || !bluffer[a as usize] || t.bet <= t.contrib[me]
+    if t.street() == 0
+        || a < 0
+        || a as usize == me
+        || a as usize >= bluffer.len()
+        || !bluffer[a as usize]
+        || t.bet <= t.contrib[me]
     {
         return false;
     }
@@ -210,7 +266,13 @@ pub fn apply_bluffer_read(t: &Table, me: usize, strength: f64, bluffer: &[bool],
     true
 }
 
-pub fn apply_station_read(t: &Table, me: usize, strength: f64, station: &[bool], p: &mut [f32]) -> bool {
+pub fn apply_station_read(
+    t: &Table,
+    me: usize,
+    strength: f64,
+    station: &[bool],
+    p: &mut [f32],
+) -> bool {
     if t.street() == 0 {
         return false;
     }
@@ -251,7 +313,10 @@ pub fn apply_station_read(t: &Table, me: usize, strength: f64, station: &[bool],
 }
 
 fn index_of(names: &[&str], x: &str, what: &str) -> Result<usize, String> {
-    names.iter().position(|n| *n == x).ok_or(format!("net.json mined_rules: unknown {what} {x}"))
+    names
+        .iter()
+        .position(|n| *n == x)
+        .ok_or(format!("net.json mined_rules: unknown {what} {x}"))
 }
 
 /// net.json's "mined_rules" array
@@ -261,14 +326,22 @@ pub fn parse_mined_rules(j: &serde_json::Value) -> Result<Vec<MinedRule>, String
     for r in j.as_array().ok_or_else(bad)? {
         let mut when = Vec::new();
         for c in r["when"].as_array().ok_or_else(bad)? {
-            let feature = index_of(&MINED_FEATURES, c[0].as_str().ok_or_else(bad)?, "descriptor")?;
+            let feature = index_of(
+                &MINED_FEATURES,
+                c[0].as_str().ok_or_else(bad)?,
+                "descriptor",
+            )?;
             let op = match c[1].as_str().ok_or_else(bad)? {
                 "<=" => 0,
                 ">" => 1,
                 "==" => 2,
                 o => return Err(format!("net.json mined_rules: unknown operator {o}")),
             };
-            when.push(MinedCond { feature, op, value: c[2].as_f64().ok_or_else(bad)? as f32 });
+            when.push(MinedCond {
+                feature,
+                op,
+                value: c[2].as_f64().ok_or_else(bad)? as f32,
+            });
         }
         let mv = index_of(&MINED_MOVES, r["do"].as_str().ok_or_else(bad)?, "move")?;
         let mode = match r["mode"].as_str().ok_or_else(bad)? {
@@ -277,8 +350,22 @@ pub fn parse_mined_rules(j: &serde_json::Value) -> Result<Vec<MinedRule>, String
             "mix" => 2,
             m => return Err(format!("net.json mined_rules: unknown mode {m}")),
         };
-        let w = if mode == 2 { r["w"].as_f64().ok_or_else(bad)? as f32 } else { 1.0 };
-        out.push(MinedRule { id: r.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string(), when, mv, mode, w });
+        let w = if mode == 2 {
+            r["w"].as_f64().ok_or_else(bad)? as f32
+        } else {
+            1.0
+        };
+        out.push(MinedRule {
+            id: r
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            when,
+            mv,
+            mode,
+            w,
+        });
     }
     Ok(out)
 }
@@ -308,7 +395,13 @@ pub fn mined_descriptors(t: &Table, me: usize, hole0: i32, hole1: i32, strength:
     let bbf = BB as f32;
     vec![
         st as f32,
-        (if me == 0 { 1 } else if me == 1 { 2 } else { 0 }) as f32,
+        (if me == 0 {
+            1
+        } else if me == 1 {
+            2
+        } else {
+            0
+        }) as f32,
         (if me >= 2 { btn as i32 - me as i32 } else { -1 }) as f32,
         (t.avail[me] + t.contrib[me]) as f32 / bbf,
         callf / bbf,
@@ -335,9 +428,15 @@ pub fn mined_descriptors(t: &Table, me: usize, hole0: i32, hole1: i32, strength:
 pub fn mined_slots(t: &Table) -> [Option<usize>; 5] {
     let (l, _) = t.legal();
     let a = l.len();
-    let mut s = [l[0].then_some(0), l[1].then_some(1), None, None, l[a - 1].then_some(a - 1)];
-    for k in 2..a - 1 {
-        if l[k] {
+    let mut s = [
+        l[0].then_some(0),
+        l[1].then_some(1),
+        None,
+        None,
+        l[a - 1].then_some(a - 1),
+    ];
+    for (k, &on) in l.iter().enumerate().take(a - 1).skip(2) {
+        if on {
             if s[2].is_none() {
                 s[2] = Some(k);
             }
@@ -348,7 +447,15 @@ pub fn mined_slots(t: &Table) -> [Option<usize>; 5] {
 }
 
 /// applies the rules in order; returns how many matched this decision
-pub fn apply_mined_rules(t: &Table, me: usize, hole0: i32, hole1: i32, strength: f64, rules: &[MinedRule], p: &mut [f32]) -> usize {
+pub fn apply_mined_rules(
+    t: &Table,
+    me: usize,
+    hole0: i32,
+    hole1: i32,
+    strength: f64,
+    rules: &[MinedRule],
+    p: &mut [f32],
+) -> usize {
     if rules.is_empty() {
         return 0;
     }

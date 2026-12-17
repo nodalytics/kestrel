@@ -75,7 +75,9 @@ pub fn end_equity(
     }
     let p = stacks.len();
     let bty = |j: usize| ctx.bounty.get(j).copied().unwrap_or(0.0);
-    let busted: Vec<bool> = (0..p).map(|j| stacks[j] > 0.0 && stacks[j] + payoff[j] <= 0.5).collect();
+    let busted: Vec<bool> = (0..p)
+        .map(|j| stacks[j] > 0.0 && stacks[j] + payoff[j] <= 0.5)
+        .collect();
     let mut k = vec![0.0f64; p];
     // a busted player's bounty, half in cash, to the best live hand(s) among those who put in at least as much
     for i in 0..p {
@@ -83,7 +85,11 @@ pub fn end_equity(
             continue;
         }
         let into = |j: usize| !folded[j] && contrib[j] >= contrib[i];
-        let best = (0..p).filter(|&j| into(j)).map(|j| ranks[j]).min().unwrap_or(i32::MAX);
+        let best = (0..p)
+            .filter(|&j| into(j))
+            .map(|j| ranks[j])
+            .min()
+            .unwrap_or(i32::MAX);
         let n = (0..p).filter(|&j| into(j) && ranks[j] == best).count() as i32;
         for j in 0..p {
             if into(j) && ranks[j] == best {
@@ -185,7 +191,11 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
         let mut opp = 0.0f32;
         let mut any = false;
         for j in 0..p {
-            let x = if !t.folded[j] && j != i { behind[j] } else { 0.0 };
+            let x = if !t.folded[j] && j != i {
+                behind[j]
+            } else {
+                0.0
+            };
             opp = if any { opp.max(x) } else { x };
             any = true;
         }
@@ -193,12 +203,18 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
     }
     if info.feat_tourney {
         let ctx = ctx.ok_or("features: a tournament network needs payouts and ICM equities")?;
-        for j in 0..p {
-            f.push(ctx.pay[j] as f32 * pf);
+        for &x in &ctx.pay[..p] {
+            f.push(x as f32 * pf);
         }
         if info.feat_bounty > 0.0 {
             // every seat's bounty, mine first
-            let b = |j: usize| if j < ctx.bounty.len() { ctx.bounty[j] as f32 * pf } else { 0.0 };
+            let b = |j: usize| {
+                if j < ctx.bounty.len() {
+                    ctx.bounty[j] as f32 * pf
+                } else {
+                    0.0
+                }
+            };
             f.push(b(i));
             for &r in &rel {
                 f.push(b(r));
@@ -209,17 +225,17 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
             f.push(ctx.eq0[r] as f32 * pf);
         }
         let mut tot = 0.0f32;
-        for j in 0..p {
-            tot += t.stack[j] as f32;
+        for &s in &t.stack {
+            tot += s as f32;
         }
         let share = (t.stack[i] as f32 / tot).max(1e-6);
         f.push((ctx.eq0[i] as f32 / share).clamp(0.0, 5.0));
     }
     if info.feat_texture {
         // the betting so far per street, then the board's texture (research board_texture)
-        for s in 0..4 {
-            for k in 0..3 {
-                f.push((t.hist[s][k] as f32 / 4.0).min(1.0));
+        for row in &t.hist {
+            for &n in row {
+                f.push((n as f32 / 4.0).min(1.0));
             }
         }
         let shown = [0usize, 3, 4, 5][t.street() as usize];
@@ -235,7 +251,8 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
             top = top.max(card / 4);
         }
         let mut present = [0i32; 14];
-        let (mut distinct, mut pair, mut trips, mut broad, mut smax, mut win) = (0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
+        let (mut distinct, mut pair, mut trips, mut broad, mut smax, mut win) =
+            (0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
         present[0] = (rc[12] > 0) as i32; // the ace also low
         for r in 0..13 {
             present[r + 1] = (rc[r] > 0) as i32;
@@ -271,7 +288,7 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
                 continue;
             }
             let k = if n == 2 { rank } else { (rank + 1) % n };
-            let ang = 2.0f32 * 3.14159265358979f32 * k as f32 / n as f32;
+            let ang = 2.0f32 * std::f32::consts::PI * k as f32 / n as f32; // the C++ 3.14159265358979f: the same float
             cs[j] = ang.cos();
             sn[j] = ang.sin();
             rank += 1;
@@ -341,7 +358,9 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
     }
     let (l, tg) = t.legal();
     let (s, a) = (t.menu().s, t.menu().a);
-    let frac: Vec<f32> = (0..s).map(|k| ((tg[k] - bet) / pot.max(1.0)).clamp(0.0, 10.0) / 10.0).collect();
+    let frac: Vec<f32> = (0..s)
+        .map(|k| ((tg[k] - bet) / pot.max(1.0)).clamp(0.0, 10.0) / 10.0)
+        .collect();
     let lf = |x: bool| x as i32 as f32;
     if info.size_head {
         // fold, call, all-in legal; any raise; the smallest and largest legal raise; sizes; flags
@@ -375,7 +394,11 @@ pub fn features(t: &Table, info: &NetInfo, ctx: Option<&TourneyCtx>) -> Result<V
         }
     }
     if f.len() != info.nfeat {
-        return Err(format!("features: {} features, the network reads {}", f.len(), info.nfeat));
+        return Err(format!(
+            "features: {} features, the network reads {}",
+            f.len(),
+            info.nfeat
+        ));
     }
     Ok(f)
 }
@@ -454,7 +477,7 @@ impl Ln {
 }
 
 fn gelu(z: f32) -> f32 {
-    0.5f32 * z * (1.0f32 + crate::erff(z * 0.707_106_781_186_547_52_f32))
+    0.5f32 * z * (1.0f32 + crate::erff(z * std::f32::consts::FRAC_1_SQRT_2)) // the C++ 0.70710678118654752f
 }
 
 pub struct Net {
@@ -475,8 +498,10 @@ pub struct Net {
 impl Net {
     /// a model directory: net.json (the shapes and settings) and net.bin (every tensor in order, as float16)
     pub fn load(dir: &str) -> Result<Net, String> {
-        let text = std::fs::read_to_string(format!("{dir}/net.json")).map_err(|_| format!("no {dir}/net.json"))?;
-        let j: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{dir}/net.json: {e}"))?;
+        let text = std::fs::read_to_string(format!("{dir}/net.json"))
+            .map_err(|_| format!("no {dir}/net.json"))?;
+        let j: serde_json::Value =
+            serde_json::from_str(&text).map_err(|e| format!("{dir}/net.json: {e}"))?;
         let num = |k: &str| j[k].as_u64().ok_or(format!("net.json: no {k}"));
         let feats = &j["features"];
         let fbool = |k: &str| feats.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
@@ -492,9 +517,16 @@ impl Net {
             feat_seat_angles: fbool("seat_angles"),
             feat_texture: fbool("texture"),
             history: feats.get("history").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            size_head: j.get("size_head").and_then(|v| v.as_bool()).unwrap_or(false),
+            size_head: j
+                .get("size_head")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             nbase: j.get("nbase").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
-            arch: j.get("arch").and_then(|v| v.as_str()).unwrap_or("mlp").to_string(),
+            arch: j
+                .get("arch")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mlp")
+                .to_string(),
             ..Default::default()
         };
         info.rules = Rules {
@@ -510,7 +542,10 @@ impl Net {
             .iter()
             .map(|v| v.as_f64().unwrap_or(0.0) as f32)
             .collect();
-        let rules = j.get("play_rules").and_then(|v| v.as_str()).unwrap_or("standard");
+        let rules = j
+            .get("play_rules")
+            .and_then(|v| v.as_str())
+            .unwrap_or("standard");
         if rules != "standard" && rules != "pro" {
             return Err(format!("net.json: unknown play_rules {rules}"));
         }
@@ -522,17 +557,28 @@ impl Net {
             return Err(format!(
                 "net.json: arch {}{} is not ported to Rust yet (the C++ Kestrel plays it)",
                 info.arch,
-                if info.size_head { " with a size head" } else { "" }
+                if info.size_head {
+                    " with a size head"
+                } else {
+                    ""
+                }
             ));
         }
 
-        let bin = std::fs::read(format!("{dir}/net.bin")).map_err(|_| format!("no {dir}/net.bin"))?;
+        let bin =
+            std::fs::read(format!("{dir}/net.bin")).map_err(|_| format!("no {dir}/net.bin"))?;
         let mut at = 0usize;
         let tensors = j["tensors"].as_array().ok_or("net.json: no tensors")?;
         let nblocks = tensors
             .iter()
             .filter_map(|t| t[0].as_str())
-            .filter_map(|n| n.strip_prefix("blocks.")?.split('.').next()?.parse::<usize>().ok())
+            .filter_map(|n| {
+                n.strip_prefix("blocks.")?
+                    .split('.')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()
+            })
             .map(|k| k + 1)
             .max()
             .unwrap_or(0);
@@ -552,14 +598,19 @@ impl Net {
         };
         for t in tensors {
             let name = t[0].as_str().ok_or("net.json: a tensor without a name")?;
-            let shape: Vec<usize> =
-                t[1].as_array().ok_or("net.json: a tensor without a shape")?.iter().map(|d| d.as_u64().unwrap_or(0) as usize).collect();
+            let shape: Vec<usize> = t[1]
+                .as_array()
+                .ok_or("net.json: a tensor without a shape")?
+                .iter()
+                .map(|d| d.as_u64().unwrap_or(0) as usize)
+                .collect();
             let n: usize = shape.iter().product();
             if at + 2 * n > bin.len() {
                 return Err("net.bin is shorter than net.json says".into());
             }
-            let data: Vec<f32> =
-                bin[at..at + 2 * n].chunks_exact(2).map(|b| half_to_float(u16::from_le_bytes([b[0], b[1]]))).collect();
+            let data: Vec<f32> = (0..n)
+                .map(|k| half_to_float(u16::from_le_bytes([bin[at + 2 * k], bin[at + 2 * k + 1]])))
+                .collect();
             at += 2 * n;
             let lin_w = |l: &mut Lin, data: Vec<f32>| {
                 l.out = shape[0];
@@ -592,7 +643,10 @@ impl Net {
                 net.norm.b = data;
             } else if let Some(rest) = name.strip_prefix("blocks.") {
                 let mut it = rest.split('.');
-                let k: usize = it.next().and_then(|x| x.parse().ok()).ok_or(format!("unexpected tensor {name}"))?;
+                let k: usize = it
+                    .next()
+                    .and_then(|x| x.parse().ok())
+                    .ok_or(format!("unexpected tensor {name}"))?;
                 let part = it.next().unwrap_or("");
                 let is_w = name.ends_with(".weight");
                 match (part, is_w) {
@@ -605,7 +659,9 @@ impl Net {
                     _ => return Err(format!("unexpected tensor {name}")),
                 }
             } else {
-                return Err(format!("unexpected tensor {name} (an architecture not ported to Rust yet)"));
+                return Err(format!(
+                    "unexpected tensor {name} (an architecture not ported to Rust yet)"
+                ));
             }
         }
         if at != bin.len() {
