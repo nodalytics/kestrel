@@ -82,7 +82,7 @@ impl Mt64 {
         let urange = n as u64;
         if u64::MAX / urange >= urange {
             let mut i = 1;
-            if urange % 2 == 0 {
+            if urange.is_multiple_of(2) {
                 let d = self.uniform_int(1) as usize;
                 v.swap(i, d);
                 i += 1;

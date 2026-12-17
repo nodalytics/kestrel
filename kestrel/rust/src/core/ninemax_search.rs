@@ -305,8 +305,8 @@ pub fn ninemax_search(
         tabs.push(u);
     }
     let mut chips = 0.0f64;
-    for s in 0..p_n {
-        chips += t.stack[s] as f64;
+    for &x in &t.stack[..p_n] {
+        chips += x as f64;
     }
     let tourney = !ctx.pay.is_empty();
     let st0: Vec<f64> = t.stack.iter().map(|&x| x as f64).collect();
@@ -400,10 +400,8 @@ pub fn ninemax_search(
                     }
                 }
                 if !legal[i][pick] {
-                    for a in 0..a_n {
-                        if legal[i][a] {
-                            pick = a;
-                        }
+                    if let Some(a) = legal[i].iter().rposition(|&on| on) {
+                        pick = a;
                     }
                 }
                 u.step(pick)?;

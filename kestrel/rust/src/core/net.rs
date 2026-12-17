@@ -452,14 +452,16 @@ impl Lin {
 /// k-th product into sum k mod 4, the products past the last group of four into the first, then the four added in order
 fn lane_dot(r: &[f32], x: &[f32]) -> f32 {
     let mut l = [0.0f32; 4];
-    let (rc, xc) = (r.chunks_exact(4), x.chunks_exact(4));
-    let (rt, xt) = (rc.remainder(), xc.remainder());
-    for (a, b) in rc.zip(xc) {
-        for j in 0..4 {
-            l[j] += a[j] * b[j];
-        }
+    let q = r.len() / 4 * 4;
+    let mut k = 0;
+    while k < q {
+        l[0] += r[k] * x[k];
+        l[1] += r[k + 1] * x[k + 1];
+        l[2] += r[k + 2] * x[k + 2];
+        l[3] += r[k + 3] * x[k + 3];
+        k += 4;
     }
-    for (a, b) in rt.iter().zip(xt) {
+    for (a, b) in r[q..].iter().zip(&x[q..]) {
         l[0] += a * b;
     }
     let mut s = 0.0f32;
