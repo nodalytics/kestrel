@@ -9,13 +9,16 @@
 pub mod buckets;
 pub mod headsup;
 pub mod icm;
+pub mod luck;
 pub mod net;
 pub mod ninemax_search;
 pub mod ninemax_spot;
 pub mod play_rules;
 pub mod practice;
 pub mod random;
+pub mod resolve;
 pub mod table;
+pub mod texassolver;
 
 /// The C library's log-gamma, the one the C++ `std::lgamma` calls (Rust's std has none).
 pub(crate) fn lgamma(x: f64) -> f64 {

@@ -217,6 +217,157 @@ pub fn poisson(g: &mut Mt64, mean: f64) -> i64 {
     }
 }
 
+/// std::sort as libstdc++ does it (introsort: median-of-three quicksort down to runs of 16, a heap sort past twice
+/// log2(n) levels, then insertion sort). Not stable: where `less` ties, the order is libstdc++'s, which a later sum in
+/// that order needs to come out to the same bits.
+pub fn std_sort<T: Copy>(v: &mut [T], less: impl Fn(&T, &T) -> bool) {
+    let n = v.len();
+    if n < 2 {
+        return;
+    }
+    introsort(
+        v,
+        0,
+        n,
+        2 * (usize::BITS - 1 - n.leading_zeros()) as usize,
+        &less,
+    );
+    if n > 16 {
+        insertion_sort(v, 0, 16, &less);
+        for i in 16..n {
+            linear_insert(v, i, &less);
+        }
+    } else {
+        insertion_sort(v, 0, n, &less);
+    }
+}
+
+fn introsort<T: Copy>(
+    v: &mut [T],
+    first: usize,
+    mut last: usize,
+    mut depth: usize,
+    less: &impl Fn(&T, &T) -> bool,
+) {
+    while last - first > 16 {
+        if depth == 0 {
+            heap_sort(&mut v[first..last], less);
+            return;
+        }
+        depth -= 1;
+        let mid = first + (last - first) / 2;
+        let (a, b, c) = (first + 1, mid, last - 1);
+        let m = if less(&v[a], &v[b]) {
+            if less(&v[b], &v[c]) {
+                b
+            } else if less(&v[a], &v[c]) {
+                c
+            } else {
+                a
+            }
+        } else if less(&v[a], &v[c]) {
+            a
+        } else if less(&v[b], &v[c]) {
+            c
+        } else {
+            b
+        };
+        v.swap(first, m);
+        // the unguarded partition around v[first]
+        let (mut lo, mut hi) = (first + 1, last);
+        let cut = loop {
+            while less(&v[lo], &v[first]) {
+                lo += 1;
+            }
+            hi -= 1;
+            while less(&v[first], &v[hi]) {
+                hi -= 1;
+            }
+            if lo >= hi {
+                break lo;
+            }
+            v.swap(lo, hi);
+            lo += 1;
+        };
+        introsort(v, cut, last, depth, less);
+        last = cut;
+    }
+}
+
+fn insertion_sort<T: Copy>(v: &mut [T], first: usize, last: usize, less: &impl Fn(&T, &T) -> bool) {
+    for i in first + 1..last {
+        if less(&v[i], &v[first]) {
+            let x = v[i];
+            v.copy_within(first..i, first + 1);
+            v[first] = x;
+        } else {
+            linear_insert(v, i, less);
+        }
+    }
+}
+
+fn linear_insert<T: Copy>(v: &mut [T], mut last: usize, less: &impl Fn(&T, &T) -> bool) {
+    let x = v[last];
+    while less(&x, &v[last - 1]) {
+        v[last] = v[last - 1];
+        last -= 1;
+    }
+    v[last] = x;
+}
+
+fn heap_sort<T: Copy>(v: &mut [T], less: &impl Fn(&T, &T) -> bool) {
+    let len = v.len();
+    if len >= 2 {
+        let mut parent = (len - 2) / 2;
+        loop {
+            let x = v[parent];
+            adjust_heap(v, parent, len, x, less);
+            if parent == 0 {
+                break;
+            }
+            parent -= 1;
+        }
+    }
+    let mut last = len;
+    while last > 1 {
+        last -= 1;
+        let x = v[last];
+        v[last] = v[0];
+        adjust_heap(v, 0, last, x, less);
+    }
+}
+
+fn adjust_heap<T: Copy>(
+    v: &mut [T],
+    mut hole: usize,
+    len: usize,
+    x: T,
+    less: &impl Fn(&T, &T) -> bool,
+) {
+    let top = hole;
+    let mut second = hole;
+    while second < (len - 1) / 2 {
+        second = 2 * (second + 1);
+        if less(&v[second], &v[second - 1]) {
+            second -= 1;
+        }
+        v[hole] = v[second];
+        hole = second;
+    }
+    if len & 1 == 0 && second == (len - 2) / 2 {
+        second = 2 * (second + 1);
+        v[hole] = v[second - 1];
+        hole = second - 1;
+    }
+    let mut parent = hole.wrapping_sub(1) / 2;
+    while hole > top && less(&v[parent], &x) {
+        v[hole] = v[parent];
+        hole = parent;
+        parent = hole.wrapping_sub(1) / 2;
+    }
+    v[hole] = x;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

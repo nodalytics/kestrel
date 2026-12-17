@@ -66,6 +66,58 @@ impl Buckets {
     }
 
     /// the river bucket from hand strength: wins + half the ties against all opponent hands, as a float, cut
+    /// every two-card holding's river bucket on one board, by combos() order (-1 where it uses a board card): what
+    /// bucket_of gives one by one, with each holding ranked once instead of once per opponent (the same counts, so the
+    /// same buckets)
+    pub fn river_buckets(&self, board: &[i32; 5]) -> Vec<i32> {
+        let cs = super::headsup::combos();
+        let mut on = [false; 52];
+        for &x in board {
+            on[x as usize] = true;
+        }
+        let free: Vec<usize> = (0..cs.len())
+            .filter(|&k| !on[cs[k][0] as usize] && !on[cs[k][1] as usize])
+            .collect();
+        let mut out = vec![-1i32; cs.len()];
+        if !self.rb.is_empty() || free.is_empty() {
+            for &k in &free {
+                out[k] = self.bucket_of(&[
+                    cs[k][0], cs[k][1], board[0], board[1], board[2], board[3], board[4],
+                ]);
+            }
+            return out;
+        }
+        let b: Vec<u8> = board.iter().map(|&x| x as u8).collect();
+        let rank: Vec<u32> = free
+            .iter()
+            .map(|&k| evaluate_7cards(cs[k][0] as u8, cs[k][1] as u8, b[0], b[1], b[2], b[3], b[4]))
+            .collect();
+        for (i, &k) in free.iter().enumerate() {
+            let (h, me) = (cs[k], rank[i]);
+            let mut win = 0.0f64;
+            let mut n = 0u32;
+            for (j, &o) in free.iter().enumerate() {
+                let op = cs[o];
+                if op[0] == h[0] || op[0] == h[1] || op[1] == h[0] || op[1] == h[1] {
+                    continue;
+                }
+                let r = rank[j];
+                win += if me < r {
+                    1.0
+                } else if me == r {
+                    0.5
+                } else {
+                    0.0
+                };
+                n += 1;
+            }
+            let hs = (win / n as f64) as f32;
+            let bk = self.rcut.partition_point(|&x| x < hs);
+            out[k] = bk.min(self.rcut.len() - 1) as i32;
+        }
+        out
+    }
+
     fn river_from_hs(&self, c: &[u8; 7]) -> i32 {
         let mut used = [false; 52];
         for &x in c {
@@ -133,6 +185,13 @@ pub fn buckets_init(dir: &Path) -> Result<(), String> {
     let b = Buckets::load(dir)?;
     let _ = GLOBAL.set(b);
     Ok(())
+}
+
+/// the process's river buckets for every holding on one board (Buckets::river_buckets); all -1 before buckets_init
+pub fn river_buckets(board: &[i32; 5]) -> Vec<i32> {
+    GLOBAL
+        .get()
+        .map_or_else(|| vec![-1; 1326], |b| b.river_buckets(board))
 }
 
 /// the process's buckets, as the C++ bucket_of: -1 before buckets_init
