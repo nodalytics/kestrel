@@ -474,12 +474,26 @@ fn lane_dot(r: &[f32], x: &[f32]) -> f32 {
 impl Lin {
     /// Y = X W' + b for a batch of rows, each sum as lane_dot takes it (the C++ linear_batch)
     fn apply_batch(&self, x: &[f32], y: &mut [f32], rows: usize) {
-        for i in 0..rows {
-            let xi = &x[i * self.inp..(i + 1) * self.inp];
-            for o in 0..self.out {
-                y[i * self.out + o] =
-                    lane_dot(&self.w[o * self.inp..(o + 1) * self.inp], xi) + self.b[o];
+        use rayon::prelude::*;
+        // rows go to threads four at a time, each weight row read once for the four; every sum is lane_dot's
+        const TILE: usize = 4;
+        let (inp, out) = (self.inp, self.out);
+        let work = |(t, ys): (usize, &mut [f32])| {
+            let r0 = t * TILE;
+            let n = ys.len() / out;
+            for o in 0..out {
+                let w = &self.w[o * inp..(o + 1) * inp];
+                for k in 0..n {
+                    ys[k * out + o] =
+                        lane_dot(w, &x[(r0 + k) * inp..(r0 + k + 1) * inp]) + self.b[o];
+                }
             }
+        };
+        let y = &mut y[..rows * out];
+        if rows * out * inp > 1 << 18 {
+            y.par_chunks_mut(TILE * out).enumerate().for_each(work);
+        } else {
+            y.chunks_mut(TILE * out).enumerate().for_each(work);
         }
     }
 }
@@ -791,23 +805,21 @@ impl Net {
             vec![0.0f32; rows * h_n],
         );
         self.inp.apply_batch(&x, &mut h, rows);
+        use rayon::prelude::*;
         for k in 0..self.b1.len() {
-            for i in 0..rows {
-                self.bln[k].apply(&h[i * h_n..(i + 1) * h_n], &mut a[i * h_n..(i + 1) * h_n]);
-            }
+            a.par_chunks_mut(h_n)
+                .zip(h.par_chunks(h_n))
+                .for_each(|(ai, hi)| self.bln[k].apply(hi, ai));
             self.b1[k].apply_batch(&a, &mut b, rows);
-            for z in b.iter_mut() {
-                *z = gelu(*z);
-            }
+            b.par_iter_mut().for_each(|z| *z = gelu(*z));
             self.b2[k].apply_batch(&b, &mut a, rows);
             for (q, &d) in h.iter_mut().zip(a.iter()) {
                 *q += d;
             }
         }
-        for i in 0..rows {
-            self.norm
-                .apply(&h[i * h_n..(i + 1) * h_n], &mut a[i * h_n..(i + 1) * h_n]);
-        }
+        a.par_chunks_mut(h_n)
+            .zip(h.par_chunks(h_n))
+            .for_each(|(ai, hi)| self.norm.apply(hi, ai));
         logits.clear();
         logits.resize(rows * self.pi.out, 0.0);
         self.pi.apply_batch(&a, logits, rows);

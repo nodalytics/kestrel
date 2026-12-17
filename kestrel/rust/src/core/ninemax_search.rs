@@ -3,6 +3,8 @@
 //! with the network, and take the move with the best mean result. Its random numbers are libstdc++'s (random.rs) and
 //! its batched network pass sums as the C++ one does (Net::forward_batch), so on Linux it matches the C++ exactly.
 
+use rayon::prelude::*;
+
 use super::buckets::bucket_of;
 use super::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
 use super::random::Mt64;
@@ -336,19 +338,33 @@ pub fn ninemax_search(
         }
         for chunk in live.chunks(CHUNK) {
             let b_n = chunk.len();
-            let mut f = vec![0.0f32; b_n * nf];
-            let (mut bk, mut street, mut st) =
-                (vec![[0i32; 4]; b_n], vec![0i32; b_n], vec![0.0f32; b_n]);
+            // each row's inputs, on threads (each row's own; the rows keep their order)
+            type Row = (Vec<f32>, Vec<bool>, [i32; 4], i32, f32);
+            let rows: Result<Vec<Row>, String> = chunk
+                .par_iter()
+                .map(|&r| {
+                    let u = &tabs[r];
+                    let d = &deals[r % n_s];
+                    let s = u.actor() as usize;
+                    let st = strength(info, u.street(), d.bk[s][u.street() as usize]);
+                    Ok((
+                        features(u, info, tctx)?,
+                        u.legal().0,
+                        d.bk[s],
+                        u.street(),
+                        st,
+                    ))
+                })
+                .collect();
+            let mut f = Vec::with_capacity(b_n * nf);
+            let (mut bk, mut street, mut st) = (Vec::new(), Vec::new(), Vec::new());
             let mut legal = Vec::with_capacity(b_n);
-            for (i, &r) in chunk.iter().enumerate() {
-                let u = &tabs[r];
-                let d = &deals[r % n_s];
-                let s = u.actor() as usize;
-                f[i * nf..(i + 1) * nf].copy_from_slice(&features(u, info, tctx)?);
-                legal.push(u.legal().0);
-                bk[i] = d.bk[s];
-                street[i] = u.street();
-                st[i] = strength(info, u.street(), d.bk[s][u.street() as usize]);
+            for (fi, li, bi, si, sti) in rows? {
+                f.extend_from_slice(&fi);
+                legal.push(li);
+                bk.push(bi);
+                street.push(si);
+                st.push(sti);
             }
             net.forward_batch(&f, &bk, &street, &st, &mut lg);
             for (i, &r) in chunk.iter().enumerate() {
@@ -414,18 +430,22 @@ pub fn ninemax_search(
     for m in 0..m_n {
         let (mut worst, mut profiled) = (f64::INFINITY, 0.0f64);
         for c in 0..c_n {
+            // each deal's result on threads, then summed in the deals' order
+            let results: Result<Vec<f64>, String> = (0..n_s)
+                .into_par_iter()
+                .map(|n| {
+                    let u = &tabs[(m * c_n + c) * n_s + n];
+                    let pay = u.payoffs(&deals[n].rank);
+                    Ok(if tourney {
+                        let e = end_equity(&st0, &pay, ctx, &u.contrib, &u.folded, &deals[n].rank)?;
+                        (e[hero] - eq0[hero]) * chips / BB as f64
+                    } else {
+                        pay[hero] / BB as f64
+                    })
+                })
+                .collect();
             let mut v = 0.0f64;
-            for n in 0..n_s {
-                let u = &tabs[(m * c_n + c) * n_s + n];
-                let pay = u.payoffs(&deals[n].rank);
-                let r = if tourney {
-                    (end_equity(&st0, &pay, ctx, &u.contrib, &u.folded, &deals[n].rank)?[hero]
-                        - eq0[hero])
-                        * chips
-                        / BB as f64
-                } else {
-                    pay[hero] / BB as f64
-                };
+            for (n, r) in results?.into_iter().enumerate() {
                 v += w[n] * r;
             }
             if c < c0 {
