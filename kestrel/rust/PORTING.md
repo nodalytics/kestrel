@@ -70,16 +70,32 @@ same name inside it:
 
 ## 2. The connectors (`connectors/`)
 
-Ported: the ACPC codec (`codec_acpc.cpp`, `src/connectors/codec_acpc.rs`), which luck reads hands with.
+Ported:
+
+- the ACPC codec (`codec_acpc.cpp`, `src/connectors/codec_acpc.rs`), which luck reads hands with;
+- the records, which need no network (in CMake they are now their own library, `kestrel_records`, so they build
+  core-only):
+  - the database (`store.cpp`, `store.rs`), on SQLite built in through `rusqlite`, with the same schema, so either
+    side reads the other's `kestrel.db`;
+  - the opponent book (`opponents.cpp`, `opponents.rs`) and profiles (`profile.cpp`, `profile.rs`);
+  - the collusion read (`behaviour.cpp`, `behaviour.rs`).
+
+How they are checked: `tools/connectors_fixtures.py` makes table records (players with styles, a colluding pair,
+shown cards, a few malformed records). `kestrel_connectors_dump` and `connectors_check` play them through the book,
+the profiles, the collusion read and the database. `tools/compare_connectors.py` then compares the dumps, every
+database row and the saved book.
+
+- 6,000 hands: 117,215 numbers and 14,677 database rows identical. The planted pair is the only one flagged. C++
+  0.97 s, Rust 0.67 s at 3,000 hands.
+- One difference in the text, not the values: nlohmann writes an exponent with two digits (`e-07`), serde_json
+  with one (`e-7`). Every reader parses the files, so it is left.
 
 To do:
 
 - the server and its REST API (`server.cpp`);
 - sessions (`session.cpp`);
 - connector files (`connector.cpp`);
-- the gateway: WebSocket, TCP and MCP (`gateway.cpp`);
-- the store (`store.cpp`);
-- opponents, profiles and behaviour (`opponents.cpp`, `profile.cpp`, `behaviour.cpp`).
+- the gateway: WebSocket, TCP and MCP (`gateway.cpp`).
 
 ## 3. The programs (`tools/`, `app/`)
 

@@ -9,6 +9,8 @@ publish = false
 [dependencies]
 # threads for the batched network pass and search (each value is still summed in one fixed order)
 rayon = "1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+serde = "1.0.230"
 # float_roundtrip: decimals read to the nearest double, as the C++ (nlohmann) reads them
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

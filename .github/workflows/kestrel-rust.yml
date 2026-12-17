@@ -32,7 +32,7 @@ jobs:
         run: |
           cmake -S kestrel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_CORE_ONLY=ON
           cmake --build build --target kestrel_core_dump kestrel_cards_dump kestrel_spot_dump kestrel_hu_dump \
-            kestrel_luck_dump kestrel_models_dump kestrel_practice_dump -j 4
+            kestrel_luck_dump kestrel_models_dump kestrel_practice_dump kestrel_connectors_dump -j 4
       - name: the Rust core
         working-directory: kestrel/rust
         run: |
@@ -147,3 +147,12 @@ jobs:
           same practice-cpp.json practice-rust.json || fails=$((fails + 1))
           echo "failures: $fails"
           test "$fails" = 0
+      - name: the opponent book, profiles, collusion read and database, the C++ against the Rust
+        run: |
+          python3 kestrel/tools/connectors_fixtures.py 6000 conn-plan.json 7
+          mkdir -p conn-cpp conn-rust
+          /usr/bin/time -f "C++  %es" build/kestrel_connectors_dump --plan conn-plan.json --dir "$PWD/conn-cpp" \
+            --dump "$PWD/conn-cpp/out.json"
+          /usr/bin/time -f "Rust %es" kestrel/rust/target/release/connectors_check --plan conn-plan.json \
+            --dir "$PWD/conn-rust" --dump "$PWD/conn-rust/out.json"
+          python3 kestrel/tools/compare_connectors.py "$PWD/conn-cpp" "$PWD/conn-rust"

@@ -1,4 +1,8 @@
-//! The connectors, ported from the C++ `connectors/`. Ported so far: the ACPC codec (`codec_acpc.cpp`), which the
-//! core's luck estimate reads hands with.
+//! The connectors, ported from the C++ `connectors/` (PORTING.md lists what is ported).
 
+pub mod behaviour;
 pub mod codec_acpc;
+pub mod json_util;
+pub mod opponents;
+pub mod profile;
+pub mod store;

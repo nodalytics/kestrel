@@ -29,6 +29,15 @@ pub(crate) fn lgamma(x: f64) -> f64 {
     unsafe { lgamma(x) }
 }
 
+/// The C library's complementary error function, the one the C++ `std::erfc(double)` calls (Rust's std has none).
+pub(crate) fn erfc(x: f64) -> f64 {
+    extern "C" {
+        fn erfc(x: f64) -> f64;
+    }
+    // SAFETY: erfc is a pure function of its argument
+    unsafe { erfc(x) }
+}
+
 /// The C library's single-precision error function, the one the C++ `std::erf(float)` calls (Rust's std has none).
 pub(crate) fn erff(x: f32) -> f32 {
     extern "C" {
