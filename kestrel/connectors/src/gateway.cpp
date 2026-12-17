@@ -150,8 +150,8 @@ json rpc_dispatch(int api_port, const json& req) {
 }
 
 // ---- WebSocket: JSON-RPC, plus {"method": "subscribe"} for the live events of every table ----
-void start_websocket(int api_port, int ws_port, const std::atomic<bool>& quit) {
-    std::thread([api_port, ws_port, &quit] {
+void start_websocket(int api_port, int ws_port, std::shared_ptr<const std::atomic<bool>> quit) {
+    std::thread([api_port, ws_port, quit] {
         ix::WebSocketServer server(ws_port, "127.0.0.1");
         std::mutex mu;
         std::set<std::shared_ptr<ix::WebSocket>> subscribers;
@@ -202,9 +202,10 @@ void start_websocket(int api_port, int ws_port, const std::atomic<bool>& quit) {
             return;
         }
         server.start();
-        // the live events: read the server-sent event stream and push each event to the subscribers
-        std::thread([&] {
-            while (!quit) {
+        // the live events: read the server-sent event stream and push each event to the subscribers. Joined below,
+        // since it uses this thread's mu and subscribers; it ends when quit is set or the REST server closes the stream
+        std::thread pump([&] {
+            while (!*quit) {
                 httplib::Client c("127.0.0.1", api_port);
                 c.set_read_timeout(30);
                 std::string buf;
@@ -221,19 +222,20 @@ void start_websocket(int api_port, int ws_port, const std::atomic<bool>& quit) {
                         std::lock_guard<std::mutex> lk(mu);
                         for (auto& s : subscribers) s->send(ev);
                     }
-                    return !quit.load();
+                    return !quit->load();
                 });
-                if (!quit) std::this_thread::sleep_for(std::chrono::seconds(1));
+                if (!*quit) std::this_thread::sleep_for(std::chrono::seconds(1));
             }
-        }).detach();
-        while (!quit) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        });
+        while (!*quit) std::this_thread::sleep_for(std::chrono::milliseconds(200));
         server.stop();
+        pump.join();
     }).detach();
 }
 
 // ---- TCP: one JSON-RPC request per line, one response per line ----
-void start_tcp(int api_port, int tcp_port, const std::atomic<bool>& quit) {
-    std::thread([api_port, tcp_port, &quit] {
+void start_tcp(int api_port, int tcp_port, std::shared_ptr<const std::atomic<bool>> quit) {
+    std::thread([api_port, tcp_port, quit] {
         socket_t sock = ::socket(AF_INET, SOCK_STREAM, 0);
         int yes = 1;
         setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
@@ -247,7 +249,7 @@ void start_tcp(int api_port, int tcp_port, const std::atomic<bool>& quit) {
             if (sock != INVALID_SOCKET) httplib::detail::close_socket(sock);
             return;
         }
-        while (!quit) {
+        while (!*quit) {
             if (httplib::detail::select_read(sock, 0, 200000) <= 0) continue;
             socket_t c = ::accept(sock, nullptr, nullptr);
             if (c == INVALID_SOCKET) continue;
