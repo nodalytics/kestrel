@@ -448,9 +448,109 @@ impl Lin {
     }
 }
 
+/// the C++ linear_batch's 4 x 4 tile with SSE: four weight rows against four input rows over the first q inputs, each of
+/// the sixteen sums in four lanes (the k-th product into lane k mod 4), a multiply then an add as the C++ compiles it
+#[cfg(target_arch = "x86_64")]
+fn tile_sse(w: [&[f32]; 4], x: [&[f32]; 4], q: usize) -> [[[f32; 4]; 4]; 4] {
+    let mut out = [[[0.0f32; 4]; 4]; 4];
+    // two weight rows at a time: eight running sums, the four inputs and a weight row fit the 16 SSE registers
+    for h in 0..2 {
+        let pair = tile_sse_2x4([w[2 * h], w[2 * h + 1]], x, q);
+        out[2 * h] = pair[0];
+        out[2 * h + 1] = pair[1];
+    }
+    out
+}
+
+#[cfg(target_arch = "x86_64")]
+fn tile_sse_2x4(w: [&[f32]; 2], x: [&[f32]; 4], q: usize) -> [[[f32; 4]; 4]; 2] {
+    use std::arch::x86_64::*;
+    assert!(q.is_multiple_of(4) && w.iter().chain(x.iter()).all(|r| r.len() >= q));
+    // SAFETY: SSE is in every x86-64 CPU; every load reads 4 floats at k < q <= each row's length (asserted above)
+    unsafe {
+        let (mut a0, mut a1, mut a2, mut a3) = (
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+        );
+        let (mut b0, mut b1, mut b2, mut b3) = (
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+            _mm_setzero_ps(),
+        );
+        let (w0, w1) = (w[0].as_ptr(), w[1].as_ptr());
+        let (x0, x1, x2, x3) = (x[0].as_ptr(), x[1].as_ptr(), x[2].as_ptr(), x[3].as_ptr());
+        let mut k = 0;
+        while k < q {
+            let (v0, v1, v2, v3) = (
+                _mm_loadu_ps(x0.add(k)),
+                _mm_loadu_ps(x1.add(k)),
+                _mm_loadu_ps(x2.add(k)),
+                _mm_loadu_ps(x3.add(k)),
+            );
+            let u = _mm_loadu_ps(w0.add(k));
+            a0 = _mm_add_ps(a0, _mm_mul_ps(u, v0));
+            a1 = _mm_add_ps(a1, _mm_mul_ps(u, v1));
+            a2 = _mm_add_ps(a2, _mm_mul_ps(u, v2));
+            a3 = _mm_add_ps(a3, _mm_mul_ps(u, v3));
+            let u = _mm_loadu_ps(w1.add(k));
+            b0 = _mm_add_ps(b0, _mm_mul_ps(u, v0));
+            b1 = _mm_add_ps(b1, _mm_mul_ps(u, v1));
+            b2 = _mm_add_ps(b2, _mm_mul_ps(u, v2));
+            b3 = _mm_add_ps(b3, _mm_mul_ps(u, v3));
+            k += 4;
+        }
+        let mut out = [[[0.0f32; 4]; 4]; 2];
+        let (va, vb) = ([a0, a1, a2, a3], [b0, b1, b2, b3]);
+        for b in 0..4 {
+            _mm_storeu_ps(out[0][b].as_mut_ptr(), va[b]);
+            _mm_storeu_ps(out[1][b].as_mut_ptr(), vb[b]);
+        }
+        out
+    }
+}
+
 /// a dot product as the C++ linear_batch takes it, compiled by GCC with OpenMP SIMD reductions: four partial sums, the
 /// k-th product into sum k mod 4, the products past the last group of four into the first, then the four added in order
 fn lane_dot(r: &[f32], x: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let q = r.len().min(x.len()) / 4 * 4;
+        // SAFETY: SSE is in every x86-64 CPU; every load reads 4 floats at k < q <= both lengths
+        let mut l = [0.0f32; 4];
+        unsafe {
+            let mut acc = _mm_setzero_ps();
+            let mut k = 0;
+            while k < q {
+                acc = _mm_add_ps(
+                    acc,
+                    _mm_mul_ps(
+                        _mm_loadu_ps(r.as_ptr().add(k)),
+                        _mm_loadu_ps(x.as_ptr().add(k)),
+                    ),
+                );
+                k += 4;
+            }
+            _mm_storeu_ps(l.as_mut_ptr(), acc);
+        }
+        for (a, b) in r[q..].iter().zip(&x[q..]) {
+            l[0] += a * b;
+        }
+        let mut s = 0.0f32;
+        for v in l {
+            s += v;
+        }
+        s
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    lane_dot_scalar(r, x)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn lane_dot_scalar(r: &[f32], x: &[f32]) -> f32 {
     let mut l = [0.0f32; 4];
     let q = r.len() / 4 * 4;
     let mut k = 0;
@@ -475,17 +575,83 @@ impl Lin {
     /// Y = X W' + b for a batch of rows, each sum as lane_dot takes it (the C++ linear_batch)
     fn apply_batch(&self, x: &[f32], y: &mut [f32], rows: usize) {
         use rayon::prelude::*;
-        // rows go to threads four at a time, each weight row read once for the four; every sum is lane_dot's
+        // groups of four rows go to threads; within one, four outputs at a time from sixteen running sums of four
+        // lanes each (the C++ tile), the outputs past the last four one by one. Every sum is lane_dot's order.
         const TILE: usize = 4;
         let (inp, out) = (self.inp, self.out);
+        let (o4, q) = (out / 4 * 4, inp / 4 * 4);
         let work = |(t, ys): (usize, &mut [f32])| {
             let r0 = t * TILE;
             let n = ys.len() / out;
-            for o in 0..out {
-                let w = &self.w[o * inp..(o + 1) * inp];
-                for k in 0..n {
-                    ys[k * out + o] =
-                        lane_dot(w, &x[(r0 + k) * inp..(r0 + k + 1) * inp]) + self.b[o];
+            let xr = |k: usize| &x[(r0 + k) * inp..(r0 + k + 1) * inp];
+            if n == TILE {
+                let xs = [xr(0), xr(1), xr(2), xr(3)];
+                #[cfg(target_arch = "x86_64")]
+                {
+                    for o in (0..o4).step_by(4) {
+                        let ws: [&[f32]; 4] =
+                            std::array::from_fn(|a| &self.w[(o + a) * inp..(o + a + 1) * inp]);
+                        let acc = tile_sse(ws, xs, q);
+                        for a in 0..4 {
+                            for b in 0..4 {
+                                let mut l = acc[a][b];
+                                for k in q..inp {
+                                    l[0] += ws[a][k] * xs[b][k];
+                                }
+                                let mut s = 0.0f32;
+                                for v in l {
+                                    s += v;
+                                }
+                                ys[b * out + o + a] = s + self.b[o + a];
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                for o in (0..o4).step_by(4) {
+                    let ws: [&[f32]; 4] =
+                        std::array::from_fn(|a| &self.w[(o + a) * inp..(o + a + 1) * inp]);
+                    let mut acc = [[[0.0f32; 4]; 4]; 4]; // [weight row][input row][lane]
+                    let mut k = 0;
+                    while k < q {
+                        for a in 0..4 {
+                            for b in 0..4 {
+                                for j in 0..4 {
+                                    acc[a][b][j] += ws[a][k + j] * xs[b][k + j];
+                                }
+                            }
+                        }
+                        k += 4;
+                    }
+                    for k in q..inp {
+                        for a in 0..4 {
+                            for b in 0..4 {
+                                acc[a][b][0] += ws[a][k] * xs[b][k];
+                            }
+                        }
+                    }
+                    for a in 0..4 {
+                        for b in 0..4 {
+                            let mut s = 0.0f32;
+                            for v in acc[a][b] {
+                                s += v;
+                            }
+                            ys[b * out + o + a] = s + self.b[o + a];
+                        }
+                    }
+                }
+                for o in o4..out {
+                    let w = &self.w[o * inp..(o + 1) * inp];
+                    for (b, xb) in xs.iter().enumerate() {
+                        ys[b * out + o] = lane_dot(w, xb) + self.b[o];
+                    }
+                }
+            } else {
+                for o in 0..out {
+                    let w = &self.w[o * inp..(o + 1) * inp];
+                    for k in 0..n {
+                        ys[k * out + o] = lane_dot(w, xr(k)) + self.b[o];
+                    }
                 }
             }
         };
