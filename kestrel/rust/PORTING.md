@@ -1,5 +1,7 @@
 # Porting Kestrel to Rust
 
+This file tracks the port while it lasts. It is deleted once the port is complete.
+
 The goal is a Rust Kestrel that does everything the C++ one does. The C++ keeps shipping until the Rust matches it.
 Each part is checked against the C++ before it counts as ported:
 
