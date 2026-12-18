@@ -1,4 +1,4 @@
-//! The connectors, ported from the C++ `connectors/` (PORTING.md lists what is ported).
+//! The connectors, ported from the C++ `connectors/` (research/kestrel-cpp/PORTING.md lists what is ported).
 
 pub mod behaviour;
 pub mod codec_acpc;

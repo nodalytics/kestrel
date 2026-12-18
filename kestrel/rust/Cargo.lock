@@ -1663,8 +1663,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel"
-version = "0.1.0"
+name = "kestrel-poker"
+version = "0.5.8"
 dependencies = [
  "rayon",
  "rusqlite",
@@ -1676,12 +1676,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "kestrel-app"
-version = "0.1.0"
+name = "kestrel-poker-app"
+version = "0.5.8"
 dependencies = [
  "eframe",
  "egui_extras",
- "kestrel",
+ "kestrel-poker",
  "open",
  "rfd",
  "serde_json",

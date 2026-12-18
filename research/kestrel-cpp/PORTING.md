@@ -1,6 +1,8 @@
 # Porting Kestrel to Rust
 
-This file tracks the port while it lasts. Once the port is complete it is deleted, or moved to `research/` as a record.
+This file tracks the port, and stays here as its record. It lives beside the C++ Kestrel's archived pipeline
+(`workflows/`), where the C++ itself moves when the port is done. Paths name the C++ from `kestrel/` (`core/src/...`)
+and the Rust from `kestrel/rust/` (`src/...`).
 
 The goal is a Rust Kestrel that does everything the C++ one does. The C++ keeps shipping until the Rust matches it.
 Each part is checked against the C++ before it counts as ported:
@@ -66,7 +68,7 @@ same name inside it:
   `tools/compare_core_dumps.py cpp.json rust.json --tol 0`.
   This checks that every value matches the C++ bit for bit.
 - `--bench N` on both times the forward pass.
-- CI runs all of this for every shipped model (`.github/workflows/kestrel-rust.yml`).
+- CI runs all of this for every shipped model (`.github/workflows/kestrel.yml`).
 
 ## 2. The connectors (`connectors/`)
 
@@ -188,7 +190,7 @@ To do:
     `--run blueprint/pack` 77 of 121 decisions differ from `vectors_headsup_resolve.json`; with the run the vectors
     name (`--run blueprint/run2 --abs blueprint/pack`) 50 of 121, by up to 0.45. The vectors or the check's set-up
     are stale; to settle before the release checklist relies on it again;
-- the desktop app: `app/` (its own crate in the workspace, `kestrel-app`), with egui (eframe) in place of Qt, screen
+- the desktop app: `app/` (its own crate in the workspace, `kestrel-poker-app`; the program is `kestrel-app`), with egui (eframe) in place of Qt, screen
   by screen as `kestrel/app/`: the header, Tables (list, drawn table, hand log, decision bars, the grid, your move at a
   practice seat, new table and practice dialogs), Review, Spot study, Trainer, Opponents, Models, Connectors, Settings
   and Log, the same keys (1-9, g, n, t) and both themes. It talks to `kestreld` over the same REST routes and event
@@ -215,8 +217,28 @@ CI updated in the same commit), so `kestrel/` holds only the Rust.
 
 ## 5. Deployment
 
+The release pipeline is the Rust's; the C++ one's three workflows are kept, as they last ran, in `workflows/` here
+(GitHub runs only `.github/workflows/`).
+
+- `kestrel.yml`: the `compare` job (every comparison above); `package` on Linux, macOS and Windows on every change
+  (kestreld, the egui desktop app and kestrel_selftest, built `--locked`; the library's tests; four self-tests against
+  research's vectors; then `packaging/package.sh`, the C++ install's layout: `bin/` beside `share/kestrel/` with the
+  web app, assets, testdata, the ten networks, the heads-up pack and the crates' licences); on a tag, `release`
+  (GitHub release with SHA256SUMS) and `crates` (`cargo publish --workspace` with the `CARGO_REGISTRY_TOKEN` secret).
+- the crates: `kestrel-poker` (the library, imported as `kestrel`, and kestreld; `kestrel` on crates.io is another
+  project's) and `kestrel-poker-app` (the desktop app). Their version is the server's (0.5.8).
+- `kestrel-release.yml`: checks the version against `server.rs` and both `Cargo.toml`s, tags, starts `kestrel.yml`
+  and `kestrel-docker.yml`.
+- `kestrel-docker.yml`: builds `kestrel/rust/Dockerfile` (no libssl or libgomp in the image: rustls, a bundled
+  SQLite), self-tests it and pushes `ghcr.io/nodalytics/kestrel`; on a pull request it builds and tests only.
+
+Checked on the lab: the Linux package, unpacked, passes its self-test against its own testdata and its `kestreld start`
+serves every network, the pack and the web app from beside itself; the image (259 MB) passes the self-tests the
+workflow runs (nm17, nm37, the mined rules) and its server answers; `cargo publish --workspace --dry-run` packages
+both crates (211 KB and 75 KB) and builds them from the packaged sources. macOS and Windows are first built by CI.
+
 To do:
 
-- the Docker image and compose file;
-- the release workflow and its Linux, macOS and Windows packages;
-- the lab deploy.
+- the lab deploy (`kestrel/docker/compose.yml`, `deploy.sh`): once this is on `main`, `kestrel-docker.yml` pushes the
+  Rust image as `:main`, and a deploy runs it;
+- a macOS app bundle for the desktop app (the C++ shipped `Kestrel.app`; the Rust ships the bare `kestrel-app`).

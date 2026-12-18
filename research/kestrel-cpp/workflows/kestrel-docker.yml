@@ -1,0 +1,72 @@
+# Kestrel's container images: built from kestrel/Dockerfile, self-tested inside the image (nm17's vectors, nm30's
+# bounties, nm37's 6-max cash and nm51, the default, as ctest runs them), then pushed to ghcr.io. The lab runs these images
+# (kestrel/docker/compose.yml). The test platform's image is built here only to check it builds: it is not published,
+# deploy.sh builds it on the lab. Images share the account's storage quota with build artifacts: keep a few.
+name: kestrel-docker
+on:
+  push:
+    branches: [main]
+    paths: ["kestrel/**", "research/models/ninemax/**", ".github/workflows/kestrel-docker.yml"]
+    tags: ["kestrel-v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE: ghcr.io/${{ github.repository_owner }}/kestrel
+    steps:
+      - uses: actions/checkout@v4
+      - name: heads-up data pack (for the self-test; not in the image)
+        run: |
+          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' --dir pack-download
+          mkdir -p pack-root && zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x -C pack-root
+          echo "PACK=$(dirname "$(find "$PWD/pack-root" -name tree.tsv | head -1)")" >> "$GITHUB_ENV"
+      - name: build
+        run: |
+          docker build -f kestrel/Dockerfile -t kestrel:ci .
+          docker build -f kestrel/docker/testplatform.Dockerfile -t kestrel-testplatform:ci kestrel
+      - name: self-test inside the image
+        run: |
+          st() { docker run --rm --entrypoint kestrel_selftest -v "$PACK:/pack:ro" kestrel:ci \
+                   --vectors /opt/kestrel/share/kestrel/testdata --pack /pack "$@" | tail -2; }
+          M=/opt/kestrel/share/kestrel/models/ninemax T=/opt/kestrel/share/kestrel/testdata
+          st --model $M/nm17 | tee r1; grep -qx PASS r1
+          st --model $M/nm30 --nine-max $T/vectors_nm30.json | tee r2; grep -qx PASS r2
+          st --model $M/nm37 --nine-max $T/vectors_nm37.json | tee r3; grep -qx PASS r3
+          st --model $M/nm51 --nine-max $T/vectors_nm51.json | tee r4; grep -qx PASS r4
+          st --model $M/nm51-pro --nine-max $T/vectors_nm51-pro.json | tee r5; grep -qx PASS r5
+          st --model $M/nm51-pro2 --nine-max $T/vectors_nm51-pro2.json | tee r9; grep -qx PASS r9
+          st --model $M/nm46-pro --nine-max $T/vectors_nm46-pro.json | tee r8; grep -qx PASS r8
+          st --model $M/nm25-pro --nine-max $T/vectors_nm25-pro.json | tee r6; grep -qx PASS r6
+          st --model $M/nm51-pro --nine-max $T/vectors_nm51-pro-mined.json --mined $T/mined_rules_test.json | tee r7; grep -qx PASS r7
+      - name: the server starts and answers
+        run: |
+          docker run -d --name kestrel-check -v "$PACK:/data/pack:ro" kestrel:ci
+          for i in $(seq 30); do docker exec kestrel-check curl -fs http://127.0.0.1:8890/v1/health && break; sleep 1; done
+          docker exec kestrel-check curl -fs http://127.0.0.1:8890/v1/engines | grep -q '"nm30"'
+          docker exec kestrel-check curl -fs http://127.0.0.1:8890/v1/engines | grep -q '"nm51"'
+          docker exec kestrel-check curl -fs http://127.0.0.1:8890/v1/engines | grep -q '"nm51-pro"'
+          docker rm -f kestrel-check
+      - name: push
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          tags="sha-${GITHUB_SHA::7}"
+          case "$GITHUB_REF" in
+            refs/heads/main) tags="$tags main" ;;
+            refs/tags/kestrel-v*) tags="$tags ${GITHUB_REF#refs/tags/kestrel-v} latest" ;;
+          esac
+          for t in $tags; do
+            docker tag kestrel:ci "$IMAGE:$t" && docker push -q "$IMAGE:$t"
+          done
+      - name: keep the newest images only
+        uses: actions/delete-package-versions@v5
+        with:
+          package-name: kestrel
+          package-type: container
+          min-versions-to-keep: 6

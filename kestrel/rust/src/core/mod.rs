@@ -2,7 +2,7 @@
 //! f64 where it uses double, in the same order, so that on the same platform the two give the same bits;
 //! `tools/compare_core_dumps.py` checks that, and `core_check` checks both against research's vectors.
 //!
-//! Every file of the C++ core is ported (PORTING.md), except the network's sets and attn architectures and its size
+//! Every file of the C++ core is ported (research/kestrel-cpp/PORTING.md), except the network's sets and attn architectures and its size
 //! head, which no shipped model uses and which are refused.
 
 pub mod buckets;

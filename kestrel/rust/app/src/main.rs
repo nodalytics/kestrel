@@ -25,7 +25,7 @@ use theme::{palette, Palette};
 use util::{arr, boolean, int, num, sign, string, string_or};
 use widgets::{card, card_sized, decision_bars, muted, primary};
 
-const LOGO: &[u8] = include_bytes!("../../../assets/logo-mark-256.png");
+const LOGO: &[u8] = include_bytes!("../assets/logo-mark-256.png");
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {

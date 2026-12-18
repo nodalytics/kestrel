@@ -366,11 +366,11 @@ sequenceDiagram
 
 ```mermaid
 flowchart LR
-    PUSH["push to main"] --> KY["kestrel.yml<br/>build + ctest: Linux, macOS, Windows"]
+    PUSH["push to main"] --> KY["kestrel.yml<br/>compare with the C++, build + self-test:<br/>Linux, macOS, Windows"]
     PUSH --> KDY["kestrel-docker.yml<br/>image + self-test → ghcr.io"]
     PUSH --> RPY["research-pipeline.yml<br/>validate run files"]
-    HAND["kestrel-release (by hand)<br/>version = server.cpp VERSION"] --> TAG["tag kestrel-vX.Y.Z"]
-    TAG --> KY2["kestrel.yml on the tag<br/>→ GitHub release with 3 packages"]
+    HAND["kestrel-release (by hand)<br/>version = server.rs VERSION = Cargo.toml"] --> TAG["tag kestrel-vX.Y.Z"]
+    TAG --> KY2["kestrel.yml on the tag<br/>→ GitHub release with 3 packages<br/>→ crates.io: kestrel-poker, kestrel-poker-app"]
     TAG --> KDY2["kestrel-docker.yml<br/>→ ghcr.io :X.Y.Z, :latest"]
     KDY2 --> DEP["lab: kestrel/docker/deploy.sh<br/>compose: kestreld + test platform"]
     DEP --> NGX["lab nginx → Cloudflare<br/>kestrel.stbfarm.org (token per device)"]
