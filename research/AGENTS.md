@@ -136,7 +136,7 @@ even after deletion.
 
 ## Git
 
-- Remote `nodalytics` → `github.com/nodalytics/poker-analysis` (**public**; private for part of 2026-11-27), branch
+- Remote `nodalytics` → `github.com/nodalytics/kestrel` (**public**; private for part of 2026-11-27), branch
   `main`; the only remote.
 - Commit as `ojies` (`68871517+ojies@users.noreply.github.com`); this repo's local identity is a bot.
 - **No `Co-Authored-By` or other attribution trailers**, ever, even if a tool suggests one.

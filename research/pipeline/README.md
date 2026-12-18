@@ -129,7 +129,7 @@ Matches against copies of nm25 alone only say how a run does against nm25. A goo
    It installs `research-pipeline.service`, starts it now and at every boot, and prints its status, which
    should read `active (running)`. `sudo sh ~/research/pipeline/deploy/install.sh --remove` takes it out.
 2. **Optional: let the lab open the results pull requests.** On GitHub, create a fine-grained personal access
-   token limited to `nodalytics/poker-analysis`, with **Contents** and **Pull requests** read and write. Save it on
+   token limited to `nodalytics/kestrel`, with **Contents** and **Pull requests** read and write. Save it on
    the lab:
    ```
    mkdir -p ~/.config/research-pipeline

@@ -17,7 +17,7 @@
    "turn_buckets.u8": "e20b6421fb2204a98893b243dbd91173ee508281057d37ab9b999105b2d0dcff"
   },
   "note": "LBR about +104 bb/100; run 7 read +104.5 [+84, +125] on 30,000 hands and did not beat it",
-  "release": "https://github.com/nodalytics/poker-analysis/releases/tag/headsup-pack-run2",
+  "release": "https://github.com/nodalytics/kestrel/releases/tag/headsup-pack-run2",
   "source": "blueprint/run2 via blueprint/advisor_pack.py, 2026-11-08",
   "unpack": "zstd -dc headsup-pack-run2.tar.zst | tar -x -C blueprint/   (from research/; gives blueprint/pack/)"
  },

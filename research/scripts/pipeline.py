@@ -37,7 +37,7 @@ import urllib.request
 import zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # research/
-REPO_SLUG = "nodalytics/poker-analysis"
+REPO_SLUG = "nodalytics/kestrel"
 PY = os.path.join(HERE, ".venv-gpu", "bin", "python")
 MIN_FREE_GB = 25  # refuse to start a run with less disk than this (checkpoints and snapshots take ~5-10 GB)
 MAX_MINUTES = 720

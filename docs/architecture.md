@@ -8,7 +8,7 @@ GitHub. Details live in the linked docs; this page is the map.
 
 ```mermaid
 flowchart LR
-    subgraph GH["GitHub (nodalytics/poker-analysis, public)"]
+    subgraph GH["GitHub (nodalytics/kestrel, public)"]
         MAIN["main branch<br/>code, run files, results"]
         CI["Actions<br/>kestrel · kestrel-docker<br/>kestrel-release · research-pipeline"]
         REL["Releases<br/>kestrel-v*, model-*-v*,<br/>headsup-pack-run2"]

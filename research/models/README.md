@@ -35,7 +35,7 @@ abstraction build in `blueprint/` (see `blueprint/README.md`).
 
 ## Heads-up data pack (GitHub Release)
 
-[`headsup-pack-run2`](https://github.com/nodalytics/poker-analysis/releases/tag/headsup-pack-run2):
+[`headsup-pack-run2`](https://github.com/nodalytics/kestrel/releases/tag/headsup-pack-run2):
 - `headsup-pack-run2.tar.zst`, 29.6 MB (80 MB unpacked);
 - the advisor's heads-up blueprint: the 8-bit average strategy of run 2, the flop and turn buckets, the river cut
   points, the tree, and `bp.dll`;
@@ -43,7 +43,7 @@ abstraction build in `blueprint/` (see `blueprint/README.md`).
 
 ```
 cd research
-gh release download headsup-pack-run2 --repo nodalytics/poker-analysis
+gh release download headsup-pack-run2 --repo nodalytics/kestrel
 zstd -dc headsup-pack-run2.tar.zst | tar -x -C blueprint/      # -> blueprint/pack/
 cd blueprint/pack && sha256sum -c <(python3 -c "import json; m = json.load(open('../../models/manifest.json'))['headsup_pack']['files_sha256']; print('\n'.join(f'{v}  {k}' for k, v in m.items()))")
 ```

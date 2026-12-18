@@ -1,6 +1,6 @@
 ---
 name: publish-safety
-description: Commit, push, release or rewrite history in this PUBLIC repo (github.com/nodalytics/poker-analysis) and its public sibling nodalytics/ragflow-lab without leaking anything or breaking attribution rules. Use it before every git commit or push, before publishing results, logs, videos or docs, when copying files from the lab or another project into the repo, and whenever the user asks to remove something from the repo "and its history", purge a file, or clean up contributors.
+description: Commit, push, release or rewrite history in this PUBLIC repo (github.com/nodalytics/kestrel) and its public sibling nodalytics/ragflow-lab without leaking anything or breaking attribution rules. Use it before every git commit or push, before publishing results, logs, videos or docs, when copying files from the lab or another project into the repo, and whenever the user asks to remove something from the repo "and its history", purge a file, or clean up contributors.
 ---
 
 # Publishing safely
