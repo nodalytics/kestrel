@@ -209,7 +209,7 @@ Kestrel serves the name (`KESTREL_PUBLIC_HOSTS` in compose.yml) only with its ac
 
 ```
 cmake -S . -B build && cmake --build build -j
-build/kestrel_selftest --vectors testdata --model models/ninemax/nm17 \
+build/kestrel_selftest --vectors tests/data --model models/ninemax/nm17 \
     --pack pack          # or: ctest --test-dir build
 ```
 
@@ -232,5 +232,6 @@ The data it reads is the networks in `models/` (`models/ninemax/nm17/net.bin`) a
 | `docs/design.md` | the design |
 | `assets/` | the logo: `logo.svg` (app icon), `logo-mark.svg` (the bird), `logo-animated.svg` (hovering, for busy states) |
 | `connectors/*.yaml` | connector files; `slumbot.yaml` is the worked example |
-| `tools/selftest.cpp` | the self-test |
-| `testdata/` | reference vectors from `scripts/advisor_vectors.py` |
+| `daemon/kestreld.cpp` | kestreld, the program Kestrel ships |
+| `tests/` | the self-test and the checks ctest runs |
+| `tests/data/` | reference vectors from `scripts/advisor_vectors.py` |

@@ -42,24 +42,24 @@ if(OpenMP_CXX_FOUND)
   target_link_libraries(kestrel_core PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
-add_executable(kestrel_selftest tools/selftest.cpp)
+add_executable(kestrel_selftest tests/selftest.cpp)
 target_link_libraries(kestrel_selftest PRIVATE kestrel_core)
-add_executable(kestrel_resolve_check tools/resolve_check.cpp)
+add_executable(kestrel_resolve_check tests/resolve_check.cpp)
 target_link_libraries(kestrel_resolve_check PRIVATE kestrel_core)
-add_executable(kestrel_hu_check tools/hu_check.cpp)  # heads-up engine checks the parity vectors cannot see
+add_executable(kestrel_hu_check tests/hu_check.cpp)  # heads-up engine checks the parity vectors cannot see
 target_link_libraries(kestrel_hu_check PRIVATE kestrel_core)
-add_executable(kestrel_play_rules_check tools/play_rules_check.cpp)  # purify, the three-way fold, the shove read
+add_executable(kestrel_play_rules_check tests/play_rules_check.cpp)  # purify, the three-way fold, the shove read
 target_link_libraries(kestrel_play_rules_check PRIVATE kestrel_core)
 add_test(NAME play_rules_check COMMAND kestrel_play_rules_check)
-add_executable(kestrel_field_icm_check tools/field_icm_check.cpp)  # ICM over a multi-table tournament's field
+add_executable(kestrel_field_icm_check tests/field_icm_check.cpp)  # ICM over a multi-table tournament's field
 target_link_libraries(kestrel_field_icm_check PRIVATE kestrel_core)
 add_test(NAME field_icm_check COMMAND kestrel_field_icm_check)
-target_compile_definitions(kestrel_hu_check PRIVATE KESTREL_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/testdata")
+target_compile_definitions(kestrel_hu_check PRIVATE KESTREL_TESTDATA="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
 if(OpenMP_CXX_FOUND)  # search against the network alone, paired (a research check, not shipped)
-  add_executable(kestrel_search_match tools/search_match.cpp)
+  add_executable(kestrel_search_match tests/search_match.cpp)
   target_link_libraries(kestrel_search_match PRIVATE kestrel_core OpenMP::OpenMP_CXX)
 endif()
-add_executable(kestrel_search_check tools/search_check.cpp)  # search's bounty scoring, ESS floor and CRN (B3)
+add_executable(kestrel_search_check tests/search_check.cpp)  # search's bounty scoring, ESS floor and CRN (B3)
 target_link_libraries(kestrel_search_check PRIVATE kestrel_core)
 set(KESTREL_BINARIES kestrel_selftest)
 
@@ -100,13 +100,13 @@ if(NOT KESTREL_CORE_ONLY)
   add_library(kestrel_connectors connectors/src/connector.cpp connectors/src/store.cpp connectors/src/profile.cpp connectors/src/session.cpp connectors/src/opponents.cpp connectors/src/behaviour.cpp connectors/src/server.cpp
     connectors/src/gateway.cpp)
   target_link_libraries(kestrel_connectors PUBLIC kestrel_core PRIVATE httplib::httplib yaml-cpp::yaml-cpp ixwebsocket kestrel_sqlite)
-  add_executable(kestreld tools/kestreld.cpp)
+  add_executable(kestreld daemon/kestreld.cpp)
   target_link_libraries(kestreld PRIVATE kestrel_core kestrel_connectors httplib::httplib)
   if(OpenMP_CXX_FOUND)
     target_link_libraries(kestreld PRIVATE OpenMP::OpenMP_CXX)
   endif()
   list(APPEND KESTREL_BINARIES kestreld)
-  add_executable(kestrel_behaviour_check tools/behaviour_check.cpp)  # the collusion detector on synthetic tables
+  add_executable(kestrel_behaviour_check tests/behaviour_check.cpp)  # the collusion detector on synthetic tables
   target_link_libraries(kestrel_behaviour_check PRIVATE kestrel_connectors)
   add_test(NAME behaviour_check COMMAND kestrel_behaviour_check --hands 4000)
   if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -144,49 +144,49 @@ endif()
 
 enable_testing()
 add_test(NAME selftest
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
                  --model ${KESTREL_MODELS}/ninemax/nm17 --pack ${KESTREL_PACK})
 add_test(NAME hu_check  # off-tree mappings stable within a hand, TexasSolver's effective stack, the re-solve floor switch
          COMMAND kestrel_hu_check --pack ${KESTREL_PACK} --resolve-iters 30)  # 30: 17 s, not 100 s
 if(TARGET kestreld AND UNIX)  # a local kestreld probed with curl: malformed input is a 400, shutdown refuses a public Host
-  add_test(NAME server_check COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/server_check.sh $<TARGET_FILE:kestreld>)
+  add_test(NAME server_check COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/server_check.sh $<TARGET_FILE:kestreld>)
 endif()
 add_test(NAME selftest_pko  # progressive knockouts: bounty features and equity, against nm30 (the PKO model) and its vectors
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm30.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm30.json
                  --model ${KESTREL_MODELS}/ninemax/nm30 --pack ${KESTREL_PACK})
 add_test(NAME selftest_default  # the default 9-max model, nm51, against its vectors
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm51.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm51.json
                  --model ${KESTREL_MODELS}/ninemax/nm51 --pack ${KESTREL_PACK})
 add_test(NAME selftest_pro  # nm51-pro, the pro's way of playing: its network and the pro's rule set (play_rules.hpp)
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm51-pro.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm51-pro.json
                  --model ${KESTREL_MODELS}/ninemax/nm51-pro --pack ${KESTREL_PACK})
 add_test(NAME selftest_mined  # mined rules (play_rules.hpp) against research's mined_rules.py, on nm51-pro with test rules
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm51-pro-mined.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm51-pro-mined.json
                  --model ${KESTREL_MODELS}/ninemax/nm51-pro --pack ${KESTREL_PACK}
-                 --mined ${CMAKE_CURRENT_SOURCE_DIR}/testdata/mined_rules_test.json)
+                 --mined ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/mined_rules_test.json)
 add_test(NAME selftest_nm25_pro  # nm25-pro, a pro model: its network and the pro's rule set
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm25-pro.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm25-pro.json
                  --model ${KESTREL_MODELS}/ninemax/nm25-pro --pack ${KESTREL_PACK})
 add_test(NAME selftest_nm46_pro  # nm46-pro, a pro model: its network and the pro's rule set
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm46-pro.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm46-pro.json
                  --model ${KESTREL_MODELS}/ninemax/nm46-pro --pack ${KESTREL_PACK})
 add_test(NAME selftest_nm51_pro2  # nm51-pro2, a pro model: its network and the pro's rule set
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm51-pro2.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm51-pro2.json
                  --model ${KESTREL_MODELS}/ninemax/nm51-pro2 --pack ${KESTREL_PACK})
 add_test(NAME selftest_nm46  # nm46, shipped beside the default, against its vectors
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm46.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm46.json
                  --model ${KESTREL_MODELS}/ninemax/nm46 --pack ${KESTREL_PACK})
 add_test(NAME selftest_cash6  # 6-max cash (no ICM, deep stacks, three empty seats), against nm37 and its vectors
-         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/testdata
-                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/testdata/vectors_nm37.json
+         COMMAND kestrel_selftest --vectors ${CMAKE_CURRENT_SOURCE_DIR}/tests/data
+                 --nine-max ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/vectors_nm37.json
                  --model ${KESTREL_MODELS}/ninemax/nm37 --pack ${KESTREL_PACK})
 
 add_test(NAME search_check  # search: the trainer's reward with bounties (nm30), the ESS floor, CRN (nm25)
@@ -207,7 +207,7 @@ install(PROGRAMS packaging/install-desktop.sh DESTINATION ${CMAKE_INSTALL_DATADI
 install(FILES connectors/slumbot.yaml DESTINATION ${CMAKE_INSTALL_DATADIR}/kestrel/connectors)
 install(DIRECTORY web/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kestrel/web)
 install(DIRECTORY assets/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kestrel/assets)
-install(DIRECTORY testdata DESTINATION ${CMAKE_INSTALL_DATADIR}/kestrel)
+install(DIRECTORY tests/data/ DESTINATION ${CMAKE_INSTALL_DATADIR}/kestrel/testdata)  # the installed name stays testdata
 # nm51 is the default (ServeOptions::nine_max_default); nm51-pro an option that plays the pro's way (his rule set); nm46 an option against aggressive tables; nm25 the previous champion, nm17 the one before; nm30 bounty (PKO) tournaments; nm37
 # 6-max cash (experimental: its exploiter still finds +5.6 bb/100)
 foreach(m nm51 nm51-pro nm51-pro2 nm46-pro nm25-pro nm46 nm25 nm17 nm30 nm37)

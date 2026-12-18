@@ -142,7 +142,7 @@ The second command adds the two files Kestrel reads:
 - `net.bin`: every tensor in order, as float16 little-endian;
 - `net.json`: the tensors' names and shapes, the game settings, the bucket counts and the 169 pre-flop strengths.
 
-It also writes `testdata/vectors_my1.json`: whole hands with the features, logits and values the C++ code must
+It also writes `tests/data/vectors_my1.json`: whole hands with the features, logits and values the C++ code must
 reproduce.
 
 ## 4. Gate: check it plays and that Kestrel reproduces it
@@ -166,7 +166,7 @@ It runs five gates and writes `results/models/my1_gate.json`:
 You can run the self-test alone on an exported model:
 
 ```
-build/kestrel_selftest --vectors testdata --nine-max testdata/vectors_my1.json \
+build/kestrel_selftest --vectors tests/data --nine-max tests/data/vectors_my1.json \
     --model models/ninemax/my1 --pack pack
 ```
 
