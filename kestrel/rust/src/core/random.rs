@@ -109,6 +109,59 @@ impl Mt64 {
     }
 }
 
+/// std::mt19937 (32-bit): the engine behaviour_check deals its synthetic tables with
+pub struct Mt32 {
+    mt: [u32; 624],
+    i: usize,
+}
+
+impl Mt32 {
+    pub fn new(seed: u32) -> Mt32 {
+        let mut mt = [0u32; 624];
+        mt[0] = seed;
+        for i in 1..624 {
+            mt[i] = 1812433253u32
+                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 30))
+                .wrapping_add(i as u32);
+        }
+        Mt32 { mt, i: 624 }
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        if self.i >= 624 {
+            for k in 0..624 {
+                let y = (self.mt[k] & 0x8000_0000) | (self.mt[(k + 1) % 624] & 0x7fff_ffff);
+                self.mt[k] =
+                    self.mt[(k + 397) % 624] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_b0df } else { 0 };
+            }
+            self.i = 0;
+        }
+        let mut y = self.mt[self.i];
+        self.i += 1;
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c_5680;
+        y ^= (y << 15) & 0xefc6_0000;
+        y ^ (y >> 18)
+    }
+
+    /// std::generate_canonical<double, 53> on a 32-bit engine: two draws, the second the high word
+    pub fn canonical(&mut self) -> f64 {
+        let lo = self.next_u32() as f64;
+        let hi = self.next_u32() as f64;
+        let r = (lo + hi * 4_294_967_296.0) / 18_446_744_073_709_551_616.0;
+        if r >= 1.0 {
+            1.0 - f64::EPSILON / 2.0
+        } else {
+            r
+        }
+    }
+}
+
+/// std::lognormal_distribution<double>(m, s): exp of a normal draw
+pub fn lognormal(n: &mut Normal, g: &mut Mt64, m: f64, s: f64) -> f64 {
+    (m + s * n.sample(g)).exp()
+}
+
 /// std::normal_distribution<double>(0, 1): the polar method, keeping the second number of each pair
 #[derive(Default)]
 pub struct Normal {

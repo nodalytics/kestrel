@@ -47,3 +47,17 @@ pub(crate) fn erff(x: f32) -> f32 {
     // SAFETY: erff is a pure function of its argument in every C library Kestrel builds against
     unsafe { erff(x) }
 }
+
+/// One double formatted by the C library's printf, for the few formats Rust's own differ on (`%.2e` writes e-03,
+/// Rust e-3; `%g`): what the C++ tools print, the Rust ones print alike.
+pub fn cfmt(fmt: &str, x: f64) -> String {
+    extern "C" {
+        fn snprintf(buf: *mut std::ffi::c_char, n: usize, fmt: *const std::ffi::c_char, ...)
+            -> i32;
+    }
+    let f = std::ffi::CString::new(fmt).expect("a format without NUL");
+    let mut buf = [0u8; 128];
+    // SAFETY: the buffer's length bounds the write; the format takes the one double it is given
+    let n = unsafe { snprintf(buf.as_mut_ptr().cast(), buf.len(), f.as_ptr(), x) };
+    String::from_utf8_lossy(&buf[..(n.max(0) as usize).min(buf.len() - 1)]).into_owned()
+}

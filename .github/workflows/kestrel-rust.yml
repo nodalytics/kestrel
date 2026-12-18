@@ -132,7 +132,7 @@ jobs:
           fails=0
           build/kestrel_hu_dump --make 4000 --out hu.json
           /usr/bin/time -f "heads-up C++  %es" build/kestrel_hu_dump --pack $P --spots hu.json --dump hu-cpp.json
-          /usr/bin/time -f "heads-up Rust %es" $R/hu_check --pack $P --spots hu.json --dump hu-rust.json
+          /usr/bin/time -f "heads-up Rust %es" $R/hu_dump --pack $P --spots hu.json --dump hu-rust.json
           same hu-cpp.json hu-rust.json || fails=$((fails + 1))
           build/kestrel_luck_dump --make 600 --out luck.json
           build/kestrel_luck_dump --lines luck.json --dump luck-cpp.json
@@ -184,3 +184,10 @@ jobs:
           platform-py/bin/python kestrel/tools/compare_kestreld.py --cpp "$PWD/build-full/kestreld" \
             --rust "$PWD/kestrel/rust/target/release/kestreld" --out "$PWD/cli" --models-fixtures mfix \
             --sessions "$PWD/sessions/headsup-cpp" "$PWD/sessions/ninemax-cpp" "$PWD/sessions/mtt-ws-cpp"
+      - name: the self-test and the check tools (every ctest case, search_match, resolve_check), the C++ against the Rust
+        run: |
+          cmake --build build-full -j 4 --target kestrel_selftest kestrel_resolve_check kestrel_hu_check \
+            kestrel_play_rules_check kestrel_field_icm_check kestrel_search_check kestrel_search_match \
+            kestrel_behaviour_check
+          python3 kestrel/tools/compare_checks.py --cpp "$PWD/build-full" --rust "$PWD/kestrel/rust/target/release" \
+            --data "$PWD/research"

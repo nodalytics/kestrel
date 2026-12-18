@@ -1,6 +1,6 @@
 //! The Rust side of the heads-up checks: decides every spot `kestrel_hu_dump --make` wrote, with its settings, and
 //! writes the answers as the C++ does (tools/compare_json.py compares the two).
-//!   hu_check --pack DIR --spots SPOTS.json --dump OUT.json [--texassolver BIN --resources DIR]
+//!   hu_dump --pack DIR --spots SPOTS.json --dump OUT.json [--texassolver BIN --resources DIR]
 
 use std::path::Path;
 
@@ -65,7 +65,7 @@ fn main() {
     };
     let (Some(pack), Some(spots), Some(out)) = (arg("--pack"), arg("--spots"), arg("--dump"))
     else {
-        eprintln!("usage: hu_check --pack DIR --spots SPOTS.json --dump OUT.json");
+        eprintln!("usage: hu_dump --pack DIR --spots SPOTS.json --dump OUT.json");
         std::process::exit(2);
     };
     let pack = Path::new(&pack);

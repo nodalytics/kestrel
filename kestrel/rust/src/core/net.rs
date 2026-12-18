@@ -948,6 +948,7 @@ impl Net {
         street: &[i32],
         st: &[f32],
         logits: &mut Vec<f32>,
+        values: Option<&mut Vec<f32>>,
     ) {
         let (rows, nf, nin, h_n) = (street.len(), self.info.nfeat, self.inp.inp, self.hidden);
         let mut x = vec![0.0f32; rows * nin];
@@ -989,6 +990,11 @@ impl Net {
         logits.clear();
         logits.resize(rows * self.pi.out, 0.0);
         self.pi.apply_batch(&a, logits, rows);
+        if let Some(v) = values {
+            v.clear();
+            v.resize(rows, 0.0);
+            self.v.apply_batch(&a, v, rows);
+        }
     }
 
     /// the move probabilities: a softmax over the legal moves (illegal ones 0)

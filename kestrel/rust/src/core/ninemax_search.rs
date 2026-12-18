@@ -253,7 +253,7 @@ pub fn ninemax_search(
                 street[n] = h.street;
                 st[n] = strength(info, h.street, deals[n].bk[h.seat][h.street as usize]);
             }
-            net.forward_batch(&f, &bk, &street, &st, &mut lg);
+            net.forward_batch(&f, &bk, &street, &st, &mut lg, None);
             for n in 0..k_n {
                 let p = &mut lg[n * a_n..(n + 1) * a_n];
                 softmax_legal(p, &h.legal);
@@ -366,7 +366,7 @@ pub fn ninemax_search(
                 street.push(si);
                 st.push(sti);
             }
-            net.forward_batch(&f, &bk, &street, &st, &mut lg);
+            net.forward_batch(&f, &bk, &street, &st, &mut lg, None);
             for (i, &r) in chunk.iter().enumerate() {
                 let u = &mut tabs[r];
                 let p = &mut lg[i * a_n..(i + 1) * a_n];

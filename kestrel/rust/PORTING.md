@@ -18,7 +18,7 @@ same name inside it:
 | --- | --- |
 | `core/src/table.cpp` | `src/core/table.rs` |
 | `connectors/src/server.cpp` | `src/connectors/server.rs` |
-| `tools/selftest.cpp` | `src/bin/selftest.rs` (a program is a binary) |
+| `tools/selftest.cpp` | `src/bin/kestrel_selftest.rs` (a program is a binary, named as the C++ one) |
 
 ## 1. The core (`core/`)
 
@@ -53,7 +53,7 @@ same name inside it:
   decide each with six models, 200 of them with search in several settings, and `tools/compare_json.py` compares the
   advice, every number at tolerance 0.
 - Heads-up: `kestrel_hu_dump --make` writes random ACPC hands with their settings (salted or deterministic off-tree
-  mappings, rounding, purification, the defence floor, river re-solves with and without it), and `hu_check` decides
+  mappings, rounding, purification, the defence floor, river re-solves with and without it), and `hu_dump` decides
   them as the C++ does. With `--texassolver BIN --resources DIR` some go to TexasSolver (one thread, so it repeats).
 - Luck, models and practice: `kestrel_luck_dump` and `luck_check` on random log lines, some malformed;
   `tools/models_fixtures.py` builds model folders and packages, good and bad, for `kestrel_models_dump` and
@@ -177,12 +177,29 @@ database row and the saved book.
 
 To do:
 
-- the self-test and the check tools;
+- the self-test and the check tools: `kestrel_selftest`, `kestrel_resolve_check`, `kestrel_hu_check`,
+  `kestrel_play_rules_check`, `kestrel_field_icm_check`, `kestrel_search_check`, `kestrel_search_match` and
+  `kestrel_behaviour_check` are ported (`src/bin/`), with the libstdc++ pieces they draw from (`Mt32`, the 32-bit
+  mt19937, and `lognormal`, in `random.rs`; `cfmt`, the C library's printf for `%e` and `%g`). Their comparison,
+  `tools/compare_checks.py`, runs every ctest case and search_match on both and compares the output line for line
+  with the timings masked: 22 cases, all identical, the self-tests' worst errors included. The Rust self-tests take
+  8-16 s against the C++'s 20-117 s.
+  - Found by it: `kestrel_resolve_check` fails in the C++ as in the Rust, on the same decisions. With
+    `--run blueprint/pack` 77 of 121 decisions differ from `vectors_headsup_resolve.json`; with the run the vectors
+    name (`--run blueprint/run2 --abs blueprint/pack`) 50 of 121, by up to 0.45. The vectors or the check's set-up
+    are stale; to settle before the release checklist relies on it again;
 - the desktop app (Qt). Its replacement is still to decide: Tauri, or the web app alone.
 
 ## 4. The tests
 
 To do: ctest's self-tests and checks, and `server_check.sh`.
+
+The programs in `src/bin/` other than `kestreld` are there to prove the port: the dump tools (`core_check`,
+`cards_check`, `spot_check`, `hu_dump`, `luck_check`, `models_check`, `practice_check`, `connector_check`,
+`connectors_check`) answer the C++ `kestrel_*_dump` tools, and the check tools answer the C++ checks. Once a tool's
+output matches the C++, it moves to `research/` with the C++ (the folder move), and `cargo test`, the native Rust
+tests, are Kestrel's own tests. What the release checklist runs today (`kestrel_selftest`, `kestrel_resolve_check`)
+then needs a `cargo test` that reads the same vectors and models.
 
 The test platforms (`testplatform/*.py`) and the Python comparison tools stay in Python: they referee the C++ and
 the Rust, so they share no code with either, and the platforms run the game through pokerkit, an independent rules
