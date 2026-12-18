@@ -1,0 +1,352 @@
+//! Checks of Kestrel's 9-max search, as tools/search_check.cpp (the counterpart of research's
+//! ninemax_search_check.py): the bounty scoring of an exact move, the ESS floor, and common random numbers.
+//!   kestrel_search_check --data DIR (holding models/ninemax/{nm25,nm30} and blueprint/pack) [--spots 12] [--repeats 16]
+
+use std::path::Path;
+
+use kestrel::core::buckets::{bucket_of, buckets_init};
+use kestrel::core::icm::{end_stacks, icm};
+use kestrel::core::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
+use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
+use kestrel::core::random::{discrete, Mt64};
+use kestrel::core::table::{Menu, Table, BB};
+
+struct Checks {
+    fails: i32,
+}
+
+impl Checks {
+    fn check(&mut self, ok: bool, what: &str) {
+        println!("  {} {what}", if ok { "ok  " } else { "FAIL" });
+        self.fails += i32::from(!ok);
+    }
+}
+
+/// a heads-up pre-flop spot: the first player shoves, the hero (the other) to act; ctx: prizes and, with beta, bounties
+struct Spot {
+    t: Table,
+    ctx: TourneyCtx,
+    hist: Vec<OppDecision>,
+    hero: usize,
+}
+
+fn shove_spot(net: &Net, beta: f64, s0: i64, s1: i64) -> Result<Spot, String> {
+    let info = net.info();
+    let mut stacks = vec![0i64; 9];
+    stacks[0] = s0 * BB;
+    stacks[1] = s1 * BB;
+    let mut t = Table::new(&stacks, &Menu::named(&info.menu)?, &info.rules)?;
+    let mut ctx = TourneyCtx {
+        pay: vec![0.0; 9],
+        ..Default::default()
+    };
+    ctx.pay[0] = 0.65 * (1.0 - beta);
+    ctx.pay[1] = 0.35 * (1.0 - beta);
+    if beta > 0.0 {
+        ctx.bounty = vec![0.7 * beta, 0.3 * beta, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    }
+    let st: Vec<f64> = stacks.iter().map(|&x| x as f64).collect();
+    ctx.eq0 = start_equity(&st, &ctx)?;
+    let a_n = t.menu().a;
+    let i = t.actor() as usize;
+    let (l, _) = t.legal();
+    let hist = vec![OppDecision {
+        seat: i,
+        street: 0,
+        slot: a_n - 1,
+        feat: features(&t, info, Some(&ctx))?,
+        legal: l,
+    }];
+    t.step(a_n - 1)?;
+    let hero = t.actor() as usize;
+    Ok(Spot { t, ctx, hist, hero })
+}
+
+fn part_bounty(c: &mut Checks, data: &str) -> Result<(), String> {
+    println!("bounty");
+    for (name, beta) in [("nm30", 0.5), ("nm25", 0.0)] {
+        let net = Net::load(&format!("{data}/models/ninemax/{name}"))?;
+        for (s0, s1) in [(12i64, 30i64), (30, 12), (20, 20)] {
+            let sp = shove_spot(&net, beta, s0, s1)?;
+            let cfg = SearchConfig {
+                samples: 64,
+                min_ess: 0.0,
+                ..Default::default()
+            };
+            let r = ninemax_search(&net, &sp.t, &sp.ctx, &sp.hist, sp.hero, [0, 5], &[], &cfg)?;
+            let mut f = sp.t.clone();
+            f.step(0)?;
+            let st0: Vec<f64> = sp.t.stack.iter().map(|&x| x as f64).collect();
+            let chips: f64 = st0.iter().fold(0.0, |a, x| a + x);
+            let ranks = vec![0i32; 9];
+            let pay = f.payoffs(&ranks);
+            let h = sp.hero;
+            let want = (end_equity(&st0, &pay, &sp.ctx, &f.contrib, &f.folded, &ranks)?[h]
+                - start_equity(&st0, &sp.ctx)?[h])
+                * chips
+                / BB as f64;
+            let plain = (icm(&end_stacks(&st0, &pay), &sp.ctx.pay)?[h]
+                - icm(&st0, &sp.ctx.pay)?[h])
+                * chips
+                / BB as f64;
+            let w = format!(
+                "{name} {s0}bb vs {s1}bb: Q(fold) {:.6}, the trainer's reward {want:.6} (plain ICM {plain:.6})",
+                r.q[0]
+            );
+            c.check(f.done() && (r.q[0] - want).abs() < 1e-9, &w);
+        }
+    }
+    Ok(())
+}
+
+/// post-flop spots of at most three players from self-play: the table at the hero's decision and what search needs
+struct Live {
+    t: Table,
+    ctx: TourneyCtx,
+    hist: Vec<OppDecision>,
+    hero: usize,
+    hole: [i32; 2],
+    board: Vec<i32>,
+}
+
+fn spots(net: &Net, n: usize, seed: u64) -> Result<Vec<Live>, String> {
+    let info = net.info();
+    let mut rng = Mt64::new(seed);
+    let mut out = vec![];
+    let prizes = [0.30, 0.20, 0.145, 0.105, 0.08, 0.065, 0.05, 0.035, 0.02];
+    while out.len() < n {
+        let stacks: Vec<i64> = (0..9)
+            .map(|_| BB * (8 + (rng.next_u64() % 40) as i64))
+            .collect();
+        let mut ctx = TourneyCtx {
+            pay: prizes.to_vec(),
+            ..Default::default()
+        };
+        ctx.eq0 = start_equity(&stacks.iter().map(|&x| x as f64).collect::<Vec<_>>(), &ctx)?;
+        let mut deck: Vec<i32> = (0..52).collect();
+        rng.shuffle(&mut deck);
+        let bk: Vec<[i32; 4]> = (0..9)
+            .map(|s| {
+                let c = [
+                    deck[2 * s],
+                    deck[2 * s + 1],
+                    deck[18],
+                    deck[19],
+                    deck[20],
+                    deck[21],
+                    deck[22],
+                ];
+                [
+                    bucket_of(&c[..2]),
+                    bucket_of(&c[..5]),
+                    bucket_of(&c[..6]),
+                    bucket_of(&c),
+                ]
+            })
+            .collect();
+        let mut t = Table::new(&stacks, &Menu::named(&info.menu)?, &info.rules)?;
+        let hero = (rng.next_u64() % 9) as usize;
+        let nb = [0usize, 3, 4, 5];
+        let mut hist: Vec<OppDecision> = vec![];
+        let mut taken = false;
+        while !t.done() {
+            let (i, st) = (t.actor() as usize, t.street());
+            let (l, _) = t.legal();
+            let f = features(&t, info, Some(&ctx))?;
+            let live = (0..9).filter(|&s| t.seated[s] && !t.folded[s]).count();
+            if i == hero && st >= 1 && live <= 3 && !taken {
+                out.push(Live {
+                    t: t.clone(),
+                    ctx: ctx.clone(),
+                    hist: hist.clone(),
+                    hero,
+                    hole: [deck[2 * hero], deck[2 * hero + 1]],
+                    board: deck[18..18 + nb[st as usize]].to_vec(),
+                });
+                taken = true;
+            }
+            let mut lg = vec![];
+            net.forward(
+                &f,
+                &bk[i],
+                st,
+                strength(info, st, bk[i][st as usize]),
+                &mut lg,
+                None,
+            );
+            let p = net.policy(&lg, &l);
+            let act = discrete(&p, &mut rng);
+            if i != hero {
+                hist.push(OppDecision {
+                    seat: i,
+                    street: st,
+                    slot: act,
+                    feat: f,
+                    legal: l,
+                });
+            }
+            t.step(act)?;
+        }
+    }
+    Ok(out)
+}
+
+fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Result<(), String> {
+    let net = Net::load(&format!("{data}/models/ninemax/nm25"))?;
+    let info = net.info();
+    let sp = spots(&net, nspots, 11)?;
+    println!("ess");
+    let (mut fell, mut n) = (0, 0);
+    for s in &sp {
+        let mut cfg = SearchConfig {
+            samples: 64,
+            ..Default::default()
+        };
+        for floor in [0.0, 1.01] {
+            cfg.min_ess = floor;
+            let r = ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?;
+            let st = s.t.street();
+            let nb = [0usize, 3, 4, 5];
+            let mut cards = vec![s.hole[0], s.hole[1]];
+            cards.extend_from_slice(&s.board);
+            let mut bk = [0i32; 4];
+            for k in 0..=st as usize {
+                bk[k] = bucket_of(&cards[..2 + nb[k]]);
+            }
+            let mut lg = vec![];
+            let f = features(&s.t, info, Some(&s.ctx))?;
+            net.forward(
+                &f,
+                &bk,
+                st,
+                strength(info, st, bk[st as usize]),
+                &mut lg,
+                None,
+            );
+            let p = net.policy(&lg, &s.t.legal().0);
+            let (mut gap, mut ones) = (0.0f64, 0);
+            for a in 0..p.len() {
+                gap = gap.max((r.policy[a] - p[a]).abs() as f64);
+                ones += i32::from(r.policy[a] == 1.0);
+            }
+            let ok = if floor > 1.0 {
+                r.fell_back && gap < 1e-5
+            } else {
+                !r.fell_back && ones == 1
+            };
+            fell += i32::from(ok);
+            n += 1;
+        }
+        let d = SearchConfig {
+            samples: 256,
+            ..Default::default()
+        };
+        let r = ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &d)?;
+        println!(
+            "    spot ess {:.1} of 256: {}",
+            r.ess,
+            if r.fell_back {
+                "below the floor, the network's policy"
+            } else {
+                "searched"
+            }
+        );
+    }
+    c.check(
+        fell == n,
+        &format!("floor 1.01: the network's policy (fell_back); floor 0: one greedy move ({fell} of {n})"),
+    );
+
+    println!("crn");
+    let mut v: [Vec<f64>; 2] = [vec![], vec![]];
+    for s in &sp {
+        for (crn, vc) in v.iter_mut().enumerate() {
+            let mut q: Vec<Vec<f64>> = vec![];
+            for k in 0..repeats {
+                // the same deals every time (seed), new rollout draws (rollout_seed)
+                let cfg = SearchConfig {
+                    samples: 256,
+                    min_ess: 0.0,
+                    crn: crn == 1,
+                    seed: 7,
+                    rollout_seed: 1000 + k as u64,
+                    ..Default::default()
+                };
+                q.push(
+                    ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?.q,
+                );
+            }
+            for a in 0..q[0].len() {
+                for b in a + 1..q[0].len() {
+                    if q[0][a].is_nan() || q[0][b].is_nan() {
+                        continue;
+                    }
+                    let (mut m, mut m2) = (0.0, 0.0);
+                    for x in &q {
+                        m += x[a] - x[b];
+                        m2 += (x[a] - x[b]) * (x[a] - x[b]);
+                    }
+                    let r = repeats as f64;
+                    m /= r;
+                    vc.push((m2 / r - m * m) * r / (r - 1.0));
+                }
+            }
+        }
+    }
+    let mean = |x: &[f64]| x.iter().fold(0.0, |a, y| a + y) / x.len() as f64;
+    let lr: Vec<f64> = (0..v[0].len())
+        .map(|k| (v[1][k].max(1e-12) / v[0][k].max(1e-12)).ln())
+        .collect();
+    println!(
+        "  {nspots} spots x {repeats} searches, 256 samples, {} move pairs, same deals: var of Q(a) - Q(b) independent \
+         {:.4}, crn {:.4} bb^2 (ratio of means {:.3}, per-pair geometric mean {:.3})",
+        v[0].len(),
+        mean(&v[0]),
+        mean(&v[1]),
+        mean(&v[1]) / mean(&v[0]),
+        mean(&lr).exp()
+    );
+    Ok(())
+}
+
+fn run() -> Result<i32, String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut data = String::new();
+    let (mut nspots, mut repeats) = (12usize, 16usize);
+    let mut k = 1;
+    while k + 1 < args.len() {
+        let (a, v) = (args[k].as_str(), args[k + 1].as_str());
+        match a {
+            "--data" => data = v.to_string(),
+            "--spots" => nspots = v.trim().parse().map_err(|_| "stoi".to_string())?,
+            "--repeats" => repeats = v.trim().parse().map_err(|_| "stoi".to_string())?,
+            _ => {
+                eprintln!("unknown option {a}");
+                return Ok(2);
+            }
+        }
+        k += 2;
+    }
+    if data.is_empty() {
+        eprintln!("--data DIR is needed");
+        return Ok(2);
+    }
+    buckets_init(Path::new(&format!("{data}/blueprint/pack")))?;
+    let mut c = Checks { fails: 0 };
+    part_bounty(&mut c, &data)?;
+    part_ess_crn(&mut c, &data, nspots, repeats)?;
+    if c.fails > 0 {
+        println!("FAIL: {} checks", c.fails);
+    } else {
+        println!("all search checks pass");
+    }
+    Ok(if c.fails > 0 { 1 } else { 0 })
+}
+
+fn main() {
+    let code = run().unwrap_or_else(|e| {
+        eprintln!("kestrel_search_check: {e}");
+        1
+    });
+    std::process::exit(code);
+}

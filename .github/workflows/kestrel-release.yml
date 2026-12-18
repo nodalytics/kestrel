@@ -1,10 +1,12 @@
 # Release Kestrel by hand: Actions -> kestrel-release -> Run workflow, with the version (e.g. 0.4.0).
 #
-# It checks the version is the one the code reports (server.cpp VERSION and kestreld's MCP version) and that the tag
-# is new, creates the annotated tag kestrel-v<version> on the chosen commit (main by default) and pushes it, then
-# starts the two release builds on that tag:
-#   kestrel         builds and self-tests Linux, macOS and Windows, and publishes the GitHub Release with them
+# It checks the version is the one the code reports (server.rs VERSION, which kestreld's MCP reports too, and both
+# crates' Cargo.toml) and that the tag is new, creates the annotated tag kestrel-v<version> on the chosen commit (main
+# by default) and pushes it, then starts the two release builds on that tag:
+#   kestrel         compares with the C++, builds and self-tests Linux, macOS and Windows, publishes the GitHub
+#                   Release with them, and publishes the crates (kestrel-poker, kestrel-poker-app) to crates.io
 #   kestrel-docker  builds and self-tests the images and pushes ghcr.io/nodalytics/kestrel:<version> and :latest
+# The C++ Kestrel's release pipeline is kept in research/kestrel-cpp/workflows/.
 # A tag pushed with the workflow's own token does not start other workflows by itself, so they are started here with
 # workflow_dispatch on the tag, which reads exactly as a tag push to them (github.ref is refs/tags/kestrel-v...).
 #
@@ -15,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release, without the v (e.g. 0.4.0); must match server.cpp VERSION"
+        description: "Version to release, without the v (e.g. 0.4.0); must match server.rs VERSION and Cargo.toml"
         required: true
       ref:
         description: "Branch or commit to tag"
@@ -44,11 +46,14 @@ jobs:
         run: |
           set -eu
           echo "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::version must be X.Y.Z, got $VERSION"; exit 1; }
-          code=$(sed -nE 's/.*constexpr const char\* VERSION = "([^"]+)".*/\1/p' kestrel/connectors/src/server.cpp)
-          mcp=$(sed -nE 's/.*mcp_stdio\(o\.port, "([^"]+)"\).*/\1/p' kestrel/tools/kestreld.cpp)
-          echo "server.cpp VERSION $code, kestreld MCP version $mcp"
-          [ "$code" = "$VERSION" ] || { echo "::error::server.cpp says $code, not $VERSION: bump it first"; exit 1; }
-          [ "$mcp" = "$VERSION" ] || { echo "::error::kestreld.cpp says $mcp, not $VERSION: bump it first"; exit 1; }
+          code=$(sed -nE 's/^pub const VERSION: &str = "([^"]+)";/\1/p' kestrel/rust/src/connectors/server.rs)
+          lib=$(sed -nE '0,/^version = /s/^version = "([^"]+)"/\1/p' kestrel/rust/Cargo.toml)
+          app=$(sed -nE '0,/^version = /s/^version = "([^"]+)"/\1/p' kestrel/rust/app/Cargo.toml)
+          dep=$(sed -nE 's/^kestrel = \{ package = "kestrel-poker", version = "([^"]+)".*/\1/p' kestrel/rust/app/Cargo.toml)
+          echo "server.rs VERSION $code (kestreld's MCP reports it), kestrel-poker $lib, kestrel-poker-app $app (needs $dep)"
+          for x in "server.rs:$code" "Cargo.toml:$lib" "app/Cargo.toml:$app" "app/Cargo.toml's kestrel-poker:$dep"; do
+            [ "${x##*:}" = "$VERSION" ] || { echo "::error::${x%:*} says ${x##*:}, not $VERSION: bump it first"; exit 1; }
+          done
           if git ls-remote --exit-code --tags origin "refs/tags/kestrel-v$VERSION" >/dev/null; then
             echo "::error::kestrel-v$VERSION already exists"; exit 1
           fi

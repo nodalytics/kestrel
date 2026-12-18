@@ -1,0 +1,509 @@
+//! Safe river re-solving (`resolve.cpp`; Brown & Sandholm 2017, with the re-solve gadget of Burch, Johanson & Bowling
+//! 2014) on Kestrel's blueprint. In f32 and f64 exactly where the C++ is, in the same order.
+
+// the loops index several arrays by hand and action, as the C++ does, so the two read line for line
+#![allow(clippy::needless_range_loop)]
+
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
+use super::buckets::river_buckets;
+use super::headsup::{combos, HUBlueprint, Node};
+use super::random::std_sort;
+use crate::cards::eval::evaluate_7cards;
+
+thread_local! {
+    // spent buffers, reused: every node of every iteration needs a few, and zeroing new ones cost a third of the solve
+    static POOL: std::cell::RefCell<Vec<Vec<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// a buffer of at least len floats from this thread's pool; its contents are stale, every caller writes before reading
+fn take(len: usize) -> Vec<f32> {
+    let mut v = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_default();
+    if v.len() < len {
+        v.resize(len, 0.0);
+    }
+    v
+}
+
+fn give(v: Vec<f32>) {
+    POOL.with(|p| p.borrow_mut().push(v));
+}
+
+struct RBoard {
+    n: usize,
+    hand: Vec<usize>,
+    bucket: Vec<i32>,
+    rank: Vec<u32>,
+    order: Vec<usize>,
+}
+
+fn compatible(b: &RBoard, opp: &[f32], out: &mut [f32]) {
+    let c = combos();
+    let mut total = 0.0f64;
+    let mut per = [0.0f64; 52];
+    for i in 0..b.n {
+        total += opp[i] as f64;
+        per[c[b.hand[i]][0] as usize] += opp[i] as f64;
+        per[c[b.hand[i]][1] as usize] += opp[i] as f64;
+    }
+    for i in 0..b.n {
+        let h = c[b.hand[i]];
+        out[i] = (total - per[h[0] as usize] - per[h[1] as usize] + opp[i] as f64) as f32;
+    }
+}
+
+fn showdown(b: &RBoard, opp: &[f32], paid: f32, out: &mut [f32]) {
+    let c = combos();
+    let mut acc = 0.0f64;
+    let mut per = [0.0f64; 52];
+    let mut i = b.n as isize - 1;
+    while i >= 0 {
+        let mut j = i;
+        while j >= 0 && b.rank[b.order[j as usize]] == b.rank[b.order[i as usize]] {
+            j -= 1;
+        }
+        for k in (j + 1..=i).rev() {
+            let h = b.order[k as usize];
+            let cc = c[b.hand[h]];
+            out[h] = (acc - per[cc[0] as usize] - per[cc[1] as usize]) as f32;
+        }
+        for k in (j + 1..=i).rev() {
+            let h = b.order[k as usize];
+            let cc = c[b.hand[h]];
+            acc += opp[h] as f64;
+            per[cc[0] as usize] += opp[h] as f64;
+            per[cc[1] as usize] += opp[h] as f64;
+        }
+        i = j;
+    }
+    acc = 0.0;
+    per = [0.0; 52];
+    let mut i = 0usize;
+    while i < b.n {
+        let mut j = i;
+        while j < b.n && b.rank[b.order[j]] == b.rank[b.order[i]] {
+            j += 1;
+        }
+        for k in i..j {
+            let h = b.order[k];
+            let cc = c[b.hand[h]];
+            out[h] -= (acc - per[cc[0] as usize] - per[cc[1] as usize]) as f32;
+            out[h] *= paid;
+        }
+        for k in i..j {
+            let h = b.order[k];
+            let cc = c[b.hand[h]];
+            acc += opp[h] as f64;
+            per[cc[0] as usize] += opp[h] as f64;
+            per[cc[1] as usize] += opp[h] as f64;
+        }
+        i = j;
+    }
+}
+
+struct Resolver<'a> {
+    bp: &'a HUBlueprint,
+    t: &'a [Node],
+    b: RBoard,
+    purify: f64,
+    at: HashMap<i32, usize>,
+    // regrets and strategy sums, every node's in its own region (at); see Table
+    r: Table,
+    s: Table,
+    us: i32,
+}
+
+/// a node-major table of f32 that the root's subtrees update from threads. Sound because a node's region is only
+/// touched by the one call working on that node: the subtrees under the root are disjoint, the root's own region is
+/// written after they join, and the averages are read (strat) only between solves
+struct Table {
+    v: Vec<f32>,
+    p: *mut f32,
+}
+
+// SAFETY: see Table: no two threads ever reach the same region at once
+unsafe impl Sync for Table {}
+unsafe impl Send for Table {}
+
+impl Table {
+    fn new(len: usize) -> Table {
+        let mut v = vec![0.0f32; len];
+        let p = v.as_mut_ptr();
+        Table { v, p }
+    }
+    fn get(&self, off: usize, len: usize) -> &[f32] {
+        assert!(off + len <= self.v.len());
+        // SAFETY: in bounds (asserted); only this node's region, which no other thread holds (the Table contract)
+        unsafe { std::slice::from_raw_parts(self.p.add(off), len) }
+    }
+    #[allow(clippy::mut_from_ref)]
+    fn region(&self, off: usize, len: usize) -> &mut [f32] {
+        assert!(off + len <= self.v.len());
+        // SAFETY: in bounds (asserted); exclusive by the Table contract (one caller per node region at a time)
+        unsafe { std::slice::from_raw_parts_mut(self.p.add(off), len) }
+    }
+}
+
+impl<'a> Resolver<'a> {
+    fn new(bp: &'a HUBlueprint, board: &[i32]) -> Resolver<'a> {
+        let c = combos();
+        let mut used = [false; 52];
+        for &x in board {
+            used[x as usize] = true;
+        }
+        let rb = river_buckets(&[board[0], board[1], board[2], board[3], board[4]]);
+        let mut b = RBoard {
+            n: 0,
+            hand: vec![],
+            bucket: vec![],
+            rank: vec![],
+            order: vec![],
+        };
+        for (h, cc) in c.iter().enumerate() {
+            if used[cc[0] as usize] || used[cc[1] as usize] {
+                continue;
+            }
+            let cs = [
+                cc[0], cc[1], board[0], board[1], board[2], board[3], board[4],
+            ];
+            b.hand.push(h);
+            b.bucket.push(rb[h]);
+            let u: Vec<u8> = cs.iter().map(|&x| x as u8).collect();
+            b.rank
+                .push(evaluate_7cards(u[0], u[1], u[2], u[3], u[4], u[5], u[6]));
+        }
+        b.n = b.hand.len();
+        b.order = (0..b.n).collect();
+        let rank = b.rank.clone();
+        std_sort(&mut b.order, |&x, &y| rank[x] < rank[y]);
+        Resolver {
+            bp,
+            t: &bp.nodes,
+            b,
+            purify: bp.purify,
+            at: HashMap::new(),
+            r: Table::new(0),
+            s: Table::new(0),
+            us: 0,
+        }
+    }
+
+    /// the current strategy (regret matching) at a node for every hand, into sg[a * n + i]
+    fn current(&self, id: i32, sg: &mut [f32]) {
+        let na = self.t[id as usize].children.len();
+        let n = self.b.n;
+        let x = self.r.get(self.at[&id], na * n);
+        for i in 0..n {
+            let mut tot = 0.0f32;
+            for k in 0..na {
+                tot += x[k * n + i].max(0.0);
+            }
+            for a in 0..na {
+                sg[a * n + i] = if tot > 0.0 {
+                    x[a * n + i].max(0.0) / tot
+                } else {
+                    1.0 / na as f32
+                };
+            }
+        }
+    }
+
+    /// the blueprint's strategy at a river node for hand i, normalised and purified
+    fn sig(&self, id: i32, i: usize, a: usize) -> f32 {
+        let nd = &self.t[id as usize];
+        let na = nd.children.len();
+        let row = nd.offset + self.b.bucket[i] as u64 * na as u64;
+        let mut x = [0.0f64; 16];
+        let mut sum = 0.0;
+        for k in 0..na {
+            x[k] = self.bp.av(row + k as u64);
+            sum += x[k];
+        }
+        for v in x.iter_mut().take(na) {
+            *v = if sum > 0.0 { *v / sum } else { 1.0 / na as f64 };
+        }
+        let mut keep = 0.0;
+        for &v in x.iter().take(na) {
+            keep += if v >= self.purify { v } else { 0.0 };
+        }
+        if keep > 0.0 {
+            for v in x.iter_mut().take(na) {
+                *v = if *v >= self.purify { *v / keep } else { 0.0 };
+            }
+        }
+        x[a] as f32
+    }
+
+    fn strat(&self, sub: bool, avg: bool, id: i32, i: usize, a: usize) -> f32 {
+        if !sub {
+            return self.sig(id, i, a);
+        }
+        let na = self.t[id as usize].children.len();
+        let n = self.b.n;
+        let x = (if avg { &self.s } else { &self.r }).get(self.at[&id], na * n);
+        let mut tot = 0.0f32;
+        for k in 0..na {
+            tot += x[k * n + i].max(0.0);
+        }
+        if tot <= 0.0 {
+            return if avg {
+                self.sig(id, i, a)
+            } else {
+                1.0 / na as f32
+            };
+        }
+        x[a * n + i].max(0.0) / tot
+    }
+
+    fn build(&mut self, root: i32) {
+        let mut total = 0usize;
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let nd = &self.t[id as usize];
+            if nd.kind != 0 {
+                continue;
+            }
+            self.at.insert(id, total);
+            total += nd.children.len() * self.b.n;
+            stack.extend_from_slice(&nd.children);
+        }
+        self.r = Table::new(total);
+        self.s = Table::new(total);
+    }
+
+    fn terminal(&self, id: i32, trav: i32, ro: &[f32], out: &mut [f32]) {
+        let nd = &self.t[id as usize];
+        if nd.kind == 1 {
+            let paid = (if nd.folder != 0 { nd.c[1] } else { nd.c[0] }) as f32;
+            compatible(&self.b, ro, out);
+            let sign = if nd.folder == trav { -1.0f32 } else { 1.0 };
+            for v in out.iter_mut().take(self.b.n) {
+                *v *= sign * paid;
+            }
+        } else {
+            showdown(&self.b, ro, nd.c[0].min(nd.c[1]) as f32, out);
+        }
+    }
+
+    /// CFR+ for player trav. At the root (par) the actions' subtrees run on threads, as the C++'s; they touch disjoint
+    /// regrets and their values are summed in action order, so the result is the serial solve's
+    #[allow(clippy::too_many_arguments)]
+    fn cfr(
+        &self,
+        id: i32,
+        trav: i32,
+        rt: &[f32],
+        ro: &[f32],
+        out: &mut [f32],
+        weight: f32,
+        par: bool,
+    ) {
+        let n = self.b.n;
+        let nd = &self.t[id as usize];
+        if nd.kind != 0 {
+            return self.terminal(id, trav, ro, out);
+        }
+        let na = nd.children.len();
+        let mine = nd.player == trav;
+        let mut sg = take(na * n);
+        self.current(id, &mut sg);
+        let mut vals = take(na * n);
+        let reach_of = |a: usize, reach: &mut [f32]| {
+            for i in 0..n {
+                reach[i] = (if mine { rt[i] } else { ro[i] }) * sg[a * n + i];
+            }
+        };
+        let child = |a: usize, reach: &[f32], v: &mut [f32]| {
+            if mine {
+                self.cfr(nd.children[a], trav, reach, ro, v, weight, false);
+            } else {
+                self.cfr(nd.children[a], trav, rt, reach, v, weight, false);
+            }
+        };
+        if par && na > 1 {
+            vals[..na * n]
+                .par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(a, v)| {
+                    let mut reach = take(n);
+                    reach_of(a, &mut reach);
+                    child(a, &reach[..n], v);
+                    give(reach);
+                });
+        } else {
+            let mut reach = take(n);
+            for (a, v) in vals[..na * n].chunks_mut(n).enumerate() {
+                reach_of(a, &mut reach);
+                child(a, &reach[..n], v);
+            }
+            give(reach);
+        }
+        out[..n].fill(0.0);
+        if mine {
+            let off = self.at[&id];
+            for a in 0..na {
+                for i in 0..n {
+                    out[i] += sg[a * n + i] * vals[a * n + i];
+                }
+            }
+            let (rn, sn) = (self.r.region(off, na * n), self.s.region(off, na * n));
+            for a in 0..na {
+                for i in 0..n {
+                    let k = a * n + i;
+                    rn[k] = (rn[k] + vals[k] - out[i]).max(0.0);
+                    sn[k] += weight * rt[i] * sg[k];
+                }
+            }
+        } else {
+            for a in 0..na {
+                for i in 0..n {
+                    out[i] += vals[a * n + i];
+                }
+            }
+        }
+        give(sg);
+        give(vals);
+    }
+
+    fn best_response(&self, sub: bool, id: i32, br: i32, ro: &[f32], out: &mut [f32]) {
+        let nd = &self.t[id as usize];
+        let n = self.b.n;
+        if nd.kind != 0 {
+            return self.terminal(id, br, ro, out);
+        }
+        let na = nd.children.len();
+        let (mut child, mut reach) = (vec![0.0f32; n], vec![0.0f32; n]);
+        if nd.player == br {
+            out[..n].fill(-1e30);
+            for a in 0..na {
+                self.best_response(sub, nd.children[a], br, ro, &mut child);
+                for i in 0..n {
+                    out[i] = out[i].max(child[i]);
+                }
+            }
+        } else {
+            out[..n].fill(0.0);
+            for a in 0..na {
+                for i in 0..n {
+                    reach[i] = ro[i] * self.strat(sub, true, id, i, a);
+                }
+                self.best_response(sub, nd.children[a], br, &reach, &mut child);
+                for i in 0..n {
+                    out[i] += child[i];
+                }
+            }
+        }
+    }
+
+    fn solve(
+        &mut self,
+        root: i32,
+        r_us: &[f32],
+        r_opp: &[f32],
+        cbv: &[f32],
+        iters: i32,
+        floor: f32,
+    ) {
+        let n = self.b.n;
+        let opp = 1 - self.us;
+        self.build(root);
+        let mut g = vec![0.0f32; 2 * n];
+        let (mut ro, mut v) = (vec![0.0f32; n], vec![0.0f32; n]);
+        let mut rg = r_opp.to_vec();
+        let top = rg
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, |a, b| if a < b { b } else { a });
+        for x in rg.iter_mut() {
+            *x = x.max(floor * top);
+        }
+        let enter = |g: &[f32], i: usize| {
+            let (e, q) = (g[i].max(0.0), g[n + i].max(0.0));
+            if e + q > 0.0 {
+                e / (e + q)
+            } else {
+                0.5
+            }
+        };
+        for t in 1..=iters {
+            for i in 0..n {
+                ro[i] = rg[i] * enter(&g, i);
+            }
+            self.cfr(root, self.us, r_us, &ro, &mut v, t as f32, true);
+            self.cfr(root, opp, &rg, r_us, &mut v, t as f32, true);
+            for i in 0..n {
+                let e = enter(&g, i);
+                let mix = e * v[i] + (1.0 - e) * cbv[i];
+                g[i] = (g[i] + v[i] - mix).max(0.0);
+                g[n + i] = (g[n + i] + cbv[i] - mix).max(0.0);
+            }
+        }
+    }
+}
+
+impl HUBlueprint {
+    /// the re-solved strategy of the river subgame at root, for every holding at target: 1326 x 6 (combo-major)
+    pub(crate) fn river_resolve(
+        &self,
+        root: i32,
+        target: i32,
+        board: &[i32],
+        r0: &[f64],
+        r1: &[f64],
+    ) -> Option<Vec<f32>> {
+        if board.len() != 5 {
+            return None;
+        }
+        for id in [root, target] {
+            if id < 0
+                || id as usize >= self.nodes.len()
+                || self.nodes[id as usize].kind != 0
+                || self.nodes[id as usize].street != 3
+            {
+                return None;
+            }
+        }
+        let mut rs = Resolver::new(self, board);
+        let n = rs.b.n;
+        if n == 0 || rs.b.bucket.iter().any(|&b| b < 0) {
+            return None;
+        }
+        rs.us = self.nodes[target as usize].player;
+        let us = rs.us as usize;
+        let r: [Vec<f32>; 2] = [
+            (0..n).map(|i| r0[rs.b.hand[i]] as f32).collect(),
+            (0..n).map(|i| r1[rs.b.hand[i]] as f32).collect(),
+        ];
+        // std::max_element then <= 0
+        let top = r[1 - us]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, |a, b| if a < b { b } else { a });
+        if top <= 0.0 {
+            return None;
+        }
+        let mut cbv = vec![0.0f32; n];
+        rs.best_response(false, root, 1 - rs.us, &r[us], &mut cbv);
+        rs.solve(
+            root,
+            &r[us],
+            &r[1 - us],
+            &cbv,
+            self.resolve_iters,
+            self.min_reach as f32,
+        );
+        if !rs.at.contains_key(&target) {
+            return None;
+        }
+        let mut out = vec![0.0f32; 1326 * 6];
+        let na = self.nodes[target as usize].children.len();
+        for i in 0..n {
+            for a in 0..na {
+                out[rs.b.hand[i] * 6 + a] = rs.strat(true, true, target, i, a);
+            }
+        }
+        Some(out)
+    }
+}

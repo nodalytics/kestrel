@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -14,6 +16,7 @@ struct ServeOptions {
     int search_samples = 1024;  // 9-max search (solvers search, search-robust): deals of the unknown cards a decision
     std::string ts_bin, ts_resources;  // TexasSolver's console_solver and resources/, if installed
     int ts_threads = 8;
+    std::optional<uint64_t> salt;  // the heads-up engines' off-tree salt: random unless fixed (to reproduce runs)
     std::vector<std::string> connectors;
     std::string connectors_mine;  // where connectors added from the app go (one of `connectors`); empty: no adding
     // other devices with the access token may add and remove connectors too (--connector-edits token). Off by default:

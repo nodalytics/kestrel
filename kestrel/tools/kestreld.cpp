@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -49,7 +50,7 @@ int usage() {
                  "       kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]\n"
                  "                     [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]\n"
                  "                     (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)\n"
-                 "                     [--texassolver BIN --texassolver-resources DIR] [--seed S] [--max-errors E]\n"
+                 "                     [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]\n"
                  "                     table connectors (codec structured): --model <9-max model folder> [--tournaments N]\n"
                  "                     [--solver none|search|search-robust|search-exploit] [--search-samples 1024]\n"
                  "                     [--db FILE|off]   (every hand also goes into kestrel.db)\n"
@@ -58,7 +59,7 @@ int usage() {
                  "       kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...\n"
                  "                      [--web DIR] [--assets DIR] [--default-model nm51]\n"
                  "                      [--out DIR] [--resolve-iters N] [--resolve-floor on|off] [--search-samples N]\n"
-                 "                      [--db FILE|off]\n"
+                 "                      [--db FILE|off] [--salt S]\n"
                  "                      [--texassolver BIN --texassolver-resources DIR]\n"
                  "                      [--public-host NAME]... (served under that domain: token only) [--config DIR]\n"
                  "                      [--connector-edits local|token]  who may add and remove connectors from the app\n"
@@ -306,6 +307,7 @@ int mcp_command(int argc, char** argv) {
     auto running = [&] {
         httplib::Client c("127.0.0.1", o.port);
         c.set_connection_timeout(1);
+        c.set_read_timeout(5);  // another program on the port may never answer (httplib waits 300 s by default)
         auto r = c.Get("/v1/health");
         return r && r->status == 200;
     };
@@ -394,7 +396,7 @@ int db_command(int argc, char** argv) {
     }
 }
 
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     if (argc == 1) return launch(argv[0]);
     if (std::string(argv[1]) == "start") return start_command(argv[0]);
     if (std::string(argv[1]) == "mcp") return mcp_command(argc, argv);
@@ -433,6 +435,7 @@ int main(int argc, char** argv) {
             else if (a == "--lan") o.lan = v == "on" || v == "1" || v == "true";
             else if (a == "--ws-port") o.ws_port = std::stoi(v);
             else if (a == "--default-model") o.nine_max_default = v;
+            else if (a == "--salt") o.salt = std::stoull(v);
             else if (a == "--tcp-port") o.tcp_port = std::stoi(v);
             else if (a == "--db") o.db = v == "off" ? "" : v;
             else if (a == "--public-host") o.public_hosts.push_back(v);
@@ -480,12 +483,14 @@ int main(int argc, char** argv) {
         std::string db_path = (data_dir() / "kestrel.db").string();
         TexasSolverConfig ts;
         bool resolve_floor = true;
+        std::optional<uint64_t> salt;  // the off-tree mappings' salt: random unless fixed (to reproduce a session)
         for (int k = 3; k + 1 < argc; k += 2) {
             std::string a = argv[k], v = argv[k + 1];
             if (a == "--hands") plan.hands = std::stoi(v);
             else if (a == "--out") plan.out_dir = v;
             else if (a == "--pack") pack = v;
             else if (a == "--seed") plan.seed = std::stoull(v);
+            else if (a == "--salt") salt = std::stoull(v);
             else if (a == "--max-errors") plan.max_errors = std::stoi(v);
             else if (a == "--model") plan.model = v;
             else if (a == "--tournaments") plan.tournaments = std::stoi(v);
@@ -546,12 +551,24 @@ int main(int argc, char** argv) {
         if (plan.solver != "none" && plan.solver != "kestrel-river" && plan.solver != "texassolver")
             throw std::runtime_error("solver " + plan.solver + " is not available");
         HUBlueprint engine(pack);
+        if (salt) engine.set_salt(*salt);
         if (plan.solver == "kestrel-river") engine.set_resolve(iters), engine.set_resolve_floor(resolve_floor);
         if (plan.solver == "texassolver") engine.set_texassolver(ts);
         auto s = run_session(spec, plan, engine, progress, &g_stop);
         opponents.flush();
         std::printf("%s\n", s.to_json().dump().c_str());
         return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "kestreld: %s\n", e.what());
+        return 1;
+    }
+}
+
+// an exception no command caught (a malformed settings.json, an option that is not a number, an unreadable session
+// log) is reported, not std::terminate
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "kestreld: %s\n", e.what());
         return 1;

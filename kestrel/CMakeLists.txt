@@ -43,6 +43,21 @@ endif()
 
 add_executable(kestrel_selftest tools/selftest.cpp)
 target_link_libraries(kestrel_selftest PRIVATE kestrel_core)
+# the C++ side of the Rust port's comparison (rust/, tools/compare_core_dumps.py); not installed
+add_executable(kestrel_core_dump tools/core_dump.cpp)
+target_link_libraries(kestrel_core_dump PRIVATE kestrel_core)
+add_executable(kestrel_cards_dump tools/cards_dump.cpp)
+target_link_libraries(kestrel_cards_dump PRIVATE kestrel_core kestrel_cards)
+add_executable(kestrel_spot_dump tools/spot_dump.cpp)
+target_link_libraries(kestrel_spot_dump PRIVATE kestrel_core)
+add_executable(kestrel_hu_dump tools/hu_dump.cpp)
+target_link_libraries(kestrel_hu_dump PRIVATE kestrel_core)
+add_executable(kestrel_luck_dump tools/luck_dump.cpp)
+target_link_libraries(kestrel_luck_dump PRIVATE kestrel_core)
+add_executable(kestrel_models_dump tools/models_dump.cpp)
+target_link_libraries(kestrel_models_dump PRIVATE kestrel_core)
+add_executable(kestrel_practice_dump tools/practice_dump.cpp)
+target_link_libraries(kestrel_practice_dump PRIVATE kestrel_core)
 add_executable(kestrel_resolve_check tools/resolve_check.cpp)
 target_link_libraries(kestrel_resolve_check PRIVATE kestrel_core)
 add_executable(kestrel_hu_check tools/hu_check.cpp)  # heads-up engine checks the parity vectors cannot see
@@ -61,6 +76,24 @@ endif()
 add_executable(kestrel_search_check tools/search_check.cpp)  # search's bounty scoring, ESS floor and CRN (B3)
 target_link_libraries(kestrel_search_check PRIVATE kestrel_core)
 set(KESTREL_BINARIES kestrel_selftest)
+# SQLite, built in (the amalgamation, 3.54.1: SHA3-256 checked against sqlite.org's download page), for kestrel.db
+FetchContent_Declare(sqlite URL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
+                     URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9)
+FetchContent_MakeAvailable(sqlite)
+add_library(kestrel_sqlite STATIC ${sqlite_SOURCE_DIR}/sqlite3.c)
+target_include_directories(kestrel_sqlite PUBLIC ${sqlite_SOURCE_DIR})
+target_compile_definitions(kestrel_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0
+                           SQLITE_DEFAULT_WAL_SYNCHRONOUS=1)
+find_package(Threads REQUIRED)
+target_link_libraries(kestrel_sqlite PRIVATE Threads::Threads)
+# what Kestrel keeps of the tables it plays (the database, the opponent book and profiles, the collusion read): no
+# network, so it builds in the core-only configuration too
+add_library(kestrel_records connectors/src/store.cpp connectors/src/profile.cpp connectors/src/opponents.cpp
+  connectors/src/behaviour.cpp)
+target_link_libraries(kestrel_records PUBLIC kestrel_core PRIVATE kestrel_sqlite kestrel_cards)
+# the C++ side of the Rust port's connector checks (rust/src/bin/connectors_check.rs); not installed
+add_executable(kestrel_connectors_dump tools/connectors_dump.cpp)
+target_link_libraries(kestrel_connectors_dump PRIVATE kestrel_records)
 
 if(NOT KESTREL_CORE_ONLY)
   find_package(OpenSSL REQUIRED)
@@ -86,25 +119,17 @@ if(NOT KESTREL_CORE_ONLY)
     target_compile_options(yaml-cpp PRIVATE -include cstdint)
   endif()
 
-  # SQLite, built in (the amalgamation, 3.54.1: SHA3-256 checked against sqlite.org's download page), for kestrel.db
-  FetchContent_Declare(sqlite URL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
-                       URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9)
-  FetchContent_MakeAvailable(sqlite)
-  add_library(kestrel_sqlite STATIC ${sqlite_SOURCE_DIR}/sqlite3.c)
-  target_include_directories(kestrel_sqlite PUBLIC ${sqlite_SOURCE_DIR})
-  target_compile_definitions(kestrel_sqlite PRIVATE SQLITE_THREADSAFE=1 SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0
-                             SQLITE_DEFAULT_WAL_SYNCHRONOUS=1)
-  find_package(Threads REQUIRED)
-  target_link_libraries(kestrel_sqlite PRIVATE Threads::Threads)
-  add_library(kestrel_connectors connectors/src/connector.cpp connectors/src/store.cpp connectors/src/profile.cpp connectors/src/session.cpp connectors/src/opponents.cpp connectors/src/behaviour.cpp connectors/src/server.cpp
+  add_library(kestrel_connectors connectors/src/connector.cpp connectors/src/session.cpp connectors/src/server.cpp
     connectors/src/gateway.cpp)
-  target_link_libraries(kestrel_connectors PUBLIC kestrel_core PRIVATE httplib::httplib yaml-cpp::yaml-cpp ixwebsocket kestrel_sqlite)
+  target_link_libraries(kestrel_connectors PUBLIC kestrel_core kestrel_records PRIVATE httplib::httplib yaml-cpp::yaml-cpp ixwebsocket kestrel_sqlite)
   add_executable(kestreld tools/kestreld.cpp)
   target_link_libraries(kestreld PRIVATE kestrel_core kestrel_connectors httplib::httplib)
   if(OpenMP_CXX_FOUND)
     target_link_libraries(kestreld PRIVATE OpenMP::OpenMP_CXX)
   endif()
   list(APPEND KESTREL_BINARIES kestreld)
+  add_executable(kestrel_connector_dump tools/connector_dump.cpp)  # the Rust port's connector-file checks
+  target_link_libraries(kestrel_connector_dump PRIVATE kestrel_connectors)
   add_executable(kestrel_behaviour_check tools/behaviour_check.cpp)  # the collusion detector on synthetic tables
   target_link_libraries(kestrel_behaviour_check PRIVATE kestrel_connectors)
   add_test(NAME behaviour_check COMMAND kestrel_behaviour_check --hands 4000)

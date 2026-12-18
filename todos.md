@@ -97,6 +97,61 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - Check each change the way the port is checked: field ICM's values against the old generator's, within the sampling
     error.
 
+- **A desktop app with Tauri.** The Rust Kestrel's desktop app is native egui (`kestrel/rust/app/`), a second UI
+  beside the web app. A Tauri window around the web app instead would be:
+  - a native window and tray icon, with `kestreld` run in-process (Tauri is Rust) instead of as a child;
+  - installers for Linux, macOS and Windows from the release workflow;
+  - no second UI to keep in step: the window shows the web app as the browser does.
+
+- **Kestrels that talk to each other (peer to peer).** Today each Kestrel serves its own clients (the web app,
+  scripts, MCP), but no Kestrel knows about another. Model the network on Bitcoin mining: peers with no central server,
+  sharing work that is cheap to check.
+  - **Work units, like mining jobs:** a peer hands out small, self-contained jobs:
+    - CFR iterations on a subgame or a re-solve;
+    - self-play or practice hands for training data;
+    - a slice of a rule-mining search or a model gate.
+
+    Each job carries its seed and inputs, so its result is reproducible.
+  - **Solver requests across peers:** a decision's solving can be spread out too.
+    - 9-max search: its 1024-4096 deals are independent, so each peer takes a share of the deals and the results are
+      averaged.
+    - Heavy re-solves (kestrel-river, TexasSolver): each runs on whichever peer is free, the lab's 64 cores included.
+    - A shared cache of solved spots, keyed by a hash of the spot, so no peer solves the same spot twice.
+
+    A live decision has a deadline: when a peer is late, its share is dropped and the decision is made from the shares
+    that arrived. That deadline is why the protocol must be fast.
+  - **Results checked cheaply, like a block's proof of work:** a result is accepted only after a check far cheaper than
+    the job:
+    - a seed's replay of a sampled part;
+    - an exploitability bound;
+    - a hash of the outputs that several peers agree on.
+
+    A peer whose results fail is dropped.
+  - **Shares, like a mining pool's:** count each peer's accepted work, to schedule fairly and to see who contributes.
+  - **Gossip, like Bitcoin's network:** peers announce new jobs, results, models and opponent statistics to their
+    neighbours, which pass them on. A new peer joins from any one address it knows (or finds them on the local network)
+    and catches up from its neighbours.
+  - **Our own socket protocol, not REST:** a custom binary protocol on raw TCP sockets, as Bitcoin's own is:
+    persistent connections carrying length-prefixed messages (a magic number, a message type, a length and a
+    checksum, then the payload):
+    - a version handshake;
+    - `inv`/`getdata`-style announcements, so a peer fetches only what it lacks;
+    - compact encodings (`postcard` or `bincode`), with float arrays sent raw.
+
+    Written on `std::net`, as the WebSocket and TCP gateways are, so no framework. QUIC (`quinn`) is the alternative
+    if one stream per connection proves too slow: many streams on one connection, with no head-of-line blocking.
+    Two other candidates, to measure against it:
+    - **WebSockets with binary frames:** framing and keep-alives come with it. It passes proxies and tunnels and
+      reaches a browser. `tungstenite` is already a dependency.
+    - **FIX's session layer:** sequence numbers on every message, heartbeats, and resend requests after a gap. A peer
+      that drops and reconnects then recovers exactly what it missed. The payload is in FIX's binary encoding (SBE) or
+      ours.
+
+    Choose by measured latency and throughput on the lab.
+  - **REST stays for clients:** the web app, scripts and MCP keep the REST API; peers use only the peer protocol, and
+    authenticate with a key pair each, not the access token.
+  - Rust only, after the port: the C++ has nothing to match it against.
+
 ## Notes, no decision needed
 
 - **Connector edits through the public host are already on in Docker.** The image starts Kestrel with
