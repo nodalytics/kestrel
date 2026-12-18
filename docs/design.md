@@ -55,16 +55,17 @@ Connectors use the same set of transports towards a platform: `http`, `websocket
 
 ## Two GUIs: desktop and web
 
-- **Desktop:** `Kestrel`, a Qt 6 app with tabs for review, trainer, spot study, hand sync, connectors and sessions,
-  plus capture-only screenshots. It talks to the same core.
-- **Web:** `kestreld` serves a web page at `http://127.0.0.1:<port>/`, built on the REST and WebSocket interfaces.
+- **Desktop:** `Kestrel`, a Qt 6 app with tabs for tables, review, spot study, trainer, opponents, models,
+  connectors, settings and the log. It is a client of `kestreld`'s REST API and its live events (`GET /v1/events`).
+- **Web:** `kestreld` serves a web page at `http://127.0.0.1:<port>/`, built on the REST API.
   From it you can ask for advice on a spot, manage connectors, start and stop sessions, and watch them play live.
-  Hands, bb/100 and errors stream over the WebSocket. Reach it from another machine through an SSH tunnel.
+  Hands, bb/100 and errors stream as server-sent events (`GET /v1/events`). Other devices open it with the access
+  link (see the README); a public name serves it to the token only.
 - **Live tables, one screen each:** every running session is a table on its own screen. Screen 1 can play Slumbot
   while screen 2 plays another platform, up to screen N. Each screen shows the table as it plays: seats, stacks,
   cards, the pot, every action as it happens, Kestrel's decision with its probabilities, and the session's results.
   Switch screens with tabs or keys 1–9, or see them all as a grid of live mini-tables. `kestreld` runs the sessions
-  side by side and streams each table's events over the WebSocket.
+  side by side and streams each table's events on `GET /v1/events` (and to WebSocket clients that subscribe).
 - **The Poker AI Watch page** (`web/index.html`, served publicly) gets a **read-only** Kestrel tab: session
   progress and results. Controls (start, stop, connectors) stay on the local page, because the watch page is public
   and the backend is bound to `127.0.0.1` (decision of 2026-11-10). Remote controls would first need
