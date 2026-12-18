@@ -123,7 +123,7 @@ database row and the saved book.
     `tiny_http` was ruled out because its chunked writer holds 8 KB before sending, which would delay the live
     events.
   - Checked by `tools/compare_servers.py`. Each side is started in the same scratch folder, with the same token and
-    seeded platforms, and answers 266 requests:
+    seeded platforms, and answers 267 requests:
     - every route, with malformed input;
     - the host, origin and token checks, from this computer, from the network and through a public name;
     - the static files;
@@ -134,7 +134,10 @@ database row and the saved book.
     - request bodies (past the limit, chunked, malformed);
     - pruning past 50 ended tables.
 
-    All 266 are identical but one: the wording of a YAML syntax error.
+    All identical but two:
+    - the wording of a YAML syntax error;
+    - a chunked body past the limit: the Rust refuses it (413), while httplib caps only Content-Length bodies and
+      waits for the chunk.
   - Includes main's server changes (PR #38): a refused session leaves no table, and only the newest 50 ended tables
     stay listed.
   - Fixed in both, after a security review of the port:

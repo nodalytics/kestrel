@@ -178,3 +178,4 @@ jobs:
           platform-py/bin/python kestrel/tools/compare_servers.py --cpp "$PWD/build-full/kestreld" \
             --rust "$PWD/kestrel/rust/target/release/serve_check" --out "$PWD/servers" \
             --models "$PWD/research/models/ninemax" --pack "$PWD/research/blueprint/pack" --spots spots.json --hu hu.json
+          bash kestrel/tools/server_check.sh "$PWD/kestrel/rust/target/release/serve_check"

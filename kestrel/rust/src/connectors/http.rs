@@ -596,7 +596,8 @@ fn read_body(r: &mut impl BufRead, headers: &[(String, String)]) -> Result<Vec<u
                 read_headers(r).ok_or(0)?; // trailers
                 return Ok(body);
             }
-            if body.len() as u64 + n > MAX_BODY {
+            if n > MAX_BODY - body.len() as u64 {
+                // the space left: a sum could wrap (body never exceeds MAX_BODY)
                 return Err(413);
             }
             let got = r.by_ref().take(n).read_to_end(&mut body).map_err(|_| 0)?;

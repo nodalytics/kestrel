@@ -293,6 +293,13 @@ def battery(bin_, side):
             chunks(b'{"stack', b's": [2, 1], "payouts": [1]}'),
         ),
     )
+    step(
+        "body chunk overflow",
+        lambda: raw(
+            f"POST /v1/icm HTTP/1.1\n{H0}Transfer-Encoding: chunked\n\n",
+            chunks(b'{"stacks": [1], "payouts": [1]}')[:-5] + b"ffffffffffffffff\r\nxx",
+        ),
+    )
     step("body bad length", lambda: raw(f"POST /v1/icm HTTP/1.1\n{H0}Content-Length: abc\n\n"))
     step(
         "body refused host",
@@ -810,7 +817,10 @@ rust = run_side("rust", args.rust.split())
 json.dump(cpp, open(OUT / "cpp.json", "w"), indent=1)
 json.dump(rust, open(OUT / "rust.json", "w"), indent=1)
 # differences in wording only, between the libraries that phrase the error
-KNOWN = {"add bad yaml": "yaml-cpp's and yaml-rust2's syntax errors"}
+KNOWN = {
+    "add bad yaml": "yaml-cpp's and yaml-rust2's syntax errors",
+    "body chunk overflow": "the Rust caps chunked bodies too (413); httplib caps Content-Length only, then times out",
+}
 bad = 0
 for name in list(cpp) + [n for n in rust if n not in cpp]:
     out = []
