@@ -5,7 +5,7 @@ description: Commit, push, release or rewrite history in this PUBLIC repo (githu
 
 # Publishing safely
 
-Both repos are public. Anything pushed can be cached, forked or indexed within minutes. Deleting it later doesn't
+Both repos are public. nodalytics/kestrel-research is private: research material (results, lab details, scripts) stays there and must not be copied into this repo. Anything pushed can be cached, forked or indexed within minutes. Deleting it later doesn't
 undo that, and even a history rewrite leaves the old commits reachable by hash until GitHub Support purges them.
 On 2026-11-22/23 this repo needed three history rewrites:
 - a private note copied in from another project;
@@ -29,8 +29,7 @@ Each was cheap to prevent and expensive to undo.
    `git -c user.name=ojies -c user.email=68871517+ojies@users.noreply.github.com commit ...`. Never add a
    `Co-Authored-By` or other attribution trailer, even when a tool suggests one: GitHub turns it into a listed
    contributor.
-4. **Lint:** from `research/`, run `uv run ruff check scripts` and `uv run ruff format --check scripts`, with no path
-   filter.
+4. **Lint:** `ruff check testplatform` and `ruff format --check testplatform` for the Python here. Research linting happens in the kestrel-research repo.
 5. **Media:** check every frame or screenshot of a video or GIF for the lab address, tokens, keys or a terminal
    prompt showing the login, before it goes anywhere.
 

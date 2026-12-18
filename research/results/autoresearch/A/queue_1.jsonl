@@ -1,9 +1,0 @@
-{"id": "lr-up", "why": "learning rate 3e-4 to 4.5e-4: a 15-minute budget may favour faster learning", "args": {"lr": 0.00045}}
-{"id": "lr-down", "why": "learning rate 3e-4 to 2e-4: the other side, in case 3e-4 is already too fast for Mamba-2", "args": {"lr": 0.0002}}
-{"id": "batch-32", "why": "32 sequences a step instead of 16: steadier gradients, half the steps", "args": {"batch": 32}}
-{"id": "ctx-1024", "why": "1,024-token windows (32 a step, the same tokens): more players per step, shorter histories", "args": {"ctx": 1024, "batch": 32}}
-{"id": "d-state-32", "why": "state 32 instead of 64: 128 added nothing, so less may cost nothing and run faster", "args": {"d-state": 32}}
-{"id": "wide-640", "why": "640 wide and 9 layers (about the same size): fewer, wider layers", "args": {"d": 640, "layers": 9}}
-{"id": "heads-4", "why": "4 attention heads of 128 instead of 8 of 64 in the attention layers", "args": {"heads": 4}}
-{"id": "wd-0.05", "why": "weight decay 0.1 to 0.05: a short run may not need as much", "replace": [["weight_decay=0.1)", "weight_decay=0.05)"]]}
-{"id": "beta2-0.99", "why": "Adam beta2 0.95 to 0.99: smoother second moments", "replace": [["betas=(0.9, 0.95)", "betas=(0.9, 0.99)"]]}

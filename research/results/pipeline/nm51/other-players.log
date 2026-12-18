@@ -1,6 +1,0 @@
-
-# 2026-11-29T01:01:25Z ~/research/.venv-gpu/bin/python scripts/pipeline_opponents.py blueprint/nm51 --baseline blueprint/nm25 --against reg,tag,maniac,station --hands 100000 --out ~/research/results/pipeline/nm51/other-players.json
-vs 8 x reg      run   +26.16  baseline   +25.76  difference +0.40 [0.11, 0.7] bb/100
-vs 8 x tag      run   +32.74  baseline   +32.24  difference +0.50 [0.16, 0.83] bb/100
-vs 8 x maniac   run  +521.43  baseline  +520.81  difference +0.62 [0.23, 1.0] bb/100
-vs 8 x station  run  +128.28  baseline  +126.19  difference +2.09 [1.56, 2.62] bb/100

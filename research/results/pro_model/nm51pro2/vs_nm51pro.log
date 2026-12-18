@@ -1,5 +1,0 @@
-blueprint/nm51pro2: 6.26 B hands
-blueprint/nm51pro: 5.83 B hands
-    nm51pro2 vs 8 x nm51pro      +0.45 bb/100 [+0.13, +0.76]
-     nm51pro vs 8 x nm51pro2     -0.33 bb/100 [-0.65, +0.00]
-rule spots {'bb_defend': 249491, 'mp_open': 136700, 'btn_steal': 241188, 'set_mine': 15389, 'bb_no_shove': 288015, 'fold_3way_pro': 168060}
