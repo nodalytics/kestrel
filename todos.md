@@ -76,6 +76,40 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - Rust builds go on the lab: the local toolchain can't run clippy.
 - **The question:** port, partly port, or stay in C++ and add the sanitizer CI job?
 
+## Rust Kestrel: optional features
+
+- **Other hand evaluators, as options.** The Rust Kestrel has its own seven-card evaluator (`kestrel/rust/src/cards/`),
+  numbered as PokerHandEvaluator numbers its ranks. Add crates.io evaluators, such as `poker` (Cactus Kev's method)
+  and `aya_poker`, as optional Cargo features that can stand in for it.
+  - Any correct evaluator works, because Kestrel only compares ranks.
+  - Each option must agree with ours on every seven-card hand.
+  - Pick the default by measured speed: search and the river buckets call the evaluator the most.
+  - We could also write a faster evaluator of our own, with a perfect-hash table like PokerHandEvaluator's, checked the
+    same way.
+
+- **A better random number generator.** For the port, `kestrel/rust/src/core/random.rs` copies the C++ standard
+  library's generators (mt19937_64 and libstdc++'s distributions), so field ICM matches the C++ exactly. Once the C++ is
+  retired, replace them:
+  - a cryptographically secure generator (CSPRNG), such as ChaCha20 (`rand_chacha`), for everything sampled: field ICM,
+    search's deals and practice tables. It can still be seeded, so results stay reproducible where they need to be.
+  - quantum or hardware entropy (a QRNG device or service, or the OS's hardware source) to seed it, or to deal practice
+    tables directly where unpredictability matters more than reproducibility.
+  - Check each change the way the port is checked: field ICM's values against the old generator's, within the sampling
+    error.
+
+- **Kestrels that talk to each other.** Today each Kestrel serves its own REST API, WebSocket and TCP gateway to
+  clients (the web app, scripts, MCP), but no Kestrel knows about another. Let several work together:
+  - **Peers:** a list of other Kestrels (`--peer URL`, with each one's access token), reached through the REST API and
+    the X-Kestrel-Token header they already accept; optionally found on the local network.
+  - **One view of all of them:** their tables, live events (each peer's `/v1/events`) and results in one web app.
+  - **Shared knowledge:** pooled opponent statistics and databases (`/v1/opponents`, `/v1/hands`), and models
+    installed from a peer.
+  - **Spreading the work:** start sessions, practice and searches on whichever peer has the spare capacity (the lab).
+  - **Never at the same table:** Kestrels must not share hole cards or coordinate play at a table they share. That is
+    collusion, the thing `/v1/collusion` looks for in others. A Kestrel refuses peer requests about a table that a peer
+    is also sitting at.
+  - Rust only, after the port: the C++ has nothing to match it against.
+
 ## Notes, no decision needed
 
 - **Connector edits through the public host are already on in Docker.** The image starts Kestrel with
