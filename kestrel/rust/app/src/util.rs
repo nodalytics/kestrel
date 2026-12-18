@@ -65,3 +65,38 @@ pub fn bb_text(x: f64) -> String {
 pub fn sign(x: f64) -> String {
     format!("{}{x:.1}", if x >= 0.0 { "+" } else { "" })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reads_json_as_qt_does() {
+        let v = json!({"a": 3, "b": 3.0, "c": 2.5, "s": "x", "t": true, "l": [1, 2]});
+        assert_eq!(int(&v, "a", -1), 3);
+        assert_eq!(int(&v, "b", -1), 3); // a whole double counts as an integer, as QJsonValue::toInt
+        assert_eq!(int(&v, "c", -1), -1); // a fraction does not
+        assert_eq!(int(&v, "missing", 7), 7);
+        assert_eq!(int(&v, "s", 7), 7); // a wrong type gives the default
+        assert_eq!(num(&v, "a", 0.0), 3.0);
+        assert_eq!(string(&v, "a"), "");
+        assert_eq!(string_or(&v, "missing", "d"), "d");
+        assert!(boolean(&v, "t", false));
+        assert_eq!(arr(&v, "l").len(), 2);
+        assert!(arr(&v, "s").is_empty());
+        assert_eq!(variant(&json!(12)), "12");
+        assert_eq!(variant(&json!("h")), "h");
+        assert_eq!(variant(&Value::Null), "");
+    }
+
+    #[test]
+    fn formats_big_blinds_and_signs() {
+        assert_eq!(bb_text(20.0), "20");
+        assert_eq!(bb_text(2.5), "2.5");
+        assert_eq!(bb_text(0.04), "0.0");
+        assert_eq!(sign(1.25), "+1.2");
+        assert_eq!(sign(0.0), "+0.0");
+        assert_eq!(sign(-3.0), "-3.0");
+    }
+}

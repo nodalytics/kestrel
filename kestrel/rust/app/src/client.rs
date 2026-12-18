@@ -510,3 +510,38 @@ impl Client {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_save_whole_and_read_back_with_the_folders() {
+        // the only test that sets the environment: the folders all follow XDG_CONFIG_HOME and XDG_DATA_HOME
+        let root =
+            std::env::temp_dir().join(format!("kestrel-app-settings-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", root.join("c"));
+        std::env::set_var("XDG_DATA_HOME", root.join("d"));
+        assert!(read_settings().is_empty()); // no file yet
+        assert_eq!(
+            sessions_dir(),
+            format!("{}/kestrel/sessions", root.join("d").display())
+        );
+        let mut s = Map::new();
+        s.insert("port".into(), json!(18000));
+        s.insert("sessions_dir".into(), json!("/elsewhere"));
+        write_settings(&s).unwrap();
+        assert_eq!(read_settings(), s);
+        assert!(!std::path::Path::new(&format!("{}.tmp", settings_path())).exists()); // renamed into place
+        assert_eq!(sessions_dir(), "/elsewhere");
+        assert_eq!(
+            connectors_dir(),
+            format!("{}/kestrel/connectors", root.join("c").display())
+        );
+        assert_eq!(
+            models_dir(),
+            format!("{}/kestrel/models", root.join("d").display())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

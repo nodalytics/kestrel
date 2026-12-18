@@ -491,3 +491,102 @@ pub fn table_view(
     }
     resp
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// draws e headless at a size; the shapes it painted
+    fn draw(e: &Value, compact: bool, size: Vec2) -> usize {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            table_view(ui, e, false, compact, size);
+            table_view(ui, e, true, compact, size);
+        });
+        out.shapes.len()
+    }
+
+    #[test]
+    fn draws_every_kind_of_event_without_panicking() {
+        let seat = |k: i64, you: bool| {
+            json!({"seat": k, "name": format!("P{k}"), "pos": "BTN", "stack_bb": 20.5, "icm": 0.12, "in_bb": 1,
+                   "hole": if you { json!(["Ah", "Td"]) } else { json!([]) }, "you": you, "hud": "22/18/6 · 40"})
+        };
+        let events = [
+            json!(null),
+            json!({}),
+            // heads-up, as a platform session reports it
+            json!({"type": "decision", "big": 100, "pos": 1, "my_stack": 19800, "their_stack": 19900, "my_bet": 100,
+                   "their_bet": 200, "hole": ["Kd", "8h"], "board": ["7h", "4s", "4h"], "pot": 300}),
+            json!({"type": "hand", "big": 100, "pos": 0, "hole": ["Kd", "8h"], "their_hole": ["2c", "2d"],
+                   "result_bb": -2.5, "board": ["7h", "4s", "4h", "Td", "As"], "showdown": true}),
+            // a 9-handed table mid-hand, and a practice hand over
+            json!({"type": "practice_your_turn", "hand": 12, "level": 3, "street": 1, "actor": 2, "pot_bb": 7.5,
+                   "seats": (1..=9).map(|k| seat(k, k == 2)).collect::<Vec<_>>(), "board": ["7h", "4s", "4h"],
+                   "log": [{"street": 0, "name": "P1", "action": "raise to 2.5"}]}),
+            json!({"type": "practice_hand", "results": [{"seat": 1, "name": "P1", "result_bb": 3},
+                   {"seat": 2, "name": "P2", "result_bb": -3, "you": true, "hole": ["Ah", "Td"]}]}),
+            // wrong types and junk cards: drawn as missing, never a panic
+            json!({"seats": [{"seat": "x", "stack_bb": "big", "hole": ["Zz", 5]}], "board": [1, "Xx"], "street": 99}),
+        ];
+        for e in &events {
+            for compact in [false, true] {
+                for size in [
+                    Vec2::new(900.0, 560.0),
+                    Vec2::new(120.0, 80.0),
+                    Vec2::new(0.0, 0.0),
+                ] {
+                    assert!(draw(e, compact, size) > 0, "nothing drawn for {e}");
+                }
+            }
+        }
+    }
+
+    /// the text drawn for e
+    fn texts(e: &Value) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            table_view(ui, e, false, false, Vec2::new(900.0, 560.0));
+        });
+        out.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shows_what_the_event_says() {
+        assert_eq!(texts(&json!({})), vec!["WAITING FOR THE FIRST HAND"]);
+        let over = texts(
+            &json!({"type": "practice_hand", "hand": 7, "board": ["2c", "3d", "4h"],
+                                 "results": [{"seat": 1, "name": "P1", "pos": "SB", "result_bb": 3, "hole": ["As", "Ks"]},
+                                             {"seat": 2, "name": "P2", "pos": "BB", "result_bb": -3}]}),
+        );
+        for want in ["HAND OVER · HAND 7", "P1", "P2", "+3 bb", "-3 bb", "A", "K"] {
+            assert!(over.iter().any(|t| t == want), "{want:?} not in {over:?}");
+        }
+        assert!(
+            !over.iter().any(|t| t.starts_with("pot")),
+            "a finished hand shows no pot"
+        );
+        // heads-up: the platform's two seats, chips turned into big blinds
+        let hu = texts(
+            &json!({"type": "decision", "big": 100, "pos": 1, "my_stack": 19800, "their_stack": 19900,
+                               "street": 1, "pot": 400, "board": ["7h", "4s", "4h"], "hole": ["Kd", "8h"]}),
+        );
+        for want in [
+            "FLOP",
+            "Kestrel",
+            "Opponent",
+            "BTN · 198 bb",
+            "BB · 199 bb",
+            "pot 4 bb",
+        ] {
+            assert!(hu.iter().any(|t| t == want), "{want:?} not in {hu:?}");
+        }
+    }
+}

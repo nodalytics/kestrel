@@ -1477,3 +1477,78 @@ pub fn pct(s: &str) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_cards_however_they_are_typed() {
+        let want = vec![json!("Ah"), json!("Kd")];
+        assert_eq!(cards_of("Ah Kd"), want);
+        assert_eq!(cards_of("AhKd"), want);
+        assert_eq!(cards_of("Ah, Kd"), want);
+        assert_eq!(cards_of("Ah K"), vec![json!("Ah")]); // a half card is dropped
+        assert!(cards_of("").is_empty());
+    }
+
+    #[test]
+    fn percent_encodes_query_values() {
+        assert_eq!(pct("acpc-slumbot"), "acpc-slumbot");
+        assert_eq!(pct("a b&c=d/é"), "a%20b%26c%3Dd%2F%C3%A9");
+    }
+
+    fn review(lines: &[&str]) -> ReviewPage {
+        let dir = std::env::temp_dir().join(format!(
+            "kestrel-app-review-{}-{}",
+            std::process::id(),
+            lines.len()
+        ));
+        let s = dir.join("s1");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("hands.jsonl"), lines.join("\n")).unwrap();
+        let mut p = ReviewPage {
+            dir: dir.to_string_lossy().into_owned(),
+            sessions: vec![],
+            session: None,
+            lines: vec![],
+            rows: vec![],
+            hand: None,
+            summary: String::new(),
+            luck: None,
+        };
+        p.reload();
+        let _ = std::fs::remove_dir_all(&dir);
+        p
+    }
+
+    #[test]
+    fn review_sums_heads_up_hands_with_a_confidence_interval() {
+        let p = review(&[
+            r#"{"hole": ["Ah", "Kd"], "action": "b200c/", "result_bb": 2.0}"#,
+            "not json",
+            r#"{"hole": ["7c", "2d"], "action": "f", "result_bb": -1.0}"#,
+        ]);
+        assert_eq!(p.lines.len(), 2); // the broken line is skipped
+        assert_eq!(p.rows[0], "#1  Ah Kd  b200c/   +2.0 bb");
+        assert_eq!(p.hand, Some(1)); // the last hand is shown
+                                     // mean 0.5 bb, sd 1.5, half-width 1.96 * 1.5 / sqrt 2 = 2.079 bb: in bb/100
+        assert_eq!(
+            p.summary,
+            "2 hands · +1.0 bb · +50.0 bb/100 [-157.9, +257.9]"
+        );
+    }
+
+    #[test]
+    fn review_scores_practice_hands_by_your_seat_only() {
+        let p = review(&[
+            r#"{"results": [{"name": "K1", "result_bb": 3}], "log": [{}, {}]}"#,
+            r#"{"results": [{"name": "you", "you": true, "hole": ["Ah", "Ad"], "result_bb": -2}], "log": [{}]}"#,
+        ]);
+        assert_eq!(p.rows[0], "#1    2 actions");
+        assert_eq!(p.rows[1], "#2  AhAd  1 actions   -2.0 bb");
+        assert!(p.summary.starts_with("1 hands · -2.0 bb"), "{}", p.summary);
+        let none = review(&[r#"{"results": [{"name": "K1", "result_bb": 3}], "log": []}"#]);
+        assert_eq!(none.summary, "1 hands (practice, Kestrel in every seat)");
+    }
+}
