@@ -1,4 +1,4 @@
-"""The REST server, its gateways and MCP, the C++ (kestreld serve) against the Rust (serve_check).
+"""The REST server, its gateways and MCP, the C++ (kestreld serve) against the Rust (kestreld serve).
 
 Each side is started in the same scratch folder, with the same options, access token and seeded test platforms. It then
 answers the same requests:
@@ -10,7 +10,7 @@ answers the same requests:
 - the WebSocket and TCP gateways, and MCP over stdio.
 
 Responses are compared parsed: status, the headers that matter, and the body.
-  compare_servers.py --cpp KESTRELD --rust SERVE_CHECK --out DIR --models DIR --pack DIR [--spots FILE --hu FILE]
+  compare_servers.py --cpp KESTRELD --rust RUST_KESTRELD --out DIR --models DIR --pack DIR [--spots FILE --hu FILE]
 Run it with a Python that has pokerkit and websockets 14.1. Ports 8811 to 8815 must be free. Exit status: 0 when
 everything matches.
 """

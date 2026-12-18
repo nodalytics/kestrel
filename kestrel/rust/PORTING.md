@@ -99,9 +99,9 @@ database row and the saved book.
     files in its own words.
 
 - the transports (`connector.rs`: HTTP through ureq, a WebSocket through tungstenite, the patient wrapper) and
-  sessions (`session.cpp`, `session.rs`), with `play_check` as `kestreld play`.
+  sessions (`session.cpp`, `session.rs`).
   - Checked end to end by `tools/compare_sessions.sh`. Each case plays a freshly started, seeded test platform once
-    with `kestreld play` and once with `play_check`. `tools/compare_sessions.py` then compares hands.jsonl,
+    with the C++ `kestreld play` and once with the Rust. `tools/compare_sessions.py` then compares hands.jsonl,
     summary.json, opponents.json, refused.jsonl, replay_errors.jsonl and every database row.
   - The cases: the 9-max, multi-table and both WebSocket platforms; heads-up on `tools/acpc_platform.py` (a seeded
     server with Slumbot's API), with and without the river re-solve; and the refusal paths (fallbacks, errors, the
@@ -116,7 +116,7 @@ database row and the saved book.
   - Not covered: outages (the patient wrapper's waits) and TLS, which the test platforms don't serve.
 
 - the server and its REST API (`server.rs`), and the gateway: WebSocket, TCP and MCP (`gateway.rs`), with
-  `serve_check` as `kestreld serve` and `kestreld mcp`.
+  the C++ and Rust `kestreld serve` and `kestreld mcp` compared.
   - HTTP is our own small HTTP/1.1 server and client (`http.rs`), following cpp-httplib 0.18.3:
     - its routing order (security check, files, routes, an empty 404);
     - path and query decoding;
@@ -158,9 +158,25 @@ database row and the saved book.
 
 ## 3. The programs (`tools/`, `app/`)
 
+- `kestreld` (`src/bin/kestreld.rs`): every subcommand, option, output line and exit status as the C++'s.
+  - Checked by `tools/compare_kestreld.py`: 94 cases. Each binary runs in turn from the same release layout (bin/
+    beside share/kestrel), with the same home folders. The cases:
+    - `list`, `check` on every shipped connector and broken ones;
+    - `connectors` list/add/replace/remove, and their refusals;
+    - `models` list, verify and install on models_fixtures.py's library and packages;
+    - `luck` and `db` (stats, sessions, import, collusion) on the session cases' folders;
+    - `play`'s and `serve`'s refusals;
+    - `start` and the double-click (settings.json, no web app, a taken port).
+
+    All identical but 5 that differ only in a library's wording (YAML syntax, a missing folder, a JSON parse error).
+  - Fixed in the C++, found by it:
+    - an exception no command caught (a malformed settings.json, an option that is not a number, a bad line in a
+      session log) ended in std::terminate; `main` now reports it as `kestreld: <reason>`, exit 1, as the Rust does.
+    - the "already running" check (and `mcp`'s) waited httplib's default 300 s for an answer, so a port held by another
+      program hung start-up for five minutes; it now waits 5 s, as the Rust does.
+
 To do:
 
-- `kestreld`;
 - the self-test and the check tools;
 - the desktop app (Qt). Its replacement is still to decide: Tauri, or the web app alone.
 

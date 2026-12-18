@@ -224,6 +224,21 @@ fn in_transaction<T>(
     }
 }
 
+/// why a database did not open, in SQLite's own words as the C++ reports them (sqlite3_errmsg); rusqlite's message
+/// adds the path, which the caller already names
+fn open_error(e: &rusqlite::Error) -> String {
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) => {
+            // SAFETY: sqlite3_errstr returns a static, NUL-terminated string for any code
+            let msg = unsafe {
+                std::ffi::CStr::from_ptr(rusqlite::ffi::sqlite3_errstr(f.extended_code.get()))
+            };
+            msg.to_string_lossy().into_owned()
+        }
+        e => e.to_string(),
+    }
+}
+
 impl Store {
     /// creates the file and its tables if needed; Err if it cannot
     pub fn open(path: &str) -> Result<Store, String> {
@@ -233,7 +248,8 @@ impl Store {
         {
             let _ = std::fs::create_dir_all(dir);
         }
-        let c = Connection::open(path).map_err(|e| format!("database {path}: {e}"))?;
+        let c =
+            Connection::open(path).map_err(|e| format!("database {path}: {}", open_error(&e)))?;
         c.busy_timeout(std::time::Duration::from_millis(5000))
             .map_err(db)?;
         c.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))

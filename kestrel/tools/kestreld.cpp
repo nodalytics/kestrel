@@ -307,6 +307,7 @@ int mcp_command(int argc, char** argv) {
     auto running = [&] {
         httplib::Client c("127.0.0.1", o.port);
         c.set_connection_timeout(1);
+        c.set_read_timeout(5);  // another program on the port may never answer (httplib waits 300 s by default)
         auto r = c.Get("/v1/health");
         return r && r->status == 200;
     };
@@ -395,7 +396,7 @@ int db_command(int argc, char** argv) {
     }
 }
 
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     if (argc == 1) return launch(argv[0]);
     if (std::string(argv[1]) == "start") return start_command(argv[0]);
     if (std::string(argv[1]) == "mcp") return mcp_command(argc, argv);
@@ -557,6 +558,17 @@ int main(int argc, char** argv) {
         opponents.flush();
         std::printf("%s\n", s.to_json().dump().c_str());
         return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "kestreld: %s\n", e.what());
+        return 1;
+    }
+}
+
+// an exception no command caught (a malformed settings.json, an option that is not a number, an unreadable session
+// log) is reported, not std::terminate
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "kestreld: %s\n", e.what());
         return 1;

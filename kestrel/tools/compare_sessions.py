@@ -1,4 +1,4 @@
-"""Compare what a C++ session (kestreld play) and a Rust one (play_check) wrote: python3 compare_sessions.py CPP_DIR
+"""Compare what a C++ session (kestreld play) and a Rust one (kestreld play) wrote: python3 compare_sessions.py CPP_DIR
 RUST_DIR. Exact on hands.jsonl, summary.json, opponents.json, refused.jsonl and replay_errors.jsonl (parsed), and on
 every database row; clock times and the run's own folder are left out. Exit status 1 on any difference."""
 

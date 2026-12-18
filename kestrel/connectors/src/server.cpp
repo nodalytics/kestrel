@@ -1163,6 +1163,7 @@ int serve(const ServeOptions& o) {
     {  // one Kestrel per port: if it is already running, open it instead
         httplib::Client c("127.0.0.1", o.port);
         c.set_connection_timeout(1);
+        c.set_read_timeout(5);  // another program on the port may never answer (httplib waits 300 s by default)
         auto r = c.Get("/v1/health");
         if (r && r->status == 200 && r->body.find("\"version\"") != std::string::npos) {
             std::printf("kestreld is already running: %s\n", url.c_str());

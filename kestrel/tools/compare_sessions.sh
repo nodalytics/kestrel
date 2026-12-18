@@ -1,7 +1,7 @@
 #!/bin/bash
-# Sessions end to end, the C++ (kestreld play) against the Rust (play_check): each case plays a freshly started, seeded
+# Sessions end to end, the C++ (kestreld play) against the Rust (kestreld play): each case plays a freshly started, seeded
 # test platform once with each, and compare_sessions.py compares what they wrote. Exit status: the cases that differ.
-#   compare_sessions.sh KESTRELD PLAY_CHECK PYTHON OUT MODELS PACK [CASE...]
+#   compare_sessions.sh KESTRELD RUST_KESTRELD PYTHON OUT MODELS PACK [CASE...]
 # PYTHON needs pokerkit and websockets 14.1. Ports 8793, 8794, 8796, 8798 and 8799 must be free.
 set -u
 KESTRELD=$1 PLAY=$2 PY=$3 OUT=$4 M=$5 P=$6
@@ -32,7 +32,7 @@ sys.argv = [sys.argv[2], '--port', sys.argv[3]] + sys.argv[4].split(); runpy.run
     return 4
   fi
   local bin=$KESTREL_BIN
-  [ "$side" = rust ] && bin=$PLAY
+  [ "$side" = rust ] && bin="$PLAY play"
   timeout "${SESSION_LIMIT:-300}" /usr/bin/time -f "$side %es" $bin "$conn" --out "$dir" --db "$dir/k.db" "$@" \
     > "$dir/stdout.log" 2> "$dir/stderr.log"
   local rc=$?
