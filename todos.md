@@ -97,17 +97,34 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - Check each change the way the port is checked: field ICM's values against the old generator's, within the sampling
     error.
 
-- **Kestrels that talk to each other.** Today each Kestrel serves its own REST API, WebSocket and TCP gateway to
-  clients (the web app, scripts, MCP), but no Kestrel knows about another. Let several work together:
-  - **Peers:** a list of other Kestrels (`--peer URL`, with each one's access token), reached through the REST API and
-    the X-Kestrel-Token header they already accept; optionally found on the local network.
-  - **One view of all of them:** their tables, live events (each peer's `/v1/events`) and results in one web app.
-  - **Shared knowledge:** pooled opponent statistics and databases (`/v1/opponents`, `/v1/hands`), and models
-    installed from a peer.
-  - **Spreading the work:** start sessions, practice and searches on whichever peer has the spare capacity (the lab).
-  - **Never at the same table:** Kestrels must not share hole cards or coordinate play at a table they share. That is
-    collusion, the thing `/v1/collusion` looks for in others. A Kestrel refuses peer requests about a table that a peer
-    is also sitting at.
+- **Kestrels that talk to each other (peer to peer).** Today each Kestrel serves its own clients (the web app,
+  scripts, MCP), but no Kestrel knows about another. Model the network on Bitcoin mining: peers with no central server,
+  sharing work that is cheap to check.
+  - **Work units, like mining jobs:** a peer hands out small, self-contained jobs:
+    - CFR iterations on a subgame or a re-solve;
+    - self-play or practice hands for training data;
+    - a slice of a rule-mining search or a model gate.
+
+    Each job carries its seed and inputs, so its result is reproducible.
+  - **Results checked cheaply, like a block's proof of work:** a result is accepted only after a check far cheaper than
+    the job:
+    - a seed's replay of a sampled part;
+    - an exploitability bound;
+    - a hash of the outputs that several peers agree on.
+
+    A peer whose results fail is dropped.
+  - **Shares, like a mining pool's:** count each peer's accepted work, to schedule fairly and to see who contributes.
+  - **Gossip, like Bitcoin's network:** peers announce new jobs, results, models and opponent statistics to their
+    neighbours, which pass them on. A new peer joins from any one address it knows (or finds them on the local network)
+    and catches up from its neighbours.
+  - **A fast binary protocol, not REST:** persistent connections carrying length-prefixed binary messages, as
+    Bitcoin's own protocol does over TCP:
+    - a version handshake;
+    - `inv`/`getdata`-style announcements, so a peer fetches only what it lacks;
+    - compact encodings (`postcard` or `bincode`), with float arrays sent raw.
+
+    QUIC (`quinn`) is the alternative: many streams on one connection, with no head-of-line blocking. The REST API stays
+    for clients; peers only use the binary protocol. Authenticate peers with a key pair each, not the access token.
   - Rust only, after the port: the C++ has nothing to match it against.
 
 ## Notes, no decision needed
