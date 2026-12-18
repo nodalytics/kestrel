@@ -57,7 +57,5 @@ Run these on the lab, from `research/`, with `PYTHONPATH=scripts .venv-gpu/bin/p
 
 ## Rules that ship with it
 
-- Kestrel's advice is for study and its own bot tables. Don't add a connector for a real-money site; the README
-  forbids bots, OCR and real-time assistance there.
 - A play rule (like the early-shove rule) is changed only on replicated evidence (model-judging), and its doc entry is
   updated in the same commit.

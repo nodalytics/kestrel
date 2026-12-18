@@ -59,6 +59,5 @@ LLM evaluations (local models as agents, the arena ladder, GUI control) are also
 
 ## Rules
 
-- No bots, OCR or real-time assistance on real-money poker sites. Kestrel's advice is for study and its own bot tables, not real-money play.
 - Never commit credentials or keys; the repo is public (public since 2026-11-22, private for part of 2026-11-27).
   Machine addresses and logins go in `.secrets/` (ignored); logs written into the repo use `~` for the home folder.

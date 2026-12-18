@@ -217,7 +217,6 @@ flowchart TB
   A build that fails it is not packaged.
 - **Connector files are untrusted.** They may read only `KESTREL_*` environment variables, and `kestreld check`
   shows the hosts and variables a file uses before it runs.
-- **No real-money play.** Kestrel has no screen reading or clicking, and no connector for a real-money site.
 
 ### 5.1 Kestrel's source map
 
