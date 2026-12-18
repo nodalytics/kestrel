@@ -106,6 +106,14 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
     - a slice of a rule-mining search or a model gate.
 
     Each job carries its seed and inputs, so its result is reproducible.
+  - **Solver requests across peers:** a decision's solving can be spread out too.
+    - 9-max search: its 1024-4096 deals are independent, so each peer takes a share of the deals and the results are
+      averaged.
+    - Heavy re-solves (kestrel-river, TexasSolver): each runs on whichever peer is free, the lab's 64 cores included.
+    - A shared cache of solved spots, keyed by a hash of the spot, so no peer solves the same spot twice.
+
+    A live decision has a deadline: when a peer is late, its share is dropped and the decision is made from the shares
+    that arrived. That deadline is why the protocol must be fast.
   - **Results checked cheaply, like a block's proof of work:** a result is accepted only after a check far cheaper than
     the job:
     - a seed's replay of a sampled part;
