@@ -125,7 +125,15 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
     - compact encodings (`postcard` or `bincode`), with float arrays sent raw.
 
     Written on `std::net`, as the WebSocket and TCP gateways are, so no framework. QUIC (`quinn`) is the alternative
-    if one stream per connection proves too slow: many streams on one connection, with no head-of-line blocking. The REST API stays
+    if one stream per connection proves too slow: many streams on one connection, with no head-of-line blocking.
+    Two other candidates, to measure against it:
+    - **WebSockets with binary frames:** framing and keep-alives come with it. It passes proxies and tunnels and
+      reaches a browser. `tungstenite` is already a dependency.
+    - **FIX's session layer:** sequence numbers on every message, heartbeats, and resend requests after a gap. A peer
+      that drops and reconnects then recovers exactly what it missed. The payload is in FIX's binary encoding (SBE) or
+      ours.
+
+    Choose by measured latency and throughput on the lab. The REST API stays
     for clients; peers only use the binary protocol. Authenticate peers with a key pair each, not the access token.
   - Rust only, after the port: the C++ has nothing to match it against.
 
