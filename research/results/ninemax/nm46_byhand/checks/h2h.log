@@ -1,9 +1,0 @@
-look 1: 5000 deals  -0.32 bb/100  z -0.64 (stop beyond 6.59)
-look 2: 10000 deals  -0.67 bb/100  z -1.84 (stop beyond 4.66)
-look 3: 15000 deals  -0.47 bb/100  z -1.61 (stop beyond 3.80)
-look 4: 20000 deals  -0.27 bb/100  z -1.07 (stop beyond 3.29)
-look 5: 25000 deals  -0.20 bb/100  z -0.86 (stop beyond 2.95)
-look 6: 30000 deals  -0.26 bb/100  z -1.26 (stop beyond 2.69)
-look 7: 35000 deals  -0.27 bb/100  z -1.43 (stop beyond 2.49)
-look 8: 40000 deals  -0.19 bb/100  z -1.04 (stop beyond 2.33)
-{"a": "blueprint/nm46", "b": "blueprint/nm45", "early": 0.0, "verdict": "no difference at the end", "deals": 40000, "n_max": 40000, "C": 2.3283881037202927}

@@ -1,7 +1,0 @@
-
-# 2026-11-28T16:53:20Z ~/research/.venv-gpu/bin/python scripts/seqtest.py match blueprint/nm50 blueprint/nm25 --max 40000 --looks 8 --alpha 0.025 --margin 0.5 --out ~/research/results/pipeline/nm50/no-harm.json --early 0
-look 1: 5000 deals  -1.10 bb/100  z -1.94 (stop beyond 6.59)
-look 2: 10000 deals  -1.10 bb/100  z -2.66 (stop beyond 4.66)
-look 3: 15000 deals  -1.23 bb/100  z -3.63 (stop beyond 3.80)
-look 4: 20000 deals  -1.30 bb/100  z -4.43 (stop beyond 3.29)
-{"a": "blueprint/nm50", "b": "blueprint/nm25", "early": 0.0, "verdict": "difference", "deals": 20000, "n_max": 40000, "C": 2.3283881037202927}

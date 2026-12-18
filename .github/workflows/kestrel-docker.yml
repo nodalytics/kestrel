@@ -1,12 +1,11 @@
-# Kestrel's container images: built from kestrel/Dockerfile, self-tested inside the image (nm17's vectors, nm30's
+# Kestrel's container images: built from the Dockerfile, self-tested inside the image (nm17's vectors, nm30's
 # bounties, nm37's 6-max cash and nm51, the default, as ctest runs them), then pushed to ghcr.io. The lab runs these images
-# (kestrel/docker/compose.yml). The test platform's image is built here only to check it builds: it is not published,
+# (docker/compose.yml). The test platform's image is built here only to check it builds: it is not published,
 # deploy.sh builds it on the lab. Images share the account's storage quota with build artifacts: keep a few.
 name: kestrel-docker
 on:
   push:
     branches: [main]
-    paths: ["kestrel/**", "research/models/ninemax/**", ".github/workflows/kestrel-docker.yml"]
     tags: ["kestrel-v*"]
   workflow_dispatch:
 
@@ -29,8 +28,8 @@ jobs:
           echo "PACK=$(dirname "$(find "$PWD/pack-root" -name tree.tsv | head -1)")" >> "$GITHUB_ENV"
       - name: build
         run: |
-          docker build -f kestrel/Dockerfile -t kestrel:ci .
-          docker build -f kestrel/docker/testplatform.Dockerfile -t kestrel-testplatform:ci kestrel
+          docker build -t kestrel:ci .
+          docker build -f docker/testplatform.Dockerfile -t kestrel-testplatform:ci .
       - name: self-test inside the image
         run: |
           st() { docker run --rm --entrypoint kestrel_selftest -v "$PACK:/pack:ro" kestrel:ci \

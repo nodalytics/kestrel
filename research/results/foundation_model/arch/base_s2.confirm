@@ -1,1 +1,0 @@
-{"model_dir": "arch/base_s2", "part": "confirm", "action_bits": 1.3064378010884032, "actions": 105276, "token_bits": 0.6504865470493046, "history_gain": [-0.009475369937717915, 0.0030403323471546173], "arch": "hybrid", "parameters": 26511872}

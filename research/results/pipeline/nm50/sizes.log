@@ -1,4 +1,0 @@
-
-# 2026-11-28T18:58:50Z ~/research/.venv-gpu/bin/python scripts/ninemax_sizes.py blueprint/nm50 --baseline blueprint/nm25 --deals 40000 --out ~/research/results/pipeline/nm50/sizes.json
-baseline blueprint/nm25 (mtt): tells overall 0.0222, by street {'flop': 0.0191, 'pre-flop': 0.0219, 'river': 0.0595, 'turn': 0.0241}
-run blueprint/nm50 (grid16): tells overall 0.0089, by street {'flop': 0.014, 'pre-flop': 0.007, 'river': 0.1139, 'turn': 0.0663}

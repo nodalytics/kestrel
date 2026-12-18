@@ -1,24 +1,19 @@
+build/
+build-*/
+tmp_log.txt
+*.log
 __pycache__/
 *.pyc
-*.pyo
-.env
 .venv/
-*.egg-info/
-dist/
-build/
-.pytest_cache/
+.env
 .vscode/
-*.log
 .secrets
-
-# third-party checkouts (TexasSolver: build it from its own repo, see kestrel/README.md)
+# the heads-up data pack (gh release download headsup-pack-run2): downloaded, not committed
+pack/
+# third-party checkouts (TexasSolver: build it from its own repo, see README.md)
 tools/TexasSolver/
 # Kestrel's runtime output when run from a source folder: session folders, opponents.json and its database
 sessions/
 kestrel.db
-# extracted from the Pluribus hands by scripts/human_clone.py extract; regenerate rather than commit
-research/results/human_clones/*.npz
-
-
 # agent worktrees (Claude Code isolation)
 .claude/worktrees/
