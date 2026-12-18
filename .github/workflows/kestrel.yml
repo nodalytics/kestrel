@@ -68,6 +68,26 @@ jobs:
         run: cmake --build build -j 4
       - name: self-test
         run: ctest --test-dir build --output-on-failure
+      - name: the access token is its owner's only (Windows; server_check.sh covers the rest)
+        if: runner.os == 'Windows'
+        run: |
+          set -u
+          T=$(mktemp -d); mkdir -p "$T/cfg"
+          echo 0123456789abcdef0123456789abcdef01234567 > "$T/cfg/token"  # an old token, its folder's access list
+          serve() {
+            ./build/kestreld.exe serve --port 18997 --lan on --ws-port 0 --tcp-port 0 --db off --pack "$T/nopack" \
+              --config "$T/cfg" --out "$T/out" > "$T/log" 2>&1 & pid=$!
+            for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:18997/v1/health && break; sleep 1; done  # the token is made first
+            kill $pid; wait $pid 2> /dev/null || true
+          }
+          serve
+          acl=$(icacls "$(cygpath -w "$T/cfg/token")"); echo "$acl"
+          echo "$acl" | grep -q 'OWNER RIGHTS:(F)' || { echo "::error::the token file does not grant its owner"; exit 1; }
+          if echo "$acl" | grep -qE 'Users|Everyone|Administrators|\(I\)'; then echo "::error::others can read the token file"; exit 1; fi
+          grep -q 0123456789abcdef0123456789abcdef01234567 "$T/cfg/token" && { echo "::error::the unprotected token was kept"; exit 1; }
+          first=$(cat "$T/cfg/token"); serve
+          [ "$(cat "$T/cfg/token")" = "$first" ] || { echo "::error::a protected token was replaced"; exit 1; }
+          echo "token file: owner and SYSTEM only; an old token replaced, a protected one kept"
       - name: the desktop app was built
         run: ls build/Kestrel* || ls -d build/Kestrel.app
 
