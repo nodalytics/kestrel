@@ -25,6 +25,10 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #endif
+#ifdef _WIN32
+#include <aclapi.h>
+#include <sddl.h>
+#endif
 
 #include "kestrel/connector.hpp"
 #include "kestrel/codec_acpc.hpp"
@@ -226,6 +230,39 @@ void on_signal(int) {
 
 // the access token for other devices: 40 hex digits in a file only its owner can read. Created atomically with mode
 // 0600 in a 0700 folder; a token file others could read is replaced, since the token may have leaked
+#ifdef _WIN32
+// Windows has no mode bits: a file takes its folder's access list. Owner-only here is a protected list (no inherited
+// entries) granting full control to the owner and SYSTEM; only Kestrel sets one, so a token file without it may have
+// been readable by others
+bool owner_only(const std::filesystem::path& p) {
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    PACL dacl = nullptr;
+    if (GetNamedSecurityInfoW(p.wstring().c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl,
+                              nullptr, &sd) != ERROR_SUCCESS)
+        return false;
+    SECURITY_DESCRIPTOR_CONTROL ctl = 0;
+    DWORD rev = 0;
+    const bool ok = GetSecurityDescriptorControl(sd, &ctl, &rev) && (ctl & SE_DACL_PROTECTED);
+    LocalFree(sd);
+    return ok;
+}
+
+void make_owner_only(const std::filesystem::path& p, bool folder) {
+    PSECURITY_DESCRIPTOR sd = nullptr;  // OW: the owner; SY: SYSTEM; OICI: a folder's entries pass to what it holds
+    const wchar_t* sddl = folder ? L"D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)" : L"D:P(A;;FA;;;OW)(A;;FA;;;SY)";
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, nullptr))
+        throw std::runtime_error("cannot build an owner-only access list");
+    BOOL present = FALSE, defaulted = FALSE;
+    PACL dacl = nullptr;
+    GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted);
+    const DWORD r = SetNamedSecurityInfoW(const_cast<wchar_t*>(p.wstring().c_str()), SE_FILE_OBJECT,
+                                          DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr,
+                                          nullptr, dacl, nullptr);
+    LocalFree(sd);
+    if (r != ERROR_SUCCESS) throw std::runtime_error("cannot restrict " + p.string() + " to its owner");
+}
+#endif
+
 std::string access_token(const std::string& file) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -243,10 +280,14 @@ std::string access_token(const std::string& file) {
         fs::remove(file, ec);
     }
 #else
-    {
-        std::ifstream in(file);
-        std::string t;
-        if (in >> t && t.size() >= 32) return t;
+    make_owner_only(dir, true);
+    if (fs::exists(file, ec)) {
+        if (owner_only(file)) {
+            std::ifstream in(file);
+            std::string t;
+            if (in >> t && t.size() >= 32) return t;
+        }
+        fs::remove(file, ec);
     }
 #endif
     std::random_device rd;
@@ -261,7 +302,12 @@ std::string access_token(const std::string& file) {
     ::close(fd);
     if (!ok) throw std::runtime_error("cannot write the access token file " + file);
 #else
-    std::ofstream(file) << t << "\n";
+    {
+        std::ofstream out(file);
+        out << t << "\n";
+        if (!out.flush()) throw std::runtime_error("cannot write the access token file " + file);
+    }
+    make_owner_only(file, false);
 #endif
     return t;
 }

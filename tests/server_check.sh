@@ -41,6 +41,22 @@ within() {  # within SECONDS CMD...: GNU timeout where there is one; macOS has n
     if command -v timeout > /dev/null 2>&1; then timeout "$@"; else perl -e 'alarm shift; exec @ARGV' "$@"; fi
 }
 echo "kestreld on port $PORT (--lan on --public-host kestrel.test):"
+# the access token's file: readable by its owner only (Windows: a protected list, the owner and SYSTEM)
+if command -v icacls > /dev/null 2>&1; then
+    acl=$(icacls "$(cygpath -w "$T/cfg/token")" 2> /dev/null)
+    if echo "$acl" | grep -q 'OWNER RIGHTS:(F)' && ! echo "$acl" | grep -qE '(Users|Everyone|Administrators|\(I\))'; then
+        echo "  ok   the token file is its owner's only"
+    else
+        echo "  FAIL the token file's access list: $acl"
+        fails=$((fails + 1))
+    fi
+else
+    mode=$(stat -c %a "$T/cfg/token" 2> /dev/null || stat -f %Lp "$T/cfg/token")
+    if [ "$mode" = 600 ]; then echo "  ok   the token file is its owner's only (600)"; else
+        echo "  FAIL the token file's mode is $mode, not 600"
+        fails=$((fails + 1))
+    fi
+fi
 expect 200 "GET /v1/health" "$B/v1/health"
 expect 400 "GET /v1/sessions/<20 digits> (int overflow)" "$B/v1/sessions/99999999999999999999"
 expect 400 "DELETE /v1/sessions/<20 digits>" -X DELETE "$B/v1/sessions/99999999999999999999"
