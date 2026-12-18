@@ -659,6 +659,8 @@ type Queue = std::sync::Arc<(
 pub struct WsTransport {
     queue: Queue,
     out: std::sync::mpsc::Sender<String>,
+    /// a byte here wakes the worker from poll(): a queued message goes out at once
+    wake: WakeTx,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
     gap: std::time::Duration,
@@ -696,11 +698,14 @@ impl WsTransport {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (q, st) = (queue.clone(), stop.clone());
-        let worker =
-            std::thread::spawn(move || ws_loop(&url, &extra, back, max_back, &q, &rx, &st));
+        let (wake, wake_rx) = wake_pair().map_err(|e| format!("no wake-up channel: {e}"))?;
+        let worker = std::thread::spawn(move || {
+            ws_loop(&url, &extra, back, max_back, &q, &rx, &wake_rx, &st)
+        });
         Ok(WsTransport {
             queue,
             out: tx,
+            wake,
             stop,
             worker: Some(worker),
             gap,
@@ -709,7 +714,81 @@ impl WsTransport {
     }
 }
 
-/// the socket's life: connect, read and write until it closes, wait, connect again; until stop
+#[cfg(unix)]
+type WakeTx = std::os::unix::net::UnixStream;
+#[cfg(not(unix))]
+type WakeTx = std::net::TcpStream;
+
+/// the wake-up channel's two ends, non-blocking (a socket pair; loopback TCP where there are no Unix sockets)
+fn wake_pair() -> std::io::Result<(WakeTx, WakeTx)> {
+    #[cfg(unix)]
+    let (a, b) = std::os::unix::net::UnixStream::pair()?;
+    #[cfg(not(unix))]
+    let (a, b) = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let a = std::net::TcpStream::connect(l.local_addr()?)?;
+        loop {
+            let (b, peer) = l.accept()?;
+            if peer == a.local_addr()? {
+                break (a, b);
+            }
+        }
+    };
+    a.set_nonblocking(true)?;
+    b.set_nonblocking(true)?;
+    Ok((a, b))
+}
+
+/// waits until the socket can be read (or written, when want_write), the wake-up channel has a byte, or timeout
+#[cfg(unix)]
+fn wait_ready(sock: i32, wake: &WakeTx, want_write: bool, timeout: std::time::Duration) {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(fds: *mut PollFd, n: std::os::raw::c_ulong, timeout_ms: i32) -> i32;
+    }
+    const POLLIN: i16 = 1;
+    const POLLOUT: i16 = 4;
+    let mut fds = [
+        PollFd {
+            fd: sock,
+            events: POLLIN | if want_write { POLLOUT } else { 0 },
+            revents: 0,
+        },
+        PollFd {
+            fd: wake.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        },
+    ];
+    // SAFETY: two valid pollfd records, alive for the call; poll only writes their revents
+    unsafe {
+        poll(
+            fds.as_mut_ptr(),
+            2,
+            timeout.as_millis().min(i32::MAX as u128) as i32,
+        );
+    }
+}
+
+/// without poll(): a short sleep, the reads being non-blocking
+#[cfg(not(unix))]
+fn wait_ready(_: i32, _: &WakeTx, _: bool, timeout: std::time::Duration) {
+    std::thread::sleep(timeout.min(std::time::Duration::from_millis(1)));
+}
+
+fn is_would_block(e: &tungstenite::Error) -> bool {
+    matches!(e, tungstenite::Error::Io(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// the socket's life: connect, read and write until it closes, wait, connect again; until stop. Between messages the
+/// worker sleeps in poll() on the socket and the wake-up channel, so a move goes out as soon as it is queued
+#[allow(clippy::too_many_arguments)]
 fn ws_loop(
     url: &str,
     extra: &[(String, String)],
@@ -717,12 +796,19 @@ fn ws_loop(
     max_back: u64,
     q: &Queue,
     rx: &std::sync::mpsc::Receiver<String>,
+    wake: &WakeTx,
     stop: &std::sync::atomic::AtomicBool,
 ) {
+    use std::io::Read;
     use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
     use tungstenite::client::IntoClientRequest;
     use tungstenite::stream::MaybeTlsStream;
     use tungstenite::Message;
+    let drain_wake = || {
+        let mut b = [0u8; 64];
+        while (&*wake).read(&mut b).is_ok_and(|n| n > 0) {}
+    };
     let mut wait = back;
     while !stop.load(Relaxed) {
         let req = url
@@ -743,74 +829,100 @@ fn ws_loop(
             Err(e) => push(q, json!({"$transport": "error", "reason": e})),
             Ok((mut ws, _)) => {
                 wait = back;
-                // the worker reads and writes the socket alone: a message queued while it waits in read() goes out
-                // when the read times out, so this bounds a sent move's delay (100 ms made a session 9x slower)
-                let t = Some(std::time::Duration::from_millis(5));
-                match ws.get_mut() {
-                    MaybeTlsStream::Plain(s) => {
-                        let _ = s.set_read_timeout(t);
-                    }
-                    MaybeTlsStream::Rustls(s) => {
-                        let _ = s.get_mut().set_read_timeout(t);
-                    }
-                    _ => {}
+                let tcp = match ws.get_mut() {
+                    MaybeTlsStream::Plain(s) => Some(&*s),
+                    MaybeTlsStream::Rustls(s) => Some(s.get_ref()),
+                    _ => None,
+                };
+                #[cfg(unix)]
+                let fd = tcp.map_or(-1, std::os::fd::AsRawFd::as_raw_fd);
+                #[cfg(not(unix))]
+                let fd = -1;
+                if let Some(t) = tcp {
+                    let _ = t.set_nodelay(true); // a move is one small frame: send it now, not after the next ack
+                    let _ = t.set_nonblocking(true);
                 }
                 while rx.try_recv().is_ok() {} // what was sent while closed is lost, as with IXWebSocket
+                drain_wake();
                 push(q, json!({"$transport": "open"}));
-                let mut last_ping = std::time::Instant::now();
-                loop {
+                let mut last_ping = Instant::now();
+                let mut unflushed = false;
+                let closed = |q: &Queue, code: u16, reason: String| {
+                    push(
+                        q,
+                        json!({"$transport": "closed", "code": code, "reason": reason}),
+                    );
+                };
+                'conn: loop {
                     if stop.load(Relaxed) {
                         let _ = ws.close(None);
+                        let _ = ws.flush();
                         return;
                     }
+                    drain_wake();
                     while let Ok(m) = rx.try_recv() {
-                        let _ = ws.send(Message::text(m));
-                    }
-                    if last_ping.elapsed() >= std::time::Duration::from_secs(30) {
-                        let _ = ws.send(Message::Ping(Default::default()));
-                        last_ping = std::time::Instant::now();
-                    }
-                    match ws.read() {
-                        Ok(Message::Text(t)) => {
-                            if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
-                                push(q, v);
+                        match ws.send(Message::text(m)) {
+                            Ok(()) => {}
+                            Err(e) if is_would_block(&e) => unflushed = true, // queued in tungstenite
+                            Err(e) => {
+                                closed(q, 1006, e.to_string());
+                                break 'conn;
                             }
                         }
-                        Ok(Message::Binary(b)) => {
-                            if let Ok(v) = serde_json::from_slice::<Value>(&b) {
-                                push(q, v);
+                    }
+                    if last_ping.elapsed() >= Duration::from_secs(30) {
+                        match ws.send(Message::Ping(Default::default())) {
+                            Err(e) if is_would_block(&e) => unflushed = true,
+                            _ => {}
+                        }
+                        last_ping = Instant::now();
+                    }
+                    if unflushed {
+                        match ws.flush() {
+                            Ok(()) => unflushed = false,
+                            Err(e) if is_would_block(&e) => {}
+                            Err(e) => {
+                                closed(q, 1006, e.to_string());
+                                break 'conn;
                             }
                         }
-                        Ok(Message::Close(f)) => {
-                            let (code, reason) = f.map_or((1005u16, String::new()), |f| {
-                                (f.code.into(), f.reason.to_string())
-                            });
-                            push(
-                                q,
-                                json!({"$transport": "closed", "code": code, "reason": reason}),
-                            );
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(tungstenite::Error::Io(e))
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) => {}
-                        Err(e) => {
-                            push(
-                                q,
-                                json!({"$transport": "closed", "code": 1006, "reason": e.to_string()}),
-                            );
-                            break;
+                    }
+                    // everything readable now, including frames already buffered (by tungstenite or rustls)
+                    loop {
+                        match ws.read() {
+                            Ok(Message::Text(t)) => {
+                                if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                                    push(q, v);
+                                }
+                            }
+                            Ok(Message::Binary(b)) => {
+                                if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                                    push(q, v);
+                                }
+                            }
+                            Ok(Message::Close(f)) => {
+                                let (code, reason) = f.map_or((1005u16, String::new()), |f| {
+                                    (f.code.into(), f.reason.to_string())
+                                });
+                                closed(q, code, reason);
+                                break 'conn;
+                            }
+                            Ok(_) => {}
+                            Err(e) if is_would_block(&e) => break,
+                            Err(e) => {
+                                closed(q, 1006, e.to_string());
+                                break 'conn;
+                            }
                         }
                     }
+                    let to_ping = Duration::from_secs(30).saturating_sub(last_ping.elapsed());
+                    wait_ready(fd, wake, unflushed, to_ping.min(Duration::from_millis(500)));
                 }
             }
         }
-        let until = std::time::Instant::now() + std::time::Duration::from_millis(wait);
-        while std::time::Instant::now() < until && !stop.load(Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        let until = Instant::now() + Duration::from_millis(wait);
+        while Instant::now() < until && !stop.load(Relaxed) {
+            std::thread::sleep(Duration::from_millis(50));
         }
         wait = (wait * 2).min(max_back);
     }
@@ -819,6 +931,7 @@ fn ws_loop(
 impl Drop for WsTransport {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = std::io::Write::write(&mut self.wake, &[1]);
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -845,6 +958,7 @@ impl Transport for WsTransport {
         }
         self.next = Some(std::time::Instant::now() + self.gap);
         let _ = self.out.send(render(m, vars)?.to_string());
+        let _ = std::io::Write::write(&mut self.wake, &[1]); // full (already woken) is fine
         Ok(())
     }
     fn next(&mut self, timeout_ms: u64) -> Option<Value> {

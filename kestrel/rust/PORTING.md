@@ -108,8 +108,11 @@ database row and the saved book.
     errors-in-a-row stop) through `tools/refusing_platform.py`. All identical.
   - Heads-up needs `--salt`: the engine maps an off-tree bet with a draw salted from the OS, so two C++ runs
     differ without it. `kestreld play --salt` is new, for reproducing a session.
-  - The WebSocket worker reads with a 5 ms timeout: a sent move waits for the read to end (100 ms made a session 9x
-    slower than the C++).
+  - The WebSocket worker sleeps in `poll()` on the socket and a wake-up channel that `send` writes a byte to. It reads
+    non-blocking, and the socket has `TCP_NODELAY`. A move goes out the moment it is queued: on the lab's echo test the
+    round trip fell from a median of 6.9 ms (the earlier 5 ms read-timeout loop) to 21 µs. The four WebSocket session
+    cases are still identical, and now as fast as the C++ or faster. Without `poll()` (not Unix) it falls back to 1 ms
+    sleeps.
   - Not covered: outages (the patient wrapper's waits) and TLS, which the test platforms don't serve.
 
 - the server and its REST API (`server.rs`), and the gateway: WebSocket, TCP and MCP (`gateway.rs`), with
