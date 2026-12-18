@@ -14,6 +14,19 @@
 
 using namespace kestrel;
 
+// a sanitizer build runs several times slower, so a time limit there measures the instrumentation, not Kestrel
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr bool timed = false;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+constexpr bool timed = false;
+#else
+constexpr bool timed = true;
+#endif
+#else
+constexpr bool timed = true;
+#endif
+
 static bool ok = true;
 static void check(bool c, const std::string& what) {
     std::printf("  %s %s\n", c ? "ok  " : "FAIL", what.c_str());
@@ -126,7 +139,7 @@ int main() {
         std::printf("       %-46s payouts %.2f %.2f %.2f .. %.2f; largest gap %.1f%% of the spread; %.0f ms\n", c.name,
                     f.pay[0], f.pay[1], f.pay[2], f.pay[8], 100 * err / std::max(hi - lo, 1e-12), ms);
         check(err < 0.10 * (hi - lo), std::string(c.name) + ": the table's view within 10% of the spread");
-        check(ms < 250, std::string(c.name) + ": under 250 ms");
+        if (timed) check(ms < 250, std::string(c.name) + ": under 250 ms");
     }
     {  // early in a big field chips are close to money: the table's payouts lean to the winner of the table
         std::vector<double> others(4000 - 9, 2700);
