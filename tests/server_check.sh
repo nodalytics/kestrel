@@ -37,6 +37,9 @@ expect() {  # expect WANT DESCRIPTION curl-args...
     fi
 }
 J=(-H 'Content-Type: application/json')
+within() {  # within SECONDS CMD...: GNU timeout where there is one; macOS has none, but has perl
+    if command -v timeout > /dev/null 2>&1; then timeout "$@"; else perl -e 'alarm shift; exec @ARGV' "$@"; fi
+}
 echo "kestreld on port $PORT (--lan on --public-host kestrel.test):"
 expect 200 "GET /v1/health" "$B/v1/health"
 expect 400 "GET /v1/sessions/<20 digits> (int overflow)" "$B/v1/sessions/99999999999999999999"
@@ -53,7 +56,7 @@ head -c $((17 << 20)) /dev/zero > "$T/big"  # past the 16 MB cap: refused, not h
 expect 413 "POST /v1/decide, a 17 MB body" "${J[@]}" --data-binary @"$T/big" "$B/v1/decide"
 # MCP: a method that is not a string is an invalid request, answered; it used to throw and end kestreld mcp
 mcp=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":5}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
-    timeout 10 "$KD" mcp --port "$PORT" 2> /dev/null)
+    within 10 "$KD" mcp --port "$PORT" 2> /dev/null)
 if echo "$mcp" | grep -q '"code":-32600' && echo "$mcp" | grep -q '"id":2'; then
     echo "  ok   mcp: a non-string method is an invalid request, and the next request is answered"
 else
