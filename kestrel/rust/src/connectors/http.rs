@@ -268,9 +268,25 @@ impl Server {
             let Some(mut req) = read_request(&mut r, &mut w, &remote) else {
                 break;
             };
-            let close = count == 0 || req.header("Connection").eq_ignore_ascii_case("close");
+            let mut close = count == 0 || req.header("Connection").eq_ignore_ascii_case("close");
             let mut res = Response::default();
-            self.routing(&mut req, &mut res);
+            // as httplib: the security check and the files before the body is read, so a refused request's body never
+            // is (its connection closes instead, the body unread)
+            if self.before_body(&mut req, &mut res) {
+                close |= has_body(&req.headers);
+            } else {
+                match read_body(&mut r, &req.headers) {
+                    Ok(b) => {
+                        req.body = b;
+                        self.routes(&mut req, &mut res);
+                    }
+                    Err(0) => break,
+                    Err(status) => {
+                        res.status = status;
+                        close = true;
+                    }
+                }
+            }
             if res.status == -1 {
                 res.status = 404;
             }
@@ -281,15 +297,17 @@ impl Server {
         let _ = w.shutdown(Shutdown::Both);
     }
 
-    fn routing(&self, req: &mut Request, res: &mut Response) {
+    /// the pre-routing check, then the files: true when either answered
+    fn before_body(&self, req: &mut Request, res: &mut Response) -> bool {
         if let Some(pre) = &self.pre {
             if pre(req, res) {
-                return;
+                return true;
             }
         }
-        if (req.method == "GET" || req.method == "HEAD") && self.file(req, res) {
-            return;
-        }
+        (req.method == "GET" || req.method == "HEAD") && self.file(req, res)
+    }
+
+    fn routes(&self, req: &mut Request, res: &mut Response) {
         let method = if req.method == "HEAD" {
             "GET"
         } else {
@@ -526,32 +544,77 @@ fn read_headers(r: &mut impl BufRead) -> Option<Vec<(String, String)>> {
     }
 }
 
-fn read_body(r: &mut impl BufRead, headers: &[(String, String)]) -> Option<Vec<u8>> {
-    let get = |k: &str| {
-        headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(k))
-            .map(|(_, v)| v.as_str())
+/// the largest request body read; past it, 413 (httplib's payload limit, set to the same in the C++)
+pub const MAX_BODY: u64 = 16 << 20;
+
+fn header<'a>(headers: &'a [(String, String)], k: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(k))
+        .map(|(_, v)| v.as_str())
+}
+
+fn chunked(headers: &[(String, String)]) -> bool {
+    header(headers, "Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
+}
+
+/// Content-Length as strtoull reads it: leading spaces, a sign (a negative wraps), digits; 0 when there are none
+fn content_length(headers: &[(String, String)]) -> u64 {
+    let v = header(headers, "Content-Length").unwrap_or("").trim_start();
+    let (neg, v) = match v.as_bytes().first() {
+        Some(b'-') => (true, &v[1..]),
+        Some(b'+') => (false, &v[1..]),
+        _ => (false, v),
     };
-    if get("Transfer-Encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked")) {
-        let mut body = vec![];
+    let digits = v.bytes().take_while(u8::is_ascii_digit);
+    let n = digits.fold(0u64, |a, d| {
+        a.checked_mul(10)
+            .and_then(|a| a.checked_add((d - b'0') as u64))
+            .unwrap_or(u64::MAX)
+    });
+    if neg {
+        n.wrapping_neg()
+    } else {
+        n
+    }
+}
+
+fn has_body(headers: &[(String, String)]) -> bool {
+    chunked(headers) || content_length(headers) > 0
+}
+
+/// the body, read in pieces up to MAX_BODY; Err(413) past it, Err(400) for a malformed chunk, Err(0) when the
+/// connection broke
+fn read_body(r: &mut impl BufRead, headers: &[(String, String)]) -> Result<Vec<u8>, i32> {
+    let mut body = vec![];
+    if chunked(headers) {
         loop {
-            let line = read_line(r)?;
-            let n = usize::from_str_radix(line.split(';').next()?.trim(), 16).ok()?;
+            let line = read_line(r).ok_or(0)?;
+            let size = line.split(';').next().unwrap_or("").trim();
+            let n = u64::from_str_radix(size, 16).map_err(|_| 400)?;
             if n == 0 {
-                read_headers(r)?; // trailers
-                return Some(body);
+                read_headers(r).ok_or(0)?; // trailers
+                return Ok(body);
             }
-            let start = body.len();
-            body.resize(start + n, 0);
-            r.read_exact(&mut body[start..]).ok()?;
-            read_line(r)?;
+            if body.len() as u64 + n > MAX_BODY {
+                return Err(413);
+            }
+            let got = r.by_ref().take(n).read_to_end(&mut body).map_err(|_| 0)?;
+            if got as u64 != n {
+                return Err(0);
+            }
+            read_line(r).ok_or(0)?;
         }
     }
-    let n: usize = get("Content-Length").map_or(Some(0), |v| v.parse().ok())?;
-    let mut body = vec![0u8; n];
-    r.read_exact(&mut body).ok()?;
-    Some(body)
+    let n = content_length(headers);
+    if n > MAX_BODY {
+        return Err(413);
+    }
+    let got = r.by_ref().take(n).read_to_end(&mut body).map_err(|_| 0)?;
+    if got as u64 != n {
+        return Err(0);
+    }
+    Ok(body)
 }
 
 fn read_request(r: &mut impl BufRead, w: &mut impl Write, remote: &str) -> Option<Request> {
@@ -565,7 +628,6 @@ fn read_request(r: &mut impl BufRead, w: &mut impl Write, remote: &str) -> Optio
     if expects {
         w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").ok()?;
     }
-    let body = read_body(r, &headers)?;
     let target = target.split('#').next().unwrap_or("").to_string();
     let (path, query) = target.split_once('?').unwrap_or((&target, ""));
     Some(Request {
@@ -573,7 +635,7 @@ fn read_request(r: &mut impl BufRead, w: &mut impl Write, remote: &str) -> Optio
         path: decode_url(path, false),
         params: parse_query(query),
         headers,
-        body,
+        body: vec![],
         remote_addr: remote.to_string(),
         matches: vec![],
     })
@@ -589,6 +651,7 @@ fn reason(status: i32) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "",
     }

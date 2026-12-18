@@ -123,16 +123,25 @@ database row and the saved book.
     `tiny_http` was ruled out because its chunked writer holds 8 KB before sending, which would delay the live
     events.
   - Checked by `tools/compare_servers.py`. Each side is started in the same scratch folder, with the same token and
-    seeded platforms, and answers 259 requests:
+    seeded platforms, and answers 266 requests:
     - every route, with malformed input;
     - the host, origin and token checks, from this computer, from the network and through a public name;
     - the static files;
     - sessions on two platforms, and practice tables (watched, a match, a human seat);
     - the event stream;
     - the WebSocket and TCP gateways, and MCP;
-    - the start-up lines, "already running", and stopping a table and the server.
+    - the start-up lines, "already running", and stopping a table and the server;
+    - request bodies (past the limit, chunked, malformed);
+    - pruning past 50 ended tables.
 
-    All identical but one: the wording of a YAML syntax error.
+    All 266 are identical but one: the wording of a YAML syntax error.
+  - Includes main's server changes (PR #38): a refused session leaves no table, and only the newest 50 ended tables
+    stay listed.
+  - Fixed in both, after a security review of the port:
+    - request bodies are capped at 16 MB (413), and read only after the host, origin and token checks, as httplib
+      reads them. The Rust had allocated the stated Content-Length up front, before any check.
+    - `/v1/decide` refuses a heads-up solver the server lacks. Each new name had cached another engine, a copy of the
+      pack.
   - Fixed in both, found by the comparison: a JSON-RPC request whose `method` is not a string ended the C++ server
     over WebSocket and `kestreld mcp`. `value("method", "")` threw outside any try. Both now answer "invalid
     request".

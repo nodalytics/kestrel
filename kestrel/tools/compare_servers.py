@@ -89,6 +89,29 @@ def req(method, path, body=None, headers=None, host=None, ctype="application/jso
     return {"status": r.status, "headers": keep, "body": parse(b, r.getheader("Content-Type") or "")}
 
 
+def raw(head, body=b"", addr="127.0.0.1"):
+    """a hand-written request (Connection: close): the status and the body"""
+    s = socket.create_connection((addr, PORT), timeout=30)
+    s.sendall(head.replace("\n", "\r\n").encode() + body)
+    buf = b""
+    while True:
+        try:
+            d = s.recv(65536)
+        except OSError:
+            break
+        if not d:
+            break
+        buf += d
+    s.close()
+    first, _, rest = buf.partition(b"\r\n")
+    return {"status": first.decode()[9:12], "body": rest.partition(b"\r\n\r\n")[2].decode("utf-8", "replace")}
+
+
+def chunks(*parts):
+    """a chunked body of these pieces"""
+    return b"".join(b"%x\r\n%s\r\n" % (len(x), x) for x in parts) + b"0\r\n\r\n"
+
+
 def wait_table(tid, limit=900):
     t0 = time.time()
     while time.time() - t0 < limit:
@@ -257,6 +280,27 @@ def battery(bin_, side):
             "lan add connector", P("/v1/connectors", {"text": "x"}, addr=ip, host=H, headers={"X-Kestrel-Token": TOKEN})
         )
         step("lan host on loopback", G("/v1/health", host=H))
+
+    # request bodies: past 16 MB refused before reading, a refused request's body never read
+    H0 = f"Host: 127.0.0.1:{PORT}\nContent-Type: application/json\nConnection: close\n"
+    step("body huge", lambda: raw(f"POST /v1/icm HTTP/1.1\n{H0}Content-Length: 99999999999\n\n"))
+    step("body negative", lambda: raw(f"POST /v1/icm HTTP/1.1\n{H0}Content-Length: -1\n\n"))
+    step("body limit", lambda: raw(f"POST /v1/icm HTTP/1.1\n{H0}Content-Length: {(16 << 20) + 1}\n\n"))
+    step(
+        "body chunked",
+        lambda: raw(
+            f"POST /v1/icm HTTP/1.1\n{H0}Transfer-Encoding: chunked\n\n",
+            chunks(b'{"stack', b's": [2, 1], "payouts": [1]}'),
+        ),
+    )
+    step("body bad length", lambda: raw(f"POST /v1/icm HTTP/1.1\n{H0}Content-Length: abc\n\n"))
+    step(
+        "body refused host",
+        lambda: raw(
+            "POST /v1/icm HTTP/1.1\nHost: evil.example\nContent-Type: application/json\n"
+            "Connection: close\nContent-Length: 99999999999\n\n"
+        ),
+    )
 
     # ICM
     for name, b in [
@@ -612,6 +656,15 @@ def battery(bin_, side):
             )
         ),
     )
+
+    # ended tables: the newest 50 stay listed, older ones go when a table starts
+    def prune():
+        for _ in range(53):
+            r = req("POST", "/v1/practice", {"model": "nm51", "hands": 1, "pace_ms": 0, "players": 2})
+            wait_table(r["body"]["id"])
+        return [(s["id"], s["status"]) for s in req("GET", "/v1/sessions")["body"]["sessions"]]
+
+    step("prune", prune)
 
     # stopping a table, then the server
     step("stop start", P("/v1/practice", {"model": "nm51", "hands": 100000, "pace_ms": 50}))

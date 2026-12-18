@@ -36,6 +36,7 @@ use crate::core::random::std_sort;
 use crate::core::texassolver::TexasSolverConfig;
 
 pub const VERSION: &str = "0.5.8";
+const ENDED_KEPT: usize = 50;
 
 #[derive(Clone, Debug)]
 pub struct ServeOptions {
@@ -443,6 +444,34 @@ impl Hub {
     }
     fn table(&self, id: i32) -> Option<Arc<TableRun>> {
         lock(&self.m).tables.get(&id).cloned()
+    }
+    /// ended tables (finished, stopped, failed) stay listed for the app, the newest ENDED_KEPT; older ones are dropped
+    /// when a table starts, each joined outside the lock (its thread publishes its last event under it)
+    fn prune_ended(&self) {
+        let gone: Vec<Arc<TableRun>> = {
+            let mut g = lock(&self.m);
+            let ended: Vec<i32> = g
+                .tables
+                .iter()
+                .filter(|(_, t)| {
+                    matches!(
+                        lock(&t.st).status.as_str(),
+                        "finished" | "stopped" | "failed"
+                    )
+                })
+                .map(|(id, _)| *id)
+                .collect(); // ids ascend, so oldest first
+            let n = ended.len().saturating_sub(ENDED_KEPT);
+            ended[..n]
+                .iter()
+                .filter_map(|id| g.tables.remove(id))
+                .collect()
+        };
+        for t in gone {
+            if let Some(h) = lock(&t.th).take() {
+                let _ = h.join();
+            }
+        }
     }
 }
 
@@ -1110,20 +1139,6 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
         }
     }
     let tournaments = value_int(&body, "tournaments", 1)?.clamp(1, 10000);
-    let t = c.hub.add(|id| {
-        TableRun::new(
-            id,
-            "session",
-            spec.clone(),
-            &model,
-            &solver,
-            hands,
-            spec.players,
-            false,
-        )
-    });
-    c.hub.publish(json!({"type": "table", "table": t.id, "connector": name, "status": "starting", "model": model,
-                         "solver": solver, "players": t.players}));
     if !c.pack_problem.is_empty() {
         reply(res, json!({"error": c.pack_problem}), 400);
         return Ok(());
@@ -1145,6 +1160,22 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
             }
         }
     };
+    // everything that can refuse the request comes before the table exists: a refusal leaves no table behind
+    c.hub.prune_ended();
+    let t = c.hub.add(|id| {
+        TableRun::new(
+            id,
+            "session",
+            spec.clone(),
+            &model,
+            &solver,
+            hands,
+            spec.players,
+            false,
+        )
+    });
+    c.hub.publish(json!({"type": "table", "table": t.id, "connector": name, "status": "starting", "model": model,
+                         "solver": solver, "players": t.players}));
     let (ctx, t2) = (ctx.clone(), t.clone());
     let th = std::thread::spawn(move || table_thread(&ctx, &t2, engine, tournaments));
     *lock(&t.th) = Some(th);
@@ -1401,6 +1432,7 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
         name: "practice".into(),
         ..Default::default()
     };
+    c.hub.prune_ended();
     let t = c.hub.add(|id| {
         TableRun::new(
             id, "practice", spec, &model, "none", hands, pc.players, pc.human,
@@ -1787,9 +1819,22 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
         return Ok(());
     }
     let r = (|| -> Result<(Value, i32), String> {
-        let eng = c
-            .engines
-            .get(&c.o, "hu-blueprint", &value_str(&b, "solver", "none")?)?;
+        // a heads-up solver this server has: each name would cache its own engine (a copy of the pack)
+        let solver = value_str(&b, "solver", "none")?;
+        let known = solvers_json(&c.o)
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|x| {
+                x["name"] == solver.as_str() && x["available"] == true && x.get("players").is_none()
+            });
+        if !known {
+            return Ok((
+                json!({"error": format!("solver {solver} is not available")}),
+                400,
+            ));
+        }
+        let eng = c.engines.get(&c.o, "hu-blueprint", &solver)?;
         let g = Game {
             big: value_int(&b, "big", 100)? as i64,
             stack: value_int(&b, "stack", 20000)? as i64,

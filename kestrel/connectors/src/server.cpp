@@ -379,6 +379,7 @@ int serve(const ServeOptions& o) {
         pack_problem = "the heads-up data pack is not installed (looked in " + o.pack + ")";
     httplib::Server srv;
     g_srv = &srv;
+    srv.set_payload_max_length(16 << 20);  // a request body past 16 MB is refused (413) rather than held in memory
     // a handler that throws on malformed input (a JSON field of the wrong type, a number out of range) answers 400 with
     // the reason; anything else is still a 500
     srv.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
@@ -997,7 +998,13 @@ int serve(const ServeOptions& o) {
             }
         }
         try {
-            auto eng = engines.get(o, "hu-blueprint", b.value("solver", "none"));
+            // a heads-up solver this server has: each name would cache its own engine (a copy of the pack)
+            const std::string solver = b.value("solver", "none");
+            bool known = false;
+            for (auto& x : solvers_json(o))
+                if (x["name"] == solver && x["available"] == true && !x.contains("players")) known = true;
+            if (!known) return reply(res, {{"error", "solver " + solver + " is not available"}}, 400);
+            auto eng = engines.get(o, "hu-blueprint", solver);
             HUSpot sp;
             acpc::Game g{b.value("big", 100), b.value("stack", 20000)};
             if (!acpc::spot(b.value("action", ""), b.value("pos", 0), b.value("hole", std::vector<std::string>{}),
