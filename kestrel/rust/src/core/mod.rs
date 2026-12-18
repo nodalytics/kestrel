@@ -8,6 +8,7 @@
 pub mod buckets;
 pub mod headsup;
 pub mod icm;
+pub mod json_util;
 pub mod luck;
 pub mod models;
 pub mod net;

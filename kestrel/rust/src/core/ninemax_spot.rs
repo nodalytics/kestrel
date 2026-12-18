@@ -8,6 +8,8 @@ use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
+use super::json_util::{at, get_f64, get_str, items, type_name, value_bool, value_f64, value_int};
+
 use super::buckets::bucket_of;
 use super::headsup::card_from;
 use super::icm::{field_icm, FieldIcm};
@@ -113,47 +115,30 @@ pub struct NMAdvice {
     pub view: Value,
 }
 
-fn req<'a>(j: &'a Value, k: &str) -> Result<&'a Value, String> {
-    j.get(k).ok_or_else(|| format!("missing key '{k}'"))
-}
-fn num(j: &Value, k: &str) -> Result<f64, String> {
-    req(j, k)?
-        .as_f64()
-        .ok_or_else(|| format!("'{k}' is not a number"))
-}
-fn string(j: &Value, k: &str) -> Result<String, String> {
-    Ok(req(j, k)?
-        .as_str()
-        .ok_or_else(|| format!("'{k}' is not a string"))?
-        .to_string())
-}
-fn num_or(j: &Value, k: &str, d: f64) -> Result<f64, String> {
-    match j.get(k) {
-        None | Some(Value::Null) => Ok(d),
-        Some(v) => v.as_f64().ok_or_else(|| format!("'{k}' is not a number")),
+/// get<std::vector<T>>(): an array, each element read by `one`
+fn vec_of<T>(v: &Value, one: fn(&Value) -> Result<T, String>) -> Result<Vec<T>, String> {
+    match v {
+        Value::Array(a) => a.iter().map(one).collect(),
+        x => Err(format!(
+            "[json.exception.type_error.302] type must be array, but is {}",
+            type_name(x)
+        )),
     }
 }
-fn strings(v: &Value, k: &str) -> Result<Vec<String>, String> {
-    v.as_array()
-        .ok_or_else(|| format!("'{k}' is not a list"))?
-        .iter()
-        .map(|x| {
-            x.as_str()
-                .map(str::to_string)
-                .ok_or_else(|| format!("'{k}' holds a non-string"))
-        })
-        .collect()
+
+/// j.value(key, std::vector<T>{})
+fn value_vec<T>(
+    j: &Value,
+    k: &str,
+    one: fn(&Value) -> Result<T, String>,
+) -> Result<Vec<T>, String> {
+    match j.get(k) {
+        None => Ok(vec![]),
+        Some(v) => vec_of(v, one),
+    }
 }
-fn numbers(v: &Value, k: &str) -> Result<Vec<f64>, String> {
-    v.as_array()
-        .ok_or_else(|| format!("'{k}' is not a list"))?
-        .iter()
-        .map(|x| {
-            x.as_f64()
-                .ok_or_else(|| format!("'{k}' holds a non-number"))
-        })
-        .collect()
-}
+
+/// {player id: rate}: numbers only, clamped to 0..1
 fn rates(j: &Value, k: &str) -> BTreeMap<String, f64> {
     let mut m = BTreeMap::new();
     if let Some(o) = j.get(k).and_then(Value::as_object) {
@@ -167,66 +152,54 @@ fn rates(j: &Value, k: &str) -> BTreeMap<String, f64> {
 }
 
 impl NMSpot {
+    /// the spot from its JSON, read as the C++ reads it (nlohmann's checks and words)
     pub fn from_json(j: &Value) -> Result<NMSpot, String> {
         let mut s = NMSpot::default();
-        for p in req(j, "players")?
-            .as_array()
-            .ok_or("'players' is not a list")?
-        {
+        for p in items(at(j, "players")?) {
             s.players.push(NMPlayer {
-                id: string(p, "id")?,
-                stack: num(p, "stack")?,
-                bounty: num_or(p, "bounty", 0.0)?,
+                id: get_str(at(p, "id")?)?,
+                stack: get_f64(at(p, "stack")?)?,
+                bounty: value_f64(p, "bounty", 0.0)?,
             });
         }
-        s.button = string(j, "button")?;
-        s.me = string(j, "me")?;
-        s.sb = num(j, "sb")?;
-        s.bb = num(j, "bb")?;
-        s.ante = num_or(j, "ante", 0.0)?;
-        s.ante_each = j.get("ante_each").and_then(Value::as_bool).unwrap_or(false);
-        let h = strings(req(j, "hole")?, "hole")?;
+        s.button = get_str(at(j, "button")?)?;
+        s.me = get_str(at(j, "me")?)?;
+        s.sb = get_f64(at(j, "sb")?)?;
+        s.bb = get_f64(at(j, "bb")?)?;
+        s.ante = value_f64(j, "ante", 0.0)?;
+        s.ante_each = value_bool(j, "ante_each", false)?;
+        let h = vec_of(at(j, "hole")?, get_str)?;
         if h.len() != 2 {
             return Err("two hole cards".into());
         }
         s.hole = [h[0].clone(), h[1].clone()];
-        if let Some(b) = j.get("board") {
-            s.board = strings(b, "board")?;
-        }
-        if let Some(acts) = j.get("actions").and_then(Value::as_array) {
-            for a in acts {
+        s.board = value_vec(j, "board", get_str)?;
+        if let Some(acts) = j.get("actions") {
+            for a in items(acts) {
                 s.actions.push(NMAction {
-                    player: string(a, "player")?,
-                    street: num_or(a, "street", -1.0)? as i32,
-                    kind: string(a, "kind")?,
-                    to: num_or(a, "to", 0.0)?,
-                    add: num_or(a, "add", -1.0)?,
-                    left: num_or(a, "left", -1.0)?,
+                    player: get_str(at(a, "player")?)?,
+                    street: value_int(a, "street", -1)?,
+                    kind: get_str(at(a, "kind")?)?,
+                    to: value_f64(a, "to", 0.0)?,
+                    add: value_f64(a, "add", -1.0)?,
+                    left: value_f64(a, "left", -1.0)?,
                 });
             }
         }
-        if let Some(p) = j.get("payouts") {
-            s.payouts = numbers(p, "payouts")?;
-        }
-        s.players_left = num_or(j, "players_left", 0.0)? as i32;
-        if let Some(f) = j.get("field_stacks") {
-            s.field_stacks = numbers(f, "field_stacks")?;
-        }
-        s.average_stack = num_or(j, "average_stack", 0.0)?;
+        s.payouts = value_vec(j, "payouts", get_f64)?;
+        s.players_left = value_int(j, "players_left", 0)?;
+        s.field_stacks = value_vec(j, "field_stacks", get_f64)?;
+        s.average_stack = value_f64(j, "average_stack", 0.0)?;
         if let Some(o) = j.get("exploit").and_then(Value::as_object) {
+            // {player id: {fold, call, raise}}
             for (id, t) in o {
-                let c = |k: &str| {
-                    t.get(k)
-                        .and_then(Value::as_f64)
-                        .unwrap_or(1.0)
-                        .clamp(0.1, 10.0)
-                };
+                let c = |k: &str| value_f64(t, k, 1.0).map(|x| x.clamp(0.1, 10.0));
                 s.tilts.insert(
                     id.clone(),
                     OpponentTilt {
-                        fold: c("fold"),
-                        call: c("call"),
-                        raise: c("raise"),
+                        fold: c("fold")?,
+                        call: c("call")?,
+                        raise: c("raise")?,
                     },
                 );
             }

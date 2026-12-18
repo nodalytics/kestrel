@@ -112,10 +112,34 @@ database row and the saved book.
     slower than the C++).
   - Not covered: outages (the patient wrapper's waits) and TLS, which the test platforms don't serve.
 
-To do:
+- the server and its REST API (`server.rs`), and the gateway: WebSocket, TCP and MCP (`gateway.rs`), with
+  `serve_check` as `kestreld serve` and `kestreld mcp`.
+  - HTTP is our own small HTTP/1.1 server and client (`http.rs`), following cpp-httplib 0.18.3:
+    - its routing order (security check, files, routes, an empty 404);
+    - path and query decoding;
+    - the static files' rules (a folder without its slash redirects, no escape above the root);
+    - keep-alive (5 requests, 5 s).
 
-- the server and its REST API (`server.cpp`);
-- the gateway: WebSocket, TCP and MCP (`gateway.cpp`).
+    `tiny_http` was ruled out because its chunked writer holds 8 KB before sending, which would delay the live
+    events.
+  - Checked by `tools/compare_servers.py`. Each side is started in the same scratch folder, with the same token and
+    seeded platforms, and answers 259 requests:
+    - every route, with malformed input;
+    - the host, origin and token checks, from this computer, from the network and through a public name;
+    - the static files;
+    - sessions on two platforms, and practice tables (watched, a match, a human seat);
+    - the event stream;
+    - the WebSocket and TCP gateways, and MCP;
+    - the start-up lines, "already running", and stopping a table and the server.
+
+    All identical but one: the wording of a YAML syntax error.
+  - Fixed in both, found by the comparison: a JSON-RPC request whose `method` is not a string ended the C++ server
+    over WebSocket and `kestreld mcp`. `value("method", "")` threw outside any try. Both now answer "invalid
+    request".
+  - The 9-max spot parser (`NMSpot::from_json`) now reads as nlohmann does, with its errors. `json_util` moved to
+    `core` for it.
+  - `kestreld serve --salt` is new, for reproducing heads-up advice, as `play --salt` is for sessions.
+  - Heads-up engines are shared between tables behind a lock, one decision at a time, as the C++ shares them.
 
 ## 3. The programs (`tools/`, `app/`)
 
@@ -127,7 +151,12 @@ To do:
 
 ## 4. The tests
 
-To do: ctest's self-tests and checks, `server_check.sh`, and the test platforms in `testplatform/`.
+To do: ctest's self-tests and checks, and `server_check.sh`.
+
+The test platforms (`testplatform/*.py`) and the Python comparison tools stay in Python: they referee the C++ and
+the Rust, so they share no code with either, and the platforms run the game through pokerkit, an independent rules
+engine. With the folder move they go to `research/` (with the connector files' comments, `compare_sessions.sh` and
+CI updated in the same commit), so `kestrel/` holds only the Rust.
 
 ## 5. Deployment
 

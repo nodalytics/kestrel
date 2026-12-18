@@ -152,14 +152,8 @@ fn run() -> Result<(), String> {
     if plan.solver == "texassolver" {
         engine.set_texassolver(ts);
     }
-    let s = run_session(
-        &spec,
-        &plan,
-        &mut engine,
-        Some(&mut progress),
-        Some(stop),
-        None,
-    )?;
+    let engine = std::sync::Mutex::new(engine);
+    let s = run_session(&spec, &plan, &engine, Some(&mut progress), Some(stop), None)?;
     opponents.flush();
     println!("{}", s.to_json());
     Ok(())

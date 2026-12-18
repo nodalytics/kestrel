@@ -185,7 +185,7 @@ void start_websocket(int api_port, int ws_port, const std::atomic<bool>& quit) {
                 ws.send(rpc_error(nullptr, -32700, "parse error").dump());
                 return;
             }
-            if (req.is_object() && req.value("method", "") == "subscribe") {
+            if (req.is_object() && req.contains("method") && req["method"] == "subscribe") {  // not value(): it throws on a non-string method
                 for (auto& c : server.getClients())
                     if (c.get() == &ws) {
                         std::lock_guard<std::mutex> lk(mu);
@@ -300,6 +300,10 @@ int mcp_stdio(int api_port, const std::string& version) {
             continue;
         }
         if (!req.contains("id")) continue;  // notifications (initialized, cancelled): nothing to answer
+        if (req.contains("method") && !req["method"].is_string()) {  // value() would throw outside the try below
+            std::cout << rpc_error(req["id"], -32600, "invalid request").dump() << std::endl;
+            continue;
+        }
         std::string m = req.value("method", "");
         json id = req["id"];
         json result;

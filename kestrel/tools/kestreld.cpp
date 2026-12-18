@@ -59,7 +59,7 @@ int usage() {
                  "       kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...\n"
                  "                      [--web DIR] [--assets DIR] [--default-model nm51]\n"
                  "                      [--out DIR] [--resolve-iters N] [--resolve-floor on|off] [--search-samples N]\n"
-                 "                      [--db FILE|off]\n"
+                 "                      [--db FILE|off] [--salt S]\n"
                  "                      [--texassolver BIN --texassolver-resources DIR]\n"
                  "                      [--public-host NAME]... (served under that domain: token only) [--config DIR]\n"
                  "                      [--connector-edits local|token]  who may add and remove connectors from the app\n"
@@ -434,6 +434,7 @@ int main(int argc, char** argv) {
             else if (a == "--lan") o.lan = v == "on" || v == "1" || v == "true";
             else if (a == "--ws-port") o.ws_port = std::stoi(v);
             else if (a == "--default-model") o.nine_max_default = v;
+            else if (a == "--salt") o.salt = std::stoull(v);
             else if (a == "--tcp-port") o.tcp_port = std::stoi(v);
             else if (a == "--db") o.db = v == "off" ? "" : v;
             else if (a == "--public-host") o.public_hosts.push_back(v);

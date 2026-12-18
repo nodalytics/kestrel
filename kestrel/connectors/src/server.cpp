@@ -98,6 +98,7 @@ struct Engines {
         auto& e = by_key[model + "+" + solver];
         if (!e) {
             e = std::make_shared<HUBlueprint>(o.pack);
+            if (o.salt) e->set_salt(*o.salt);
             if (solver == "kestrel-river") e->set_resolve(o.resolve_iters), e->set_resolve_floor(o.resolve_floor);
             if (solver == "texassolver") e->set_texassolver(ts_config(o));
         }

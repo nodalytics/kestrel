@@ -173,3 +173,8 @@ jobs:
           uv venv -q -p 3.12 platform-py && uv pip install -q --python platform-py/bin/python pokerkit==0.7.7 websockets==14.1
           kestrel/tools/compare_sessions.sh "$PWD/build-full/kestreld" "$PWD/kestrel/rust/target/release/play_check" \
             "$PWD/platform-py/bin/python" "$PWD/sessions" "$PWD/research/models/ninemax" "$PWD/research/blueprint/pack"
+      - name: the REST server, gateways and MCP, kestreld serve (full build) against the Rust
+        run: |
+          platform-py/bin/python kestrel/tools/compare_servers.py --cpp "$PWD/build-full/kestreld" \
+            --rust "$PWD/kestrel/rust/target/release/serve_check" --out "$PWD/servers" \
+            --models "$PWD/research/models/ninemax" --pack "$PWD/research/blueprint/pack" --spots spots.json --hu hu.json

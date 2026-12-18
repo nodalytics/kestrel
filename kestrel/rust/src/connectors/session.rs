@@ -458,7 +458,7 @@ fn stopped(stop: &Option<Arc<AtomicBool>>) -> bool {
 pub fn run_session(
     spec: &ConnectorSpec,
     plan: &SessionPlan,
-    engine: &mut HUBlueprint,
+    engine: &std::sync::Mutex<HUBlueprint>,
     mut on_hand: Option<&mut dyn FnMut(&Value)>,
     stop: Option<Arc<AtomicBool>>,
     on_event: Option<OnEvent>,
@@ -572,7 +572,10 @@ pub fn run_session(
                 failed = true;
                 break;
             };
-            let ans = engine.decide(&spot, false, 0);
+            let ans = engine
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .decide(&spot, false, 0); // shared: one decision at a time
             let opts: Vec<Value> = ans
                 .options
                 .iter()

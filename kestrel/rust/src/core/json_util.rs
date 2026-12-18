@@ -1,4 +1,4 @@
-//! nlohmann::json's habits that the connectors rely on, so the Rust reads the same records the same way.
+//! nlohmann::json's habits that the core and the connectors rely on, so the Rust reads the same records the same way.
 
 use serde_json::Value;
 
