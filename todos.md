@@ -97,9 +97,8 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - Check each change the way the port is checked: field ICM's values against the old generator's, within the sampling
     error.
 
-- **A desktop app with Tauri.** The C++ Kestrel has a Qt desktop app (`kestrel/app/`); the Rust port drops it for
-  now: the web app, which `kestreld` opens in the browser on a double-click, is enough. Later, a Tauri window around
-  the same web app:
+- **A desktop app with Tauri.** The Rust Kestrel's desktop app is native egui (`kestrel/rust/app/`), a second UI
+  beside the web app. A Tauri window around the web app instead would be:
   - a native window and tray icon, with `kestreld` run in-process (Tauri is Rust) instead of as a child;
   - installers for Linux, macOS and Windows from the release workflow;
   - no second UI to keep in step: the window shows the web app as the browser does.

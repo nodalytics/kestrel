@@ -2,7 +2,7 @@
 name = "kestrel"
 version = "0.1.0"
 edition = "2021"
-description = "Kestrel, the poker advisor and bot, in Rust (the port of the C++ Kestrel; PORTING.md)"
+description = "Kestrel, the poker advisor and bot"
 license = "MIT"
 publish = false
 
@@ -16,6 +16,10 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 yaml-rust2 = { version = "0.13.2", default-features = false }
+
+# the desktop app (app/): its own crate, so kestreld and the library never pull in a GUI toolkit
+[workspace]
+members = [".", "app"]
 
 [profile.release]
 # the C++ is built at -O2/-O3 for the baseline CPU; no target-cpu here either, so the comparison is like for like

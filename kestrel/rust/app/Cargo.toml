@@ -1,0 +1,33 @@
+[package]
+name = "kestrel-app"
+version = "0.1.0"
+edition = "2021"
+description = "Kestrel's desktop app (egui), a client of kestreld's local API"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "kestrel-app"
+path = "src/main.rs"
+
+[dependencies]
+kestrel = { path = ".." }
+# glow (OpenGL): small, and it runs on Mesa's software renderer (a headless lab, Xvfb) as well as on a GPU
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "glow",
+    "persistence",
+    "wayland",
+    "x11",
+] }
+egui_extras = { version = "0.38.1", default-features = false }
+# native file dialogs (the XDG portal on Linux: no GTK to link)
+rfd = "0.18.0"
+# a folder or the web app in the system's file manager or browser
+open = "5.4.5"
+serde_json = "1"
+
+[features]
+# EFRAME_SCREENSHOT_TO=FILE.png: save the first frame and quit (the screenshots the port is checked with)
+screenshot = ["eframe/__screenshot"]

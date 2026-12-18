@@ -188,8 +188,14 @@ To do:
     `--run blueprint/pack` 77 of 121 decisions differ from `vectors_headsup_resolve.json`; with the run the vectors
     name (`--run blueprint/run2 --abs blueprint/pack`) 50 of 121, by up to 0.45. The vectors or the check's set-up
     are stale; to settle before the release checklist relies on it again;
-- the desktop app (Qt): not ported. The web app, opened by `kestreld` in the browser, is enough for now; a Tauri
-  window around it is a later option (todos.md).
+- the desktop app: `app/` (its own crate in the workspace, `kestrel-app`), with egui (eframe) in place of Qt, screen
+  by screen as `kestrel/app/`: the header, Tables (list, drawn table, hand log, decision bars, the grid, your move at a
+  practice seat, new table and practice dialogs), Review, Spot study, Trainer, Opponents, Models, Connectors, Settings
+  and Log, the same keys (1-9, g, n, t) and both themes. It talks to `kestreld` over the same REST routes and event
+  stream, and starts `kestreld start` when none runs. Checked by running it in Xvfb against the Rust `kestreld` on a
+  private port with a practice table, and capturing every tab: live tables, a spot asked, a trainer move answered and
+  a session log reviewed all drew. egui's fonts have no card-suit or icon symbols, so the suits, the status dot, the
+  theme button and the message-box badges are painted.
 
 ## 4. The tests
 

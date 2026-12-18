@@ -40,6 +40,9 @@ jobs:
           cargo build --release
           cargo clippy --release --all-targets -- -D warnings
           cargo test --release
+          # the desktop app (egui): built and linted, not run
+          cargo build --release -p kestrel-app
+          cargo clippy --release -p kestrel-app --all-targets -- -D warnings
       - name: binary sizes (the same job in each language, stripped)
         run: |
           strip -o cpp-core.bin build/kestrel_core_dump && strip -o rust-core.bin kestrel/rust/target/release/core_check
