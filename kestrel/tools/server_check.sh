@@ -49,6 +49,17 @@ expect 400 'POST /v1/sessions {"connector":"x","hands":"lots"}' "${J[@]}" -d '{"
 expect 400 'POST /v1/sessions {"connector":"x","model":7}' "${J[@]}" -d '{"connector":"x","model":7}' "$B/v1/sessions"
 expect 400 'POST /v1/practice {"model":[]}' "${J[@]}" -d '{"model":[]}' "$B/v1/practice"
 expect 400 'POST /v1/decide {"game":5}' "${J[@]}" -d '{"game":5}' "$B/v1/decide"
+head -c $((17 << 20)) /dev/zero > "$T/big"  # past the 16 MB cap: refused, not held in memory
+expect 413 "POST /v1/decide, a 17 MB body" "${J[@]}" --data-binary @"$T/big" "$B/v1/decide"
+# MCP: a method that is not a string is an invalid request, answered; it used to throw and end kestreld mcp
+mcp=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":5}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' |
+    timeout 10 "$KD" mcp --port "$PORT" 2> /dev/null)
+if echo "$mcp" | grep -q '"code":-32600' && echo "$mcp" | grep -q '"id":2'; then
+    echo "  ok   mcp: a non-string method is an invalid request, and the next request is answered"
+else
+    echo "  FAIL mcp: $(echo "$mcp" | head -c 200)"
+    fails=$((fails + 1))
+fi
 # a session refused after its checks (here: no data pack) must leave no table behind
 expect 400 'POST /v1/sessions {"connector":"slumbot"}, no data pack' "${J[@]}" -d '{"connector":"slumbot"}' "$B/v1/sessions"
 if grep -q 'data pack' "$T/body" && curl -s "$B/v1/sessions" | grep -q '"sessions":\[\]'; then

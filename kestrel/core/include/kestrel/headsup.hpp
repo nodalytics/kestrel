@@ -59,6 +59,8 @@ class HUBlueprint {
     bool resolve_floor() const { return resolve_floor_; }
     // TexasSolver on the turn and river, from both players' blueprint ranges (as the Python bot's resolve())
     void set_texassolver(const TexasSolverConfig& c) { ts_ = c, use_ts_ = true; }
+    // the off-tree mappings' salt (random per engine); fixed only to compare runs
+    void set_salt(uint64_t s) { salt_ = s; }
     HUAnswer decide(const HUSpot& spot, bool deterministic = false, int64_t round_to = 0);
     int bucket(const std::array<int, 2>& hole, const std::vector<int>& board) const;
 

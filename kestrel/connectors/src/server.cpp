@@ -98,6 +98,7 @@ struct Engines {
         auto& e = by_key[model + "+" + solver];
         if (!e) {
             e = std::make_shared<HUBlueprint>(o.pack);
+            if (o.salt) e->set_salt(*o.salt);
             if (solver == "kestrel-river") e->set_resolve(o.resolve_iters), e->set_resolve_floor(o.resolve_floor);
             if (solver == "texassolver") e->set_texassolver(ts_config(o));
         }
@@ -378,6 +379,7 @@ int serve(const ServeOptions& o) {
         pack_problem = "the heads-up data pack is not installed (looked in " + o.pack + ")";
     httplib::Server srv;
     g_srv = &srv;
+    srv.set_payload_max_length(16 << 20);  // a request body past 16 MB is refused (413) rather than held in memory
     // a handler that throws on malformed input (a JSON field of the wrong type, a number out of range) answers 400 with
     // the reason; anything else is still a 500
     srv.set_exception_handler([](const httplib::Request&, httplib::Response& res, std::exception_ptr ep) {
@@ -996,7 +998,13 @@ int serve(const ServeOptions& o) {
             }
         }
         try {
-            auto eng = engines.get(o, "hu-blueprint", b.value("solver", "none"));
+            // a heads-up solver this server has: each name would cache its own engine (a copy of the pack)
+            const std::string solver = b.value("solver", "none");
+            bool known = false;
+            for (auto& x : solvers_json(o))
+                if (x["name"] == solver && x["available"] == true && !x.contains("players")) known = true;
+            if (!known) return reply(res, {{"error", "solver " + solver + " is not available"}}, 400);
+            auto eng = engines.get(o, "hu-blueprint", solver);
             HUSpot sp;
             acpc::Game g{b.value("big", 100), b.value("stack", 20000)};
             if (!acpc::spot(b.value("action", ""), b.value("pos", 0), b.value("hole", std::vector<std::string>{}),
@@ -1155,6 +1163,7 @@ int serve(const ServeOptions& o) {
     {  // one Kestrel per port: if it is already running, open it instead
         httplib::Client c("127.0.0.1", o.port);
         c.set_connection_timeout(1);
+        c.set_read_timeout(5);  // another program on the port may never answer (httplib waits 300 s by default)
         auto r = c.Get("/v1/health");
         if (r && r->status == 200 && r->body.find("\"version\"") != std::string::npos) {
             std::printf("kestreld is already running: %s\n", url.c_str());
