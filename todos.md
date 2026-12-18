@@ -97,6 +97,13 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - Check each change the way the port is checked: field ICM's values against the old generator's, within the sampling
     error.
 
+- **A desktop app with Tauri.** The C++ Kestrel has a Qt desktop app (`kestrel/app/`); the Rust port drops it for
+  now: the web app, which `kestreld` opens in the browser on a double-click, is enough. Later, a Tauri window around
+  the same web app:
+  - a native window and tray icon, with `kestreld` run in-process (Tauri is Rust) instead of as a child;
+  - installers for Linux, macOS and Windows from the release workflow;
+  - no second UI to keep in step: the window shows the web app as the browser does.
+
 - **Kestrels that talk to each other (peer to peer).** Today each Kestrel serves its own clients (the web app,
   scripts, MCP), but no Kestrel knows about another. Model the network on Bitcoin mining: peers with no central server,
   sharing work that is cheap to check.

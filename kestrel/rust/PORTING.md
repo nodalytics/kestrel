@@ -188,7 +188,8 @@ To do:
     `--run blueprint/pack` 77 of 121 decisions differ from `vectors_headsup_resolve.json`; with the run the vectors
     name (`--run blueprint/run2 --abs blueprint/pack`) 50 of 121, by up to 0.45. The vectors or the check's set-up
     are stale; to settle before the release checklist relies on it again;
-- the desktop app (Qt). Its replacement is still to decide: Tauri, or the web app alone.
+- the desktop app (Qt): not ported. The web app, opened by `kestreld` in the browser, is enough for now; a Tauri
+  window around it is a later option (todos.md).
 
 ## 4. The tests
 
