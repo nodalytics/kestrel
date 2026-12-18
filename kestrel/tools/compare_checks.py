@@ -75,13 +75,15 @@ CASES = {
     "resolve_check usage": ["kestrel_resolve_check", "--run", PACK],
 }
 
-# what differs by run: times, and the threads a pool was given
+# what differs by run: times, the threads a pool was given, and counts drawn from the OS's randomness
 MASKS = [
     (re.compile(r"\[\d+\.\ds\]"), "[T]"),
     (re.compile(r"; \d+ ms$"), "; T ms"),
     (re.compile(r"mean \d+\.\d+ s per decision"), "mean T s per decision"),
     (re.compile(r'"ms_per_search": [\d.]+'), '"ms_per_search": T'),
     (re.compile(r'"threads": \d+'), '"threads": N'),
+    # hu_check: each engine salts its off-tree mapping from the OS, so how many sizes reach two nodes varies per run
+    (re.compile(r"\(\d+ bet sizes reach two or more nodes\)"), "(N bet sizes reach two or more nodes)"),
 ]
 
 
