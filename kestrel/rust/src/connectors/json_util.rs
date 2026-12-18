@@ -150,3 +150,127 @@ pub fn size(j: &Value) -> usize {
 pub fn parse(text: &str) -> Option<Value> {
     serde_json::from_str(text).ok()
 }
+
+/// a JSON pointer's tokens, as nlohmann's json_pointer parses one (its errors when it would throw)
+pub fn pointer_tokens(p: &str) -> Result<Vec<String>, String> {
+    if p.is_empty() {
+        return Ok(vec![]);
+    }
+    if !p.starts_with('/') {
+        return Err(format!(
+            "[json.exception.parse_error.107] parse error at byte 1: JSON pointer must be empty or begin with '/' - was: '{p}'"
+        ));
+    }
+    let mut out = vec![];
+    for tok in p[1..].split('/') {
+        let b = tok.as_bytes();
+        for (i, &c) in b.iter().enumerate() {
+            if c == b'~' && !matches!(b.get(i + 1), Some(b'0') | Some(b'1')) {
+                return Err("[json.exception.parse_error.108] parse error: escape character '~' must be followed with '0' or '1'".into());
+            }
+        }
+        out.push(tok.replace("~1", "/").replace("~0", "~"));
+    }
+    Ok(out)
+}
+
+/// j.contains(ptr) ? &j[ptr] : None, with the pointer's syntax errors
+pub fn ptr<'a>(j: &'a Value, p: &str) -> Result<Option<&'a Value>, String> {
+    let toks = pointer_tokens(p)?;
+    let mut cur = j;
+    for t in &toks {
+        cur = match cur {
+            Value::Object(o) => match o.get(t) {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+            Value::Array(a) => {
+                let ok = !t.is_empty()
+                    && t.bytes().all(|c| c.is_ascii_digit())
+                    && (t == "0" || !t.starts_with('0'));
+                match ok
+                    .then(|| t.parse::<usize>().ok())
+                    .flatten()
+                    .and_then(|i| a.get(i))
+                {
+                    Some(v) => v,
+                    None => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        };
+    }
+    Ok(Some(cur))
+}
+
+/// nlohmann's ==: numbers by value whatever their kind (1 == 1.0)
+pub fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            if x.is_f64() || y.is_f64() {
+                x.as_f64() == y.as_f64()
+            } else {
+                x == y
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| json_eq(v, w)))
+        }
+        _ => a == b,
+    }
+}
+
+/// a value as an id: a string as itself, null as "", anything else as its JSON
+pub fn id_of(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        x => x.to_string(),
+    }
+}
+
+/// nlohmann's dump(1): one space per level
+pub fn dump_indent1(j: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(
+        &mut out,
+        serde_json::ser::PrettyFormatter::with_indent(b" "),
+    );
+    serde::Serialize::serialize(j, &mut ser).expect("a json value serialises");
+    out
+}
+
+/// j.value(key, default) for a boolean
+pub fn value_bool(j: &Value, key: &str, default: bool) -> Result<bool, String> {
+    match value_of(j, key)? {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(x) => Err(format!(
+            "[json.exception.type_error.302] type must be boolean, but is {}",
+            type_name(x)
+        )),
+    }
+}
+
+/// j[key] = v, refused (as nlohmann throws) when j is neither an object nor null; serde would panic
+pub fn set_key(j: &mut Value, key: &str, v: Value) -> Result<(), String> {
+    match j {
+        Value::Null => {
+            *j = Value::Object(Default::default());
+            set_key(j, key, v)
+        }
+        Value::Object(o) => {
+            o.insert(key.to_string(), v);
+            Ok(())
+        }
+        x => Err(format!(
+            "[json.exception.type_error.305] cannot use operator[] with a string argument with {}",
+            type_name(x)
+        )),
+    }
+}

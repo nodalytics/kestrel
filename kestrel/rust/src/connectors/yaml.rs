@@ -192,3 +192,29 @@ pub fn from_yaml(text: &str) -> Result<Value, String> {
     p.load(&mut b, false).map_err(|e| format!("yaml: {e}"))?;
     Ok(b.doc.unwrap_or(Value::Null))
 }
+
+/// std::stod(s): the number at the start of s (after spaces), the rest ignored; None where stod throws (no number,
+/// or out of range)
+pub fn stod(s: &str) -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let cs = std::ffi::CString::new(s).ok()?;
+        let mut end = std::ptr::null_mut();
+        // SAFETY: as in whole_d
+        let (v, e) = unsafe {
+            *c::__errno_location() = 0;
+            let v = c::strtod(cs.as_ptr(), &mut end);
+            (v, *c::__errno_location())
+        };
+        let used = end as usize - cs.as_ptr() as usize;
+        (used > 0 && e != ERANGE).then_some(v)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let t = s.trim_start();
+        let n = (1..=t.len())
+            .rev()
+            .find(|&k| t.is_char_boundary(k) && t[..k].parse::<f64>().is_ok())?;
+        t[..n].parse().ok()
+    }
+}

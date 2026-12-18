@@ -160,10 +160,16 @@ jobs:
         run: |
           sudo apt-get install -y -q libssl-dev > /dev/null
           cmake -S kestrel -B build-full -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_QT=OFF > /dev/null
-          cmake --build build-full --target kestrel_connector_dump -j 4
+          cmake --build build-full --target kestrel_connector_dump kestreld -j 4
           python3 kestrel/tools/connector_cases.py kestrel/connectors cf-cases
           mkdir -p cf-cpp cf-rust
           export KESTREL_T=tv
           build-full/kestrel_connector_dump --cases cf-cases --dir "$PWD/cf-cpp" --dump cf-cpp.json
           kestrel/rust/target/release/connector_check --cases cf-cases --dir "$PWD/cf-rust" --dump cf-rust.json
           python3 kestrel/tools/compare_connector_files.py cf-cpp.json cf-rust.json "$PWD/cf-cpp" "$PWD/cf-rust"
+      - uses: astral-sh/setup-uv@v5
+      - name: sessions on the test platforms, kestreld play (full build) against the Rust
+        run: |
+          uv venv -q -p 3.12 platform-py && uv pip install -q --python platform-py/bin/python pokerkit==0.7.7 websockets==14.1
+          kestrel/tools/compare_sessions.sh "$PWD/build-full/kestreld" "$PWD/kestrel/rust/target/release/play_check" \
+            "$PWD/platform-py/bin/python" "$PWD/sessions" "$PWD/research/models/ninemax" "$PWD/research/blueprint/pack"

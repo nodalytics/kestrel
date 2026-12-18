@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Map, Value};
 
+use super::json_util::dump_indent1;
 use super::profile::{
     population_prior, profile_counts, profile_json, profile_rates, profile_vector, RatePrior,
     PROFILE_DIM, RECENT_DECAY,
@@ -517,15 +518,4 @@ impl OpponentBook {
                 .collect(),
         )
     }
-}
-
-/// nlohmann's dump(1): one space per level
-fn dump_indent1(j: &Value) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(
-        &mut out,
-        serde_json::ser::PrettyFormatter::with_indent(b" "),
-    );
-    serde::Serialize::serialize(j, &mut ser).expect("a json value serialises");
-    out
 }

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <vector>
 #include <string>
 
@@ -49,7 +50,7 @@ int usage() {
                  "       kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]\n"
                  "                     [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]\n"
                  "                     (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)\n"
-                 "                     [--texassolver BIN --texassolver-resources DIR] [--seed S] [--max-errors E]\n"
+                 "                     [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]\n"
                  "                     table connectors (codec structured): --model <9-max model folder> [--tournaments N]\n"
                  "                     [--solver none|search|search-robust|search-exploit] [--search-samples 1024]\n"
                  "                     [--db FILE|off]   (every hand also goes into kestrel.db)\n"
@@ -480,12 +481,14 @@ int main(int argc, char** argv) {
         std::string db_path = (data_dir() / "kestrel.db").string();
         TexasSolverConfig ts;
         bool resolve_floor = true;
+        std::optional<uint64_t> salt;  // the off-tree mappings' salt: random unless fixed (to reproduce a session)
         for (int k = 3; k + 1 < argc; k += 2) {
             std::string a = argv[k], v = argv[k + 1];
             if (a == "--hands") plan.hands = std::stoi(v);
             else if (a == "--out") plan.out_dir = v;
             else if (a == "--pack") pack = v;
             else if (a == "--seed") plan.seed = std::stoull(v);
+            else if (a == "--salt") salt = std::stoull(v);
             else if (a == "--max-errors") plan.max_errors = std::stoi(v);
             else if (a == "--model") plan.model = v;
             else if (a == "--tournaments") plan.tournaments = std::stoi(v);
@@ -546,6 +549,7 @@ int main(int argc, char** argv) {
         if (plan.solver != "none" && plan.solver != "kestrel-river" && plan.solver != "texassolver")
             throw std::runtime_error("solver " + plan.solver + " is not available");
         HUBlueprint engine(pack);
+        if (salt) engine.set_salt(*salt);
         if (plan.solver == "kestrel-river") engine.set_resolve(iters), engine.set_resolve_floor(resolve_floor);
         if (plan.solver == "texassolver") engine.set_texassolver(ts);
         auto s = run_session(spec, plan, engine, progress, &g_stop);

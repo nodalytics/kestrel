@@ -97,13 +97,24 @@ database row and the saved book.
     scalars, JSON forms. Every spec, error, render and install step is identical
     (`tools/compare_connector_files.py`), except the wording of the 3 syntax errors: each parser rejects the same
     files in its own words.
-  - The transports are still to do.
+
+- the transports (`connector.rs`: HTTP through ureq, a WebSocket through tungstenite, the patient wrapper) and
+  sessions (`session.cpp`, `session.rs`), with `play_check` as `kestreld play`.
+  - Checked end to end by `tools/compare_sessions.sh`. Each case plays a freshly started, seeded test platform once
+    with `kestreld play` and once with `play_check`. `tools/compare_sessions.py` then compares hands.jsonl,
+    summary.json, opponents.json, refused.jsonl, replay_errors.jsonl and every database row.
+  - The cases: the 9-max, multi-table and both WebSocket platforms; heads-up on `tools/acpc_platform.py` (a seeded
+    server with Slumbot's API), with and without the river re-solve; and the refusal paths (fallbacks, errors, the
+    errors-in-a-row stop) through `tools/refusing_platform.py`. All identical.
+  - Heads-up needs `--salt`: the engine maps an off-tree bet with a draw salted from the OS, so two C++ runs
+    differ without it. `kestreld play --salt` is new, for reproducing a session.
+  - The WebSocket worker reads with a 5 ms timeout: a sent move waits for the read to end (100 ms made a session 9x
+    slower than the C++).
+  - Not covered: outages (the patient wrapper's waits) and TLS, which the test platforms don't serve.
 
 To do:
 
-- the transports: HTTP, a WebSocket, the patient wrapper (`connector.cpp`);
 - the server and its REST API (`server.cpp`);
-- sessions (`session.cpp`);
 - the gateway: WebSocket, TCP and MCP (`gateway.cpp`).
 
 ## 3. The programs (`tools/`, `app/`)

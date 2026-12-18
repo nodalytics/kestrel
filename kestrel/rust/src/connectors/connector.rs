@@ -367,3 +367,604 @@ pub fn spec_json(c: &ConnectorSpec) -> Value {
     json!({"name": c.name, "codec": c.codec, "path": c.path, "raw": c.raw, "variant": c.variant, "players": c.players,
            "big": c.big, "stack": c.stack, "env": c.env, "hosts": c.hosts})
 }
+
+// ---- transports ----
+
+/// a call that failed: Transport when the platform could not be reached (or kept answering 5xx) after the transport's
+/// own retries, which the patient wrapper waits out; Other for anything else (a template, a refusal, bad JSON)
+#[derive(Debug, Clone)]
+pub enum CallError {
+    Transport(String),
+    Other(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Transport(s) | CallError::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+impl From<String> for CallError {
+    fn from(s: String) -> Self {
+        CallError::Other(s)
+    }
+}
+
+pub trait Transport: Send {
+    /// request and response (HTTP)
+    fn call(&mut self, route: &Value, vars: &Vars) -> Result<Value, CallError>;
+    /// a stream of messages (WebSocket): the platform pushes, Kestrel sends a route's message template
+    fn streaming(&self) -> bool {
+        false
+    }
+    fn send(&mut self, _route: &Value, _vars: &Vars) -> Result<(), CallError> {
+        Ok(())
+    }
+    /// the next message, None if none came in time
+    fn next(&mut self, _timeout_ms: u64) -> Option<Value> {
+        None
+    }
+}
+
+/// httplib's encode_query_param: everything but letters, digits and -_.!~*'() as %XX
+fn encode_query_param(v: &str) -> String {
+    let mut out = String::new();
+    for b in v.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) {
+            out.push(b as char);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// httplib's encode_url, which the client applies to the whole path and query
+fn encode_url(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b' ' => out += "%20",
+            b'+' => out += "%2B",
+            b'\r' => out += "%0D",
+            b'\n' => out += "%0A",
+            b'\'' => out += "%27",
+            b',' => out += "%2C",
+            b';' => out += "%3B",
+            0 => break,
+            c if c >= 0x80 => out += &format!("%{c:02X}"),
+            c => out.push(c as char),
+        }
+    }
+    out
+}
+
+/// a whitespace-free check, as std::string::find_first_not_of(" \t\r\n") == npos
+fn blank(s: &str) -> bool {
+    s.bytes().all(|b| b" \t\r\n".contains(&b))
+}
+
+pub struct HttpTransport {
+    origin: String,
+    prefix: String,
+    tries: i32,
+    backoff: f64,
+    gap: std::time::Duration,
+    headers: Value,
+    content_type: String,
+    next: Option<std::time::Instant>,
+    agent: ureq::Agent,
+}
+
+impl HttpTransport {
+    pub fn new(tr: &Value) -> Result<HttpTransport, String> {
+        use super::json_util::{at, get_str, value_f64};
+        let base = get_str(at(tr, "base_url")?)?;
+        let Some(p) = base.find("://") else {
+            return Err(format!("transport.base_url needs a scheme: {base}"));
+        };
+        let q = base[p + 3..].find('/').map(|i| i + p + 3);
+        let origin = q.map_or(base.clone(), |q| base[..q].to_string());
+        let mut prefix = q.map_or("/".to_string(), |q| base[q..].to_string());
+        if !prefix.ends_with('/') {
+            prefix.push('/');
+        }
+        let retry = tr.get("retry");
+        let tries = match retry {
+            Some(r) => value_int(r, "tries", 6)?,
+            None => 6,
+        };
+        let backoff = match retry {
+            Some(r) => value_f64(r, "backoff_s", 2.0)?,
+            None => 2.0,
+        };
+        let rate = value_f64(tr, "rate_limit_per_s", 2.0)?;
+        let gap = std::time::Duration::from_millis(if rate > 0.0 {
+            (1000.0 / rate) as i32 as u64
+        } else {
+            0
+        });
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_body(Some(std::time::Duration::from_secs(30)))
+            .build()
+            .new_agent();
+        Ok(HttpTransport {
+            origin,
+            prefix,
+            tries,
+            backoff,
+            gap,
+            headers: tr.get("headers").cloned().unwrap_or(Value::Null),
+            content_type: value_str(tr, "content_type", "application/json")?,
+            next: None,
+            agent,
+        })
+    }
+
+    fn once(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: &str,
+        ctype: &str,
+    ) -> Result<(u16, String), String> {
+        let full = format!("{}{}", self.origin, encode_url(url));
+        macro_rules! with_headers {
+            ($b:expr) => {{
+                let mut b = $b;
+                for (k, v) in headers {
+                    b = b.header(k.as_str(), v.as_str());
+                }
+                b
+            }};
+        }
+        let res = match method {
+            "GET" => with_headers!(self.agent.get(&full)).call(),
+            m => {
+                let b = match m {
+                    "DELETE" => with_headers!(self.agent.delete(&full)).force_send_body(),
+                    "PUT" => with_headers!(self.agent.put(&full)),
+                    "PATCH" => with_headers!(self.agent.patch(&full)),
+                    _ => with_headers!(self.agent.post(&full)),
+                };
+                b.header("Content-Type", ctype).send(body)
+            }
+        };
+        match res {
+            Ok(mut r) => {
+                let status = r.status().as_u16();
+                let text = r
+                    .body_mut()
+                    .with_config()
+                    .limit(64 << 20)
+                    .read_to_string()
+                    .unwrap_or_default();
+                Ok((status, text))
+            }
+            Err(e) => Err(match e {
+                ureq::Error::Timeout(_) => "Read timeout".to_string(),
+                ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+                    "Could not establish connection".into()
+                }
+                e => e.to_string(),
+            }),
+        }
+    }
+}
+
+impl Transport for HttpTransport {
+    fn call(&mut self, route_in: &Value, vars: &Vars) -> Result<Value, CallError> {
+        use super::json_util::{at, get_str};
+        let mut route = route_in.clone();
+        if let Some(req) = route_in.get("request") {
+            for (k, v) in pairs(req) {
+                route[k.as_str()] = v.clone();
+            }
+        }
+        let mut path = get_str(&render(at(&route, "path")?, vars)?)?;
+        if !path.starts_with('/') {
+            path = format!("{}{}", self.prefix, path);
+        }
+        let method = value_str(&route, "method", "POST")?;
+        let body = match route.get("body") {
+            Some(b) => render(b, vars)?.to_string(),
+            None => String::new(),
+        };
+        let mut headers: Vec<(String, String)> = vec![];
+        let mut add = |src: &Value| -> Result<(), String> {
+            if !src.is_object() {
+                return Ok(());
+            }
+            for (k, v) in pairs(&render(src, vars)?) {
+                headers.push((k, get_str(v)?));
+            }
+            Ok(())
+        };
+        add(&self.headers.clone())?;
+        if let Some(h) = route.get("headers") {
+            add(h)?;
+        }
+        let mut query: Vec<(String, String)> = vec![];
+        if let Some(q) = route.get("query") {
+            for (k, v) in pairs(&render(q, vars)?) {
+                query.push((k, v.as_str().map_or_else(|| v.to_string(), String::from)));
+            }
+        }
+        let ctype = value_str(&route, "content_type", &self.content_type)?;
+        let url = if query.is_empty() {
+            path.clone()
+        } else {
+            // httplib's append_query_params: '&' when the path already has a query, keys as given, values encoded
+            let delim = match path.find('?') {
+                Some(i) if i > 0 => '&',
+                _ => '?',
+            };
+            let q: Vec<String> = query
+                .iter()
+                .map(|(k, v)| format!("{k}={}", encode_query_param(v)))
+                .collect();
+            format!("{path}{delim}{}", q.join("&"))
+        };
+        let mut err = String::new();
+        let mut wait = self.backoff;
+        for _ in 0..self.tries {
+            if let Some(t) = self.next {
+                let now = std::time::Instant::now();
+                if now < t {
+                    std::thread::sleep(t - now);
+                }
+            }
+            self.next = Some(std::time::Instant::now() + self.gap);
+            match self.once(&method, &url, &headers, &body, &ctype) {
+                Ok((status, text)) if status < 500 => {
+                    if blank(&text) {
+                        return Ok(json!({})); // 204: nothing yet
+                    }
+                    match serde_json::from_str::<Value>(&text) {
+                        Ok(v) => return Ok(v),
+                        Err(_) => {
+                            let cut = &text.as_bytes()[..text.len().min(200)];
+                            err = format!(
+                                "not JSON (HTTP {status}): {}",
+                                String::from_utf8_lossy(cut)
+                            );
+                        }
+                    }
+                }
+                Ok((status, _)) => err = format!("HTTP {status}"),
+                Err(e) => err = e,
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(wait.max(0.0)));
+            wait *= 2.0;
+        }
+        Err(CallError::Transport(format!(
+            "{}{} failed: {err}",
+            self.origin, path
+        )))
+    }
+}
+
+type Queue = std::sync::Arc<(
+    std::sync::Mutex<std::collections::VecDeque<Value>>,
+    std::sync::Condvar,
+)>;
+
+/// a WebSocket: messages in a queue as they arrive; reconnects on its own, no faster than reconnect_s
+pub struct WsTransport {
+    queue: Queue,
+    out: std::sync::mpsc::Sender<String>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    gap: std::time::Duration,
+    next: Option<std::time::Instant>,
+}
+
+fn push(q: &Queue, ev: Value) {
+    let (m, cv) = &**q;
+    let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+    g.push_back(ev);
+    if g.len() > 10000 {
+        g.pop_front();
+    }
+    cv.notify_one();
+}
+
+impl WsTransport {
+    pub fn new(tr: &Value) -> Result<WsTransport, String> {
+        use super::json_util::{at, get_str, value_f64};
+        let url = get_str(at(tr, "websocket")?)?;
+        let headers = tr.get("headers").cloned().unwrap_or(Value::Null);
+        let rate = value_f64(tr, "rate_limit_per_s", 10.0)?;
+        let gap = std::time::Duration::from_millis(if rate > 0.0 {
+            (1000.0 / rate) as i32 as u64
+        } else {
+            0
+        });
+        let mut extra: Vec<(String, String)> = vec![];
+        for (k, v) in pairs(&render(&headers, &Vars::new())?) {
+            extra.push((k, get_str(v)?));
+        }
+        let back = (value_f64(tr, "reconnect_s", 6.0)? * 1000.0) as i32 as u64;
+        let max_back = back.max(60000);
+        let queue: Queue = Default::default();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (q, st) = (queue.clone(), stop.clone());
+        let worker =
+            std::thread::spawn(move || ws_loop(&url, &extra, back, max_back, &q, &rx, &st));
+        Ok(WsTransport {
+            queue,
+            out: tx,
+            stop,
+            worker: Some(worker),
+            gap,
+            next: None,
+        })
+    }
+}
+
+/// the socket's life: connect, read and write until it closes, wait, connect again; until stop
+fn ws_loop(
+    url: &str,
+    extra: &[(String, String)],
+    back: u64,
+    max_back: u64,
+    q: &Queue,
+    rx: &std::sync::mpsc::Receiver<String>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use tungstenite::client::IntoClientRequest;
+    use tungstenite::stream::MaybeTlsStream;
+    use tungstenite::Message;
+    let mut wait = back;
+    while !stop.load(Relaxed) {
+        let req = url
+            .into_client_request()
+            .map_err(|e| e.to_string())
+            .and_then(|mut r| {
+                for (k, v) in extra {
+                    let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    let value =
+                        tungstenite::http::HeaderValue::from_str(v).map_err(|e| e.to_string())?;
+                    r.headers_mut().insert(name, value);
+                }
+                Ok(r)
+            });
+        let conn = req.and_then(|r| tungstenite::connect(r).map_err(|e| e.to_string()));
+        match conn {
+            Err(e) => push(q, json!({"$transport": "error", "reason": e})),
+            Ok((mut ws, _)) => {
+                wait = back;
+                // the worker reads and writes the socket alone: a message queued while it waits in read() goes out
+                // when the read times out, so this bounds a sent move's delay (100 ms made a session 9x slower)
+                let t = Some(std::time::Duration::from_millis(5));
+                match ws.get_mut() {
+                    MaybeTlsStream::Plain(s) => {
+                        let _ = s.set_read_timeout(t);
+                    }
+                    MaybeTlsStream::Rustls(s) => {
+                        let _ = s.get_mut().set_read_timeout(t);
+                    }
+                    _ => {}
+                }
+                while rx.try_recv().is_ok() {} // what was sent while closed is lost, as with IXWebSocket
+                push(q, json!({"$transport": "open"}));
+                let mut last_ping = std::time::Instant::now();
+                loop {
+                    if stop.load(Relaxed) {
+                        let _ = ws.close(None);
+                        return;
+                    }
+                    while let Ok(m) = rx.try_recv() {
+                        let _ = ws.send(Message::text(m));
+                    }
+                    if last_ping.elapsed() >= std::time::Duration::from_secs(30) {
+                        let _ = ws.send(Message::Ping(Default::default()));
+                        last_ping = std::time::Instant::now();
+                    }
+                    match ws.read() {
+                        Ok(Message::Text(t)) => {
+                            if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                                push(q, v);
+                            }
+                        }
+                        Ok(Message::Binary(b)) => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                                push(q, v);
+                            }
+                        }
+                        Ok(Message::Close(f)) => {
+                            let (code, reason) = f.map_or((1005u16, String::new()), |f| {
+                                (f.code.into(), f.reason.to_string())
+                            });
+                            push(
+                                q,
+                                json!({"$transport": "closed", "code": code, "reason": reason}),
+                            );
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(e))
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(e) => {
+                            push(
+                                q,
+                                json!({"$transport": "closed", "code": 1006, "reason": e.to_string()}),
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(wait);
+        while std::time::Instant::now() < until && !stop.load(Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        wait = (wait * 2).min(max_back);
+    }
+}
+
+impl Drop for WsTransport {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+impl Transport for WsTransport {
+    fn streaming(&self) -> bool {
+        true
+    }
+    fn call(&mut self, route: &Value, vars: &Vars) -> Result<Value, CallError> {
+        self.send(route, vars)?;
+        Ok(json!({}))
+    }
+    fn send(&mut self, route: &Value, vars: &Vars) -> Result<(), CallError> {
+        let Some(m) = route.get("message").filter(|_| route.is_object()) else {
+            return Err(CallError::Other("a WebSocket route needs a message".into()));
+        };
+        if let Some(t) = self.next {
+            let now = std::time::Instant::now();
+            if now < t {
+                std::thread::sleep(t - now);
+            }
+        }
+        self.next = Some(std::time::Instant::now() + self.gap);
+        let _ = self.out.send(render(m, vars)?.to_string());
+        Ok(())
+    }
+    fn next(&mut self, timeout_ms: u64) -> Option<Value> {
+        let (m, cv) = &*self.queue;
+        let g = m.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut g, _) = cv
+            .wait_timeout_while(g, std::time::Duration::from_millis(timeout_ms), |q| {
+                q.is_empty()
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        g.pop_front()
+    }
+}
+
+pub type OnChange = Box<dyn FnMut(&Value) + Send>;
+
+/// Waits out an outage instead of ending the session: a request that fails with CallError::Transport is sent again
+/// after a pause that doubles from first_s to max_s, until it gets an answer, stop is set, or the platform has been
+/// unreachable for limit_s in a row (then the error is returned). on_change hears {"state": "down"|"up", "reason",
+/// "down_s"}. Polls are safe to repeat, and a repeated move is refused as not our turn.
+pub struct PatientTransport {
+    inner: Box<dyn Transport>,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    limit_s: f64,
+    on_change: Option<OnChange>,
+    first_s: f64,
+    max_s: f64,
+}
+
+pub fn patient(
+    inner: Box<dyn Transport>,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    limit_s: f64,
+    on_change: Option<OnChange>,
+    first_s: f64,
+    max_s: f64,
+) -> Box<dyn Transport> {
+    Box::new(PatientTransport {
+        inner,
+        stop,
+        limit_s,
+        on_change,
+        first_s,
+        max_s,
+    })
+}
+
+impl PatientTransport {
+    fn stopped(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Transport for PatientTransport {
+    fn call(&mut self, route: &Value, vars: &Vars) -> Result<Value, CallError> {
+        let mut down_since: Option<std::time::Instant> = None;
+        let mut wait = self.first_s;
+        loop {
+            match self.inner.call(route, vars) {
+                Ok(r) => {
+                    if let (Some(t), Some(f)) = (down_since, self.on_change.as_mut()) {
+                        f(&json!({"state": "up", "down_s": t.elapsed().as_secs_f64()}));
+                    }
+                    return Ok(r);
+                }
+                Err(CallError::Transport(why)) => {
+                    let now = std::time::Instant::now();
+                    if down_since.is_none() {
+                        down_since = Some(now);
+                        if let Some(f) = self.on_change.as_mut() {
+                            f(&json!({"state": "down", "reason": why}));
+                        }
+                    }
+                    let down = (now - down_since.unwrap_or(now)).as_secs_f64();
+                    if down >= self.limit_s || self.stopped() {
+                        return Err(CallError::Transport(why));
+                    }
+                    let mut t = 0.0;
+                    while t < wait && !self.stopped() {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        t += 1.0;
+                    }
+                    if self.stopped() {
+                        return Err(CallError::Transport(why));
+                    }
+                    wait = (wait * 2.0).min(self.max_s);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    fn streaming(&self) -> bool {
+        self.inner.streaming()
+    }
+    fn send(&mut self, r: &Value, v: &Vars) -> Result<(), CallError> {
+        self.inner.send(r, v)
+    }
+    fn next(&mut self, timeout_ms: u64) -> Option<Value> {
+        self.inner.next(timeout_ms)
+    }
+}
+
+pub fn make_transport(spec: &ConnectorSpec) -> Result<Box<dyn Transport>, String> {
+    let tr = super::json_util::at(&spec.raw, "transport")?;
+    if contains(tr, "base_url") {
+        return Ok(Box::new(HttpTransport::new(tr)?));
+    }
+    if contains(tr, "websocket") {
+        return Ok(Box::new(WsTransport::new(tr)?));
+    }
+    if contains(tr, "tcp") || contains(tr, "mcp") {
+        return Err(format!(
+            "{}: tcp and mcp transports are not built yet",
+            spec.name
+        ));
+    }
+    Err(format!(
+        "{}: transport needs base_url (http/https)",
+        spec.name
+    ))
+}
