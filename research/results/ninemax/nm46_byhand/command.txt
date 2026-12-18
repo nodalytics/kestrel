@@ -1,3 +1,0 @@
-# started by hand 2026-11-24 17:38:49 UTC from research/, CUDA_VISIBLE_DEVICES=2 without CUDA_DEVICE_ORDER=PCI_BUS_ID
-# (so on the RTX 3090, not the RTX PRO 6000); not a pipeline run: no run file, no checks
-.venv-gpu/bin/python scripts/ninemax_selfplay.py blueprint/nm46 --players 9 --menu mtt --pg neurd --neurd-beta 4 --kl 0.3 --entropy 0.04 --batch 16384 --minutes 360 --eval-minutes 30 --keep-hours 1 --pool maniac,maniac,tag,station,reg --pool-share 0.6 --exploit-share 0.35 --exploit-reset 45 --chunks 4 --tourney --no-open-limp --ante 1 --short 0.5 --depths 10,25 --lib blueprint/libbp7.so --abs blueprint/out --init blueprint/nm25/checkpoint.pt

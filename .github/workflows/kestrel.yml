@@ -1,4 +1,4 @@
-# Kestrel (kestrel/): build and self-test on Linux, macOS and Windows on every change, and publish a GitHub Release
+# Kestrel: build and self-test on Linux, macOS and Windows on every change, and publish a GitHub Release
 # with the packaged builds when a tag kestrel-v<version> is pushed; the kestrel-release workflow (run by hand) tags and
 # starts this. The self-test replays the Python reference (9-max network, ICM, the heads-up
 # blueprint on 1,160 logged Slumbot decisions); a build that does not reproduce it is not packaged.
@@ -6,10 +6,8 @@ name: kestrel
 on:
   push:
     branches: [main]
-    paths: ["kestrel/**", ".github/workflows/kestrel.yml"]
     tags: ["kestrel-v*"]
   pull_request:
-    paths: ["kestrel/**", ".github/workflows/kestrel.yml"]
   workflow_dispatch:
 
 permissions:
@@ -56,8 +54,7 @@ jobs:
         run: |
           gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
             --dir pack-download
-          mkdir -p research/blueprint
-          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x -C research/blueprint/
+          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x  # into pack/, where CMake looks
 
       - name: version
         id: v
@@ -66,7 +63,7 @@ jobs:
           else echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"; fi
 
       - name: configure
-        run: cmake -S kestrel -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_STATIC=ON -DKESTREL_SHIP_PACK=ON -DKESTREL_DEPLOY_QT=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_STATIC=ON -DKESTREL_SHIP_PACK=ON -DKESTREL_DEPLOY_QT=ON
       - name: build
         run: cmake --build build -j 4
       - name: self-test

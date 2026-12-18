@@ -1,1 +1,0 @@
-{"model_dir": "arch/base_s2", "part": "held_out", "action_bits": 1.3422898207898601, "actions": 107515, "token_bits": 0.652089276752125, "history_gain": [-0.014855082146823406, 0.0031860494054853916], "arch": "hybrid", "parameters": 26511872}

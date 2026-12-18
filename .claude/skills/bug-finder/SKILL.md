@@ -1,9 +1,11 @@
 ---
 name: bug-finder
-description: Find, verify and fix bugs in this repo's poker code — the 9-max trainer and engine (research/scripts/ninemax_*.py, icm.py, seqtest.py, pipeline*.py), the heads-up CFR solvers (research/blueprint/*.cpp) and Kestrel's C++ (kestrel/core, kestrel/connectors) — and check bug claims made by audits, reviews or PDFs. Use it whenever someone reports or suspects a bug, asks "is this a bug?", hands over an audit or code review to check, sees a result that looks wrong (a number that contradicts a doc, a check that fails or passes too easily, Python and Kestrel disagreeing), or asks to hunt for bugs before a training run. Every verdict is proved by running the real code, not by reading it.
+description: Find, verify and fix bugs in this repo's poker code (Kestrel's C++ in core/ and connectors/) and in the research code it is checked against, which lives in the private kestrel-research repository (the 9-max trainer and engine research/scripts/ninemax_*.py, icm.py, seqtest.py, pipeline*.py, and the heads-up CFR solvers research/blueprint/*.cpp) — and check bug claims made by audits, reviews or PDFs. Use it whenever someone reports or suspects a bug, asks "is this a bug?", hands over an audit or code review to check, sees a result that looks wrong (a number that contradicts a doc, a check that fails or passes too easily, Python and Kestrel disagreeing), or asks to hunt for bugs before a training run. Every verdict is proved by running the real code, not by reading it.
 ---
 
 # Bug finder
+
+The `research/` paths below are in the private kestrel-research repository; Kestrel's own paths are in this repo.
 
 Reading code produces plausible bug reports; running code decides them. On 2026-11-23 an outside audit listed
 14 code defects with file and line numbers. Checked here, 9 were real, 3 were deliberate design, and 5 were wrong.
@@ -17,11 +19,11 @@ byte-identical output when built and run. So the method below never accepts or r
 
 2. **Find the code by symbol, not by line number.** Line numbers in reports drift. `grep -n` the function or
    variable, and read enough around it to see its inputs and every caller (`grep -rn "name(" research/scripts
-   kestrel`). Python and Kestrel often implement the same thing twice: check both, and whether they agree.
+   core connectors`, the first in the research repository). Python and Kestrel often implement the same thing twice: check both, and whether they agree.
 
 3. **Check intent before calling it a bug.** Many "defects" are measured choices.
    - Read the comment beside the code, and `git log -S'<symbol>' --oneline` for the commit that introduced it.
-   - Look in `research/docs/`, `research/blueprint/model.md`, `kestrel/docs/design.md` and
+   - Look in `research/docs/`, `research/blueprint/model.md`, `docs/design.md` and
      `research/results/prereg/*.result.json`. They record what was tried and measured.
    - Examples from 2026-11-23: the MDF floor on re-solved spots, training without the early-shove rule, and greedy
      search were all deliberate and measured.
@@ -63,7 +65,7 @@ byte-identical output when built and run. So the method below never accepts or r
   people's processes and containers alone. Never use `pkill -f` or a self-matching `pgrep`.
 - **C++:** `research/blueprint` builds with its Makefile against `deps/libdeps.a` (on the lab). For an A/B build,
   compile copies into a scratch directory instead of editing in place. Kestrel builds locally:
-  `cmake --build kestrel/build -j8`.
+  `cmake --build build -j8`.
 
 ## Report
 

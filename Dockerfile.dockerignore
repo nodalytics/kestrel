@@ -1,0 +1,9 @@
+# what the image does not need: build folders, the downloaded pack, git and the desktop app
+build/
+build-*/
+pack/
+.git/
+.github/
+.claude/
+app/
+testplatform/

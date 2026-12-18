@@ -1,1 +1,0 @@
-{"model_dir": "arch/m2_pure", "part": "confirm", "action_bits": 1.292934666849221, "actions": 105276, "token_bits": 0.6877381373889406, "history_gain": [-0.013705438934266567, 0.0035171369090676308], "arch": "mamba", "parameters": 21605104}

@@ -1,3 +1,0 @@
-# For mcp_server.py. The MCP SDK 2.x renamed FastMCP to MCPServer; this server targets 2.3.0.
-mcp==2.3.0
-eval7==0.1.11

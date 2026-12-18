@@ -12,10 +12,10 @@ replayed or mocked.
 ## 1. Run Kestrel locally, from current code
 
 ```sh
-cmake --build kestrel/build -j8                       # rebuild first: a stale binary is not "the engine"
+cmake --build build -j8                       # rebuild first: a stale binary is not "the engine"
 S=<scratch>/kdemo; mkdir -p $S/models $S/out $S/config
-kestrel/build/kestreld models install research/dist/models/mtt9-2.tar.gz --dir $S/models
-cd kestrel && (setsid nohup ./build/kestreld serve --port 18891 --lan off --pack ../research/blueprint/pack \
+build/kestreld models install <model>.tar.gz --dir $S/models
+(setsid nohup ./build/kestreld serve --port 18891 --lan off --pack pack \
     --models $S/models --web web --assets assets --connectors connectors --out $S/out --db off --config $S/config \
     > $S/serve.log 2>&1 &)
 curl -s 127.0.0.1:18891/v1/engines        # mtt9: available true, practice true (practice needs --pack)

@@ -1,3 +1,0 @@
-10.0 min 28080462 hands 1714 steps entropy 0.098  learner vs 8 x target: +0.8 bb/100 [+0.3, +1.3]
-20.0 min 56750712 hands 3464 steps entropy 0.084  learner vs 8 x target: +1.4 bb/100 [+0.8, +2.0]
-30.0 min 85830537 hands 5239 steps entropy 0.053  learner vs 8 x target: +1.0 bb/100 [+0.4, +1.6]
