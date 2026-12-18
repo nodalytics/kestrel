@@ -117,13 +117,15 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
   - **Gossip, like Bitcoin's network:** peers announce new jobs, results, models and opponent statistics to their
     neighbours, which pass them on. A new peer joins from any one address it knows (or finds them on the local network)
     and catches up from its neighbours.
-  - **A fast binary protocol, not REST:** persistent connections carrying length-prefixed binary messages, as
-    Bitcoin's own protocol does over TCP:
+  - **Our own socket protocol, not REST:** a custom binary protocol on raw TCP sockets, as Bitcoin's own is:
+    persistent connections carrying length-prefixed messages (a magic number, a message type, a length and a
+    checksum, then the payload):
     - a version handshake;
     - `inv`/`getdata`-style announcements, so a peer fetches only what it lacks;
     - compact encodings (`postcard` or `bincode`), with float arrays sent raw.
 
-    QUIC (`quinn`) is the alternative: many streams on one connection, with no head-of-line blocking. The REST API stays
+    Written on `std::net`, as the WebSocket and TCP gateways are, so no framework. QUIC (`quinn`) is the alternative
+    if one stream per connection proves too slow: many streams on one connection, with no head-of-line blocking. The REST API stays
     for clients; peers only use the binary protocol. Authenticate peers with a key pair each, not the access token.
   - Rust only, after the port: the C++ has nothing to match it against.
 
