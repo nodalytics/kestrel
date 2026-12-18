@@ -141,8 +141,9 @@ Nothing is half-done: each item below is waiting on a decision or a new idea.
       that drops and reconnects then recovers exactly what it missed. The payload is in FIX's binary encoding (SBE) or
       ours.
 
-    Choose by measured latency and throughput on the lab. The REST API stays
-    for clients; peers only use the binary protocol. Authenticate peers with a key pair each, not the access token.
+    Choose by measured latency and throughput on the lab.
+  - **REST stays for clients:** the web app, scripts and MCP keep the REST API; peers use only the peer protocol, and
+    authenticate with a key pair each, not the access token.
   - Rust only, after the port: the C++ has nothing to match it against.
 
 ## Notes, no decision needed
