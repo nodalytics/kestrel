@@ -209,30 +209,6 @@ pub fn list_models(dir: &Path) -> Vec<ModelInfo> {
     order.into_iter().map(|k| out[k].clone()).collect()
 }
 
-#[cfg(not(windows))]
-fn quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-#[cfg(windows)]
-fn quote(s: &str) -> String {
-    format!("\"{s}\"")
-}
-
-fn run(cmd: &str) -> bool {
-    #[cfg(windows)]
-    let st = std::process::Command::new("cmd")
-        .arg("/C")
-        .arg(cmd)
-        .status();
-    #[cfg(not(windows))]
-    let st = std::process::Command::new("/bin/sh")
-        .arg("-c")
-        .arg(cmd)
-        .status();
-    st.map(|s| s.success()).unwrap_or(false)
-}
-
 /// std::filesystem::weakly_canonical: the longest existing prefix made canonical, the rest appended and normalised
 fn weakly_canonical(p: &Path) -> PathBuf {
     use std::path::Component;
@@ -302,11 +278,16 @@ pub fn install_model(package: &Path, dir: &Path) -> Result<ModelInfo, String> {
         let _ = std::fs::remove_dir_all(&tmp);
         Err(msg)
     };
-    if !run(&format!(
-        "tar -xzf {} -C {}",
-        quote(&pkg),
-        quote(&tmp.display().to_string())
-    )) {
+    // tar itself, not through a shell: Windows then finds its own tar before any other on PATH (Git's GNU tar
+    // reads C:\... as a remote host:path), and paths need no quoting
+    let unpacked = std::process::Command::new("tar")
+        .arg("-xzf")
+        .arg(package)
+        .arg("-C")
+        .arg(&tmp)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !unpacked {
         return fail(format!("could not unpack {pkg}"));
     }
     let mut inner = None;
