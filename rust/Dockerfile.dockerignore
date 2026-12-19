@@ -1,0 +1,19 @@
+# the build context is the repo root; send only Kestrel's sources and the networks it ships
+*
+!kestrel/
+kestrel/build/
+kestrel/build-*/
+kestrel/rust/target*/
+kestrel/app/
+kestrel/core/
+kestrel/testplatform/
+!research/models/ninemax/nm51/net.*
+!research/models/ninemax/nm51-pro/net.*
+!research/models/ninemax/nm51-pro2/net.*
+!research/models/ninemax/nm46-pro/net.*
+!research/models/ninemax/nm25-pro/net.*
+!research/models/ninemax/nm46/net.*
+!research/models/ninemax/nm25/net.*
+!research/models/ninemax/nm17/net.*
+!research/models/ninemax/nm30/net.*
+!research/models/ninemax/nm37/net.*
