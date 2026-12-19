@@ -19,6 +19,7 @@ mod c {
     }
 }
 
+#[cfg(target_os = "linux")]
 const ERANGE: i32 = 34;
 
 /// std::stoll(s, &k) with k == s.size(), or None (no number, a number with text after it, or out of range)

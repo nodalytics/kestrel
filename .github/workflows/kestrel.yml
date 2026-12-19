@@ -63,7 +63,7 @@ jobs:
           T=$(mktemp -d); mkdir -p "$T/cfg"
           echo 0123456789abcdef0123456789abcdef01234567 > "$T/cfg/token"  # an old token, its folder's access list
           serve() {
-            ./target/release/kestreld.exe serve --port 18997 --lan on --ws-port 0 --tcp-port 0 --db off \
+            ./target/release/kestreld.exe serve --port 18997 --lan on --ws-port 0 --db off \
               --pack "$T/nopack" --config "$T/cfg" --out "$T/out" > "$T/log" 2>&1 & pid=$!
             for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:18997/v1/health && break; sleep 1; done  # the token is made first
             kill $pid; wait $pid 2> /dev/null || true

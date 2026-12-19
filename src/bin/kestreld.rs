@@ -14,10 +14,9 @@ use kestrel::connectors::behaviour::soft_play;
 use kestrel::connectors::connector::{
     install_connector, load_connector, load_connectors, remove_connector,
 };
-use kestrel::connectors::gateway::mcp_stdio;
 use kestrel::connectors::json_util::dump_indent1;
 use kestrel::connectors::opponents::OpponentBook;
-use kestrel::connectors::server::{running, serve, ServeOptions, VERSION};
+use kestrel::connectors::server::{serve, ServeOptions};
 use kestrel::connectors::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use kestrel::connectors::store::Store;
 use kestrel::core::buckets::buckets_init;
@@ -42,7 +41,6 @@ fn usage() -> i32 {
         "usage: kestreld list [DIR]
        kestreld luck DIR... [--big 100 --stack 20000]   luck-adjusted results of session logs
        kestreld models list|install PACKAGE.tar.gz|verify NAME [--dir DIR]
-       kestreld mcp [--port 8790]        MCP over stdio for LLMs and agents
        kestreld check CONNECTOR
        kestreld connectors list | add FILE [--replace] | remove NAME   the connectors (yours are kept in
                      ~/.config/kestrel/connectors; add checks a file before copying it there)
@@ -65,8 +63,9 @@ fn usage() -> i32 {
                       [--public-host NAME]... (served under that domain: token only) [--config DIR]
                       [--connector-edits local|token]  who may add and remove connectors from the app
                       (local: this computer only, the default; token: any device with the access token)
-                      [--gossip-key FILE --gossip-peers URL[,URL] [--gossip-advertise URL] [--gossip-db FILE]]
-                      talk to other Kestrels holding the same key (docs/gossip.md)
+                      [--gossip-key FILE [--gossip-listen HOST:PORT] [--gossip-peers HOST:PORT[,HOST:PORT]]
+                      [--gossip-advertise HOST:PORT] [--gossip-db FILE]]
+                      talk to other Kestrels holding the same key, over QUIC (docs/gossip.md)
        kestreld gossip key FILE          make a fleet key (owner-only); copy the file to every Kestrel in the fleet
 "
     );
@@ -438,11 +437,10 @@ fn defaults() -> Result<ServeOptions, String> {
             _ => {}
         };
         o.lan = kestrel::connectors::json_util::value_bool(&st, "lan", true)?;
-        let (mut port, mut ws, mut tcp) = (o.port as i32, o.ws_port as i32, o.tcp_port as i32);
+        let (mut port, mut ws) = (o.port as i32, o.ws_port as i32);
         num("port", &mut port);
         num("ws_port", &mut ws);
-        num("tcp_port", &mut tcp);
-        (o.port, o.ws_port, o.tcp_port) = (port as u16, ws as u16, tcp as u16);
+        (o.port, o.ws_port) = (port as u16, ws as u16);
         num("resolve_iters", &mut o.resolve_iters);
         num("search_samples", &mut o.search_samples);
         num("texassolver_threads", &mut o.ts_threads);
@@ -484,36 +482,6 @@ fn launch() -> Result<i32, String> {
         return Ok(1);
     }
     Ok(serve_or_report(&o))
-}
-
-/// MCP over stdio for LLMs and agents: joins a running Kestrel, or starts one quietly in this process
-fn mcp_command(args: &[String]) -> Result<i32, String> {
-    let mut o = defaults()?;
-    let mut k = 2;
-    while k + 1 < args.len() {
-        if args[k] == "--port" {
-            o.port = stoi(&args[k + 1])? as u16;
-        }
-        k += 2;
-    }
-    if !running(o.port) {
-        o.quiet = true;
-        o.open_browser = false;
-        o.lan = false; // a background server for an MCP client never listens on the network
-        let o2 = o.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = serve(&o2) {
-                eprintln!("kestreld: {e}");
-            }
-        });
-        for _ in 0..100 {
-            if running(o.port) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-    Ok(mcp_stdio(o.port, VERSION))
 }
 
 /// kestreld db: the database's size, its sessions, the soft-play read, or importing session folders recorded before it
@@ -668,7 +636,6 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
             "--ws-port" => o.ws_port = stoi(&v)? as u16,
             "--default-model" => o.nine_max_default = v,
             "--salt" => o.salt = Some(stoull(&v)?),
-            "--tcp-port" => o.tcp_port = stoi(&v)? as u16,
             "--db" => o.db = if v == "off" { String::new() } else { v },
             "--public-host" => o.public_hosts.push(v),
             "--connector-edits" => {
@@ -679,6 +646,7 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
             }
             "--config" => o.token_file = format!("{v}/token"),
             "--gossip-key" => o.gossip_key = v,
+            "--gossip-listen" => o.gossip_listen = v,
             "--gossip-peers" => o.gossip_peers.extend(
                 v.split(',')
                     .map(str::trim)
@@ -888,7 +856,6 @@ fn run(args: &[String]) -> Result<i32, String> {
             let o = defaults()?;
             Ok(serve_or_report(&o))
         }
-        "mcp" => mcp_command(args),
         "luck" => luck_command(args),
         "models" => models_command(args),
         "connectors" => connectors_command(args),

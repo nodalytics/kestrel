@@ -27,14 +27,21 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn start(dir: &Path, name: &str, port: u16, key: &Path, peers: &[u16]) -> Node {
+/// a free UDP port for gossip's QUIC
+fn free_udp_port() -> u16 {
+    std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// a kestreld on HTTP `port`, gossiping over QUIC on `gport` with the Kestrels on `peers` (their gossip ports)
+fn start(dir: &Path, name: &str, port: u16, gport: u16, key: &Path, peers: &[u16]) -> Node {
     let d = dir.join(name);
     std::fs::create_dir_all(&d).unwrap();
     let s = |x: &str| d.join(x).to_string_lossy().into_owned();
-    let peers: Vec<String> = peers
-        .iter()
-        .map(|p| format!("http://127.0.0.1:{p}"))
-        .collect();
+    let peers: Vec<String> = peers.iter().map(|p| format!("127.0.0.1:{p}")).collect();
     let log = std::fs::File::create(d.join("server.log")).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_kestreld"))
         .args([
@@ -44,8 +51,6 @@ fn start(dir: &Path, name: &str, port: u16, key: &Path, peers: &[u16]) -> Node {
             "--lan",
             "off",
             "--ws-port",
-            "0",
-            "--tcp-port",
             "0",
         ])
         .args([
@@ -65,8 +70,8 @@ fn start(dir: &Path, name: &str, port: u16, key: &Path, peers: &[u16]) -> Node {
             &s("gossip.db"),
         ])
         .args([
-            "--gossip-advertise",
-            &format!("http://127.0.0.1:{port}"),
+            "--gossip-listen",
+            &format!("127.0.0.1:{gport}"),
             "--gossip-peers",
             &peers.join(","),
         ])
@@ -177,9 +182,10 @@ fn a_fleet_shares_and_an_outsider_is_refused() {
     kestrel::core::models::install_model(&pkg, &dir.join("a/data/kestrel/models")).unwrap();
 
     let (pa, pb, pc) = (free_port(), free_port(), free_port());
-    let a = start(&dir, "a", pa, &fleet, &[pb]);
-    let b = start(&dir, "b", pb, &fleet, &[]); // learns of a only from a's calls
-    let c = start(&dir, "c", pc, &other, &[pa, pb]);
+    let (ga, gb, gc) = (free_udp_port(), free_udp_port(), free_udp_port());
+    let a = start(&dir, "a", pa, ga, &fleet, &[gb]);
+    let b = start(&dir, "b", pb, gb, &fleet, &[]); // learns of a only from a's calls
+    let c = start(&dir, "c", pc, gc, &other, &[ga, gb]);
 
     let (st, body) = a.req("POST", "/v1/gossip/ideas", Some(r#"{"title": "fold more on wet boards", "text": "measure it first", "tags": ["postflop"]}"#));
     assert_eq!(st, 200, "{body}");
@@ -229,23 +235,20 @@ fn a_fleet_shares_and_an_outsider_is_refused() {
         .as_array()
         .map_or(0, Vec::len);
     assert_eq!(ideas, 0, "an idea reached a Kestrel with another key");
-    let peers = c.json("/v1/fleet")["peers"].clone();
-    let refused = peers.as_array().is_some_and(|p| {
-        !p.is_empty()
-            && p.iter().all(|x| {
-                x["last_ok_ms"] == 0 && x["last_error"].as_str().is_some_and(|e| e.contains("403"))
-            })
-    });
-    assert!(refused, "the outsider was not refused: {peers}");
+    let fleet_c = c.json("/v1/fleet");
+    let refused = fleet_c["peers"].as_array().is_some_and(Vec::is_empty)
+        && fleet_c["dials"].as_array().is_some_and(|d| {
+            !d.is_empty()
+                && d.iter()
+                    .all(|x| !x["error"].as_str().unwrap_or("").is_empty())
+        });
+    assert!(refused, "the outsider was not refused: {fleet_c}");
     // and nothing from it reached the fleet
     let members = a.json("/v1/fleet")["members"]
         .as_array()
         .map_or(0, Vec::len);
     assert_eq!(members, 2, "the outsider's health reached the fleet");
 
-    // a forged request: right path, no signature
-    let (st, _) = a.req("POST", "/v1/gossip/peer/sync", Some(r#"{"digest": {}}"#));
-    assert_eq!(st, 403);
     drop((a, b, c));
     let _ = std::fs::remove_dir_all(&dir);
 }

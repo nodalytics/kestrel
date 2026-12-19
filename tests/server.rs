@@ -75,8 +75,6 @@ fn start() -> Server {
             "off",
             "--ws-port",
             "0",
-            "--tcp-port",
-            "0",
         ])
         .args([
             "--pack",

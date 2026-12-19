@@ -92,7 +92,6 @@ struct NewPractice {
 struct Settings {
     port: i64,
     ws_port: i64,
-    tcp_port: i64,
     lan: bool,
     resolve_iters: i64,
     search_samples: i64,
@@ -1146,7 +1145,6 @@ impl App {
         self.settings = Settings {
             port: g("port", 8790),
             ws_port: g("ws_port", 8791),
-            tcp_port: g("tcp_port", 8792),
             lan: b("lan", true),
             resolve_iters: g("resolve_iters", 500),
             search_samples: g("search_samples", 1024),
@@ -1179,7 +1177,6 @@ impl App {
         let old_lan = s.get("lan").and_then(Value::as_bool).unwrap_or(true);
         s.insert("port".into(), json!(f.port));
         s.insert("ws_port".into(), json!(f.ws_port));
-        s.insert("tcp_port".into(), json!(f.tcp_port));
         s.insert("lan".into(), json!(f.lan));
         s.insert("default_model".into(), json!(f.default_model));
         s.insert("resolve_iters".into(), json!(f.resolve_iters));
@@ -1242,9 +1239,6 @@ impl App {
                     ui.end_row();
                     ui.label("WebSocket port (0: off)");
                     ui.add(egui::DragValue::new(&mut f.ws_port).range(0..=65535));
-                    ui.end_row();
-                    ui.label("TCP port (0: off)");
-                    ui.add(egui::DragValue::new(&mut f.tcp_port).range(0..=65535));
                     ui.end_row();
                     ui.label("");
                     ui.checkbox(&mut f.lan, "Reach Kestrel from other devices on the network (they need the access link)");

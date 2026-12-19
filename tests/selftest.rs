@@ -89,7 +89,7 @@ fn selftest_cash6() {
     selftest("nm37", Some("vectors_nm37.json"), None); // 6-max cash: no ICM, deep stacks, three empty seats
 }
 
-/// the shell probes of a running kestreld (malformed input, payload cap, MCP, shutdown from a public Host, the token's
+/// the shell probes of a running kestreld (malformed input, payload cap, shutdown from a public Host, the token's
 /// mode); Unix only, as they need curl and bash
 #[cfg(unix)]
 #[test]

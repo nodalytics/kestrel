@@ -1,7 +1,6 @@
-//! The same methods over JSON-RPC 2.0 on three more interfaces (`gateway.cpp`), each a front door to the REST API (so
-//! the same checks apply): WebSocket (with pushed events), plain TCP (one request per line) and MCP over stdio.
+//! The same methods over JSON-RPC 2.0 on a WebSocket (with pushed events), a front door to the REST API (so the same
+//! checks apply).
 
-use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,7 +14,7 @@ use tungstenite::protocol::CloseFrame;
 use tungstenite::Message;
 
 use super::http;
-use super::json_util::{contains, dump_indent1, get_str, value_str};
+use super::json_util::{contains, get_str, value_str};
 
 fn obj_schema(props: Value, required: Value) -> Value {
     json!({"type": "object", "properties": props, "required": required})
@@ -105,7 +104,7 @@ fn rpc_error(id: &Value, code: i32, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
 
-/// the methods, with a one-line description and a JSON schema for their parameters (MCP's tools/list)
+/// the methods, with a one-line description and a JSON schema for their parameters
 pub fn rpc_methods() -> Value {
     Value::Array(
         methods()
@@ -338,142 +337,4 @@ fn ws_client(c: TcpStream, api_port: u16, subs: Subscribers, quit: Arc<AtomicBoo
         }
     }
     let _ = ws.close(None);
-}
-
-/// TCP: one JSON-RPC request per line, one response per line
-pub fn start_tcp(api_port: u16, tcp_port: u16, quit: Arc<AtomicBool>) {
-    let l = match TcpListener::bind(("127.0.0.1", tcp_port)) {
-        Ok(l) => l,
-        Err(_) => {
-            eprintln!("kestreld: TCP port {tcp_port} is busy; TCP is off");
-            return;
-        }
-    };
-    let _ = l.set_nonblocking(true);
-    std::thread::spawn(move || {
-        while !quit.load(Ordering::Relaxed) {
-            match l.accept() {
-                Ok((c, _)) => {
-                    std::thread::spawn(move || tcp_client(c, api_port));
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(200)),
-            }
-        }
-    });
-}
-
-fn tcp_client(mut c: TcpStream, api_port: u16) {
-    let _ = c.set_nonblocking(false);
-    let mut buf: Vec<u8> = vec![];
-    let mut first = true;
-    let mut tmp = [0u8; 4096];
-    loop {
-        let n = match c.read(&mut tmp) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > (1 << 20) {
-            break; // a line longer than 1 MB: not a client of ours
-        }
-        while let Some(k) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=k).take(k).collect();
-            if line.is_empty() {
-                continue;
-            }
-            let req = serde_json::from_slice::<Value>(&line);
-            if first && !req.as_ref().is_ok_and(Value::is_object) {
-                return;
-            }
-            first = false;
-            let resp = match req {
-                Err(_) => rpc_error(&Value::Null, -32700, "parse error"),
-                Ok(r) => rpc_dispatch(api_port, &r),
-            };
-            if resp.is_null() {
-                continue;
-            }
-            if c.write_all(format!("{resp}\n").as_bytes()).is_err() {
-                return;
-            }
-        }
-    }
-}
-
-/// MCP over stdin/stdout until stdin closes (newline-delimited JSON-RPC)
-pub fn mcp_stdio(api_port: u16, version: &str) -> i32 {
-    let stdin = std::io::stdin();
-    let mut out = std::io::stdout();
-    let mut say = |v: Value| {
-        let _ = writeln!(out, "{v}");
-        let _ = out.flush();
-    };
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
-            say(rpc_error(&Value::Null, -32700, "parse error"));
-            continue;
-        };
-        if !req.is_object() {
-            say(rpc_error(&Value::Null, -32600, "invalid request"));
-            continue;
-        }
-        if !contains(&req, "id") {
-            continue; // notifications (initialized, cancelled): nothing to answer
-        }
-        let Ok(m) = value_str(&req, "method", "") else {
-            say(rpc_error(&req["id"], -32600, "invalid request"));
-            continue;
-        };
-        let id = req["id"].clone();
-        let r = (|| -> Result<Option<Value>, String> {
-            Ok(Some(match m.as_str() {
-                "initialize" => {
-                    let pv = match req.get("params") {
-                        Some(p) => value_str(p, "protocolVersion", "2025-06-18")?,
-                        None => "2025-06-18".into(),
-                    };
-                    json!({"protocolVersion": pv, "capabilities": {"tools": {}},
-                           "serverInfo": {"name": "kestrel", "version": version},
-                           "instructions": "Kestrel plays poker (heads-up against platforms, 9-max tournament practice) and \
-                                            gives advice. Use list_engines and list_connectors first."})
-                }
-                "ping" => json!({}),
-                "tools/list" => json!({"tools": rpc_methods()}),
-                "tools/call" => {
-                    let p = req.get("params").cloned().unwrap_or_else(|| json!({}));
-                    let name = value_str(&p, "name", "")?;
-                    let args = match p.as_object() {
-                        Some(o) => o.get("arguments").cloned().unwrap_or_else(|| json!({})),
-                        None => {
-                            value_str(&p, "arguments", "")?;
-                            json!({})
-                        }
-                    };
-                    let r = rpc_dispatch(
-                        api_port,
-                        &json!({"jsonrpc": "2.0", "id": 1, "method": name, "params": args}),
-                    );
-                    let err = contains(&r, "error");
-                    let shown = if err {
-                        &r["error"]["message"]
-                    } else {
-                        &r["result"]
-                    };
-                    let text = String::from_utf8_lossy(&dump_indent1(shown)).into_owned();
-                    json!({"content": [{"type": "text", "text": text}], "isError": err})
-                }
-                _ => return Ok(None),
-            }))
-        })();
-        match r {
-            Ok(Some(result)) => say(json!({"jsonrpc": "2.0", "id": id, "result": result})),
-            Ok(None) => say(rpc_error(&id, -32601, &format!("no method {m}"))),
-            Err(e) => say(rpc_error(&id, -32602, &e)),
-        }
-    }
-    0
 }

@@ -35,7 +35,7 @@ EXPOSE 8890
 HEALTHCHECK --interval=60s --timeout=5s CMD curl -fs http://127.0.0.1:8890/v1/health || exit 1
 ENTRYPOINT ["kestreld"]
 # the same port inside and out: the server checks the Host header, port included (DNS rebinding)
-CMD ["serve", "--port", "8890", "--lan", "on", "--ws-port", "0", "--tcp-port", "0", \
+CMD ["serve", "--port", "8890", "--lan", "on", "--ws-port", "0", \
      "--web", "/opt/kestrel/share/kestrel/web", "--assets", "/opt/kestrel/share/kestrel/assets", \
      "--connectors", "/opt/kestrel/share/kestrel/connectors", "--models", "/opt/kestrel/share/kestrel/models/ninemax", \
      "--pack", "/data/pack", "--out", "/data/sessions", "--db", "/data/kestrel.db", \

@@ -26,24 +26,23 @@ it reads, before it runs.
 |---|---|---|
 | `core/` (library) | Card and hand types; the single-table game state (a port of `ninemax_engine.Tables`: menus, legality, the big-blind ante, empty seats, side pots); ICM (`icm.py`); the push/fold charts (`results/ninemax/icm_pushfold*.json`); the 9-max network's features and forward pass (a port of `features()` and `NineNet`); bucket lookup through `bp` (`bp_bucket`); the heads-up blueprint through `bp` | C++20, nlohmann/json, and the 7-card evaluator and hand indexer at the pinned commits the trainer uses |
 | `engines` | One interface, `decide(state) -> action distribution`. The router picks by game: 9-max tournament at 25bb or less goes to the tournament network (`models/ninemax/nm17`), or push/fold at 10bb or less; deep heads-up cash goes to the heads-up blueprint pack, which played Slumbot level or slightly ahead: +12.4 bb/100 [−16, +41], and +30.9 [−10, +72] with the defence floor, 5,000 hands each, luck-adjusted (`research/docs/2026-11-08-blueprint-speed-accuracy.md`) | core |
-| `api/` | Kestrel's own **local API** (REST, WebSocket, TCP, MCP; see below), bound to `127.0.0.1`: `POST /v1/decide`, `GET /v1/health`, `GET /v1/connectors`, `POST /v1/connectors` (add), `DELETE /v1/connectors/{name}`, `POST /v1/connectors/reload`, `POST /v1/sessions` (start), `GET /v1/sessions/{id}` (progress, bb/100 with an interval), `DELETE /v1/sessions/{id}` (stop) | cpp-httplib, IXWebSocket, standalone asio, nlohmann/json |
+| `api/` | Kestrel's own **local API** (REST and WebSocket; see below), bound to `127.0.0.1`: `POST /v1/decide`, `GET /v1/health`, `GET /v1/connectors`, `POST /v1/connectors` (add), `DELETE /v1/connectors/{name}`, `POST /v1/connectors/reload`, `POST /v1/sessions` (start), `GET /v1/sessions/{id}` (progress, bb/100 with an interval), `DELETE /v1/sessions/{id}` (stop) | cpp-httplib, IXWebSocket, standalone asio, nlohmann/json |
 | `connectors/` | The runtime that reads connector files and plays sessions over HTTP, WebSocket or MCP | cpp-httplib (with OpenSSL for https), yaml-cpp |
 | `kestreld` | The headless daemon: the API plus the session runner. **Set and forget** runs here | the above |
 | `Kestrel` (app) | Qt 6 GUI: review, trainer, spot study, hand sync, connector and session panels, and capture-only screenshots. It is a client of the same core | Qt 6 |
 
-## Interfaces: REST, WebSocket, TCP and MCP
+## Interfaces: REST and WebSocket
 
-Kestrel serves the same methods over four interfaces. The methods are `health`, `list_connectors`, `list_engines`,
+Kestrel serves the same methods two ways. The methods are `health`, `list_connectors`, `list_engines`,
 `start_session`, `list_sessions`, `session_status`, `stop_session`, `start_practice`, `practice_act`, `decide` and
-`icm_equity` (`connectors/src/gateway.cpp`). WebSocket, TCP and MCP are front doors to REST: each request is passed to the
-REST API on this computer, so the same checks apply.
+`icm_equity` (`src/connectors/gateway.rs`). The WebSocket is a front door to REST: each request is passed to the REST API on
+this computer, so the same checks apply. (A TCP socket and MCP over stdio were removed in 0.6.0: the WebSocket does what
+TCP did, and MCP handed platform text to an LLM as if it were trusted.)
 
 | Interface | Shape | For |
 |---|---|---|
 | REST | `http://127.0.0.1:<port>/v1/...` (8790 by default; on the network too with `--lan on`), e.g. `POST /v1/decide`, `GET /v1/sessions/{id}`; the live events as server-sent events on `GET /v1/events` | scripts, dashboards, the web app |
 | WebSocket | `ws://127.0.0.1:<ws-port>/` (`--ws-port`, 8791 by default; any path), JSON-RPC 2.0; after `{"method": "subscribe"}` each live event arrives as a `{"method": "event", "params": ...}` notification | live views, long-running clients |
-| TCP socket | `127.0.0.1:<tcp-port>` (`--tcp-port`, 8792 by default), newline-delimited JSON-RPC 2.0 | the lowest overhead, other languages without HTTP, simulators |
-| MCP | the same methods as MCP tools, over stdio (`kestreld mcp`) | LLMs and agents |
 
 The live events are those of `/v1/events`, each with its `seq`: `table` (a table's status changed: `starting`, `playing`,
 `finished`, `stopped` or `failed`), `deal`, `decision` and `hand` from sessions, `tournament`, `transport`,
@@ -238,7 +237,7 @@ Each port gets test vectors written by the Python code it replaces, and the C++ 
 | Connectors: user-written YAML/JSON, user-listed routes with request and response structure, HTTP(S) | done; Slumbot plays by itself |
 | `kestreld serve`: REST API and the live stream (server-sent events), tables side by side | done |
 | Web app: live tables, screens 1–N, grid, new table, light and dark themes, logo | done |
-| WebSocket, TCP and MCP interfaces | done: one JSON-RPC method table (health, list_connectors, list_engines, start/list/status/stop sessions, start_practice, practice_act, decide, icm_equity) over WebSocket `ws://127.0.0.1:8791/` (with `subscribe` for pushed events), TCP `127.0.0.1:8792` (a request per line) and MCP over stdio (`kestreld mcp`, which joins a running Kestrel or starts one quietly). Each is a front door to the REST API, so the same checks apply: the WebSocket refuses pages from other origins, TCP drops a connection whose first line is not JSON (a web page's HTTP request), and malformed requests get JSON-RPC errors. WebSocket as a connector transport: done (see Table connectors); TCP and MCP as connector transports when a platform needs them |
+| WebSocket interface | done: one JSON-RPC method table (health, list_connectors, list_engines, start/list/status/stop sessions, start_practice, practice_act, decide, icm_equity) over WebSocket `ws://127.0.0.1:8791/` (with `subscribe` for pushed events), a front door to the REST API, so the same checks apply: it refuses pages from other origins, and malformed requests get JSON-RPC errors. The TCP and MCP interfaces were removed in 0.6.0. WebSocket as a connector transport: done (see Table connectors); TCP and MCP as connector transports when a platform needs them |
 | `structured` codec: 9-max models at 2-9 handed platform tables | done 2026-11-14 (see Table connectors): `kestreld play FILE --model <9-max folder> --tournaments N`, sessions from the web app with the table drawn live (seats, stacks, ICM, the hand's log, Kestrel's options), and `POST /v1/decide` with `game: ninemax` for advice on any spot. A test platform, `testplatform/ninemax_platform.py` with `connectors/testplatform.yaml` |
 | Kestrel against Slumbot, with the defence floor (2026-11-14) | 3,000 hands: −1.9 bb/100 [−67, +56], even with Slumbot; no platform errors; 19 hands left the blueprint's tree (checked or called). The Python bot read +12.4 and +30.9 (with the floor) over 5,000 hands each; all within each other's intervals. Telling the versions apart needs tens of thousands of hands or luck adjustment (AIVAT) |
 | Defence floor in the heads-up engine | done: on 5,853 logged decisions it fires 36 times and agrees with Python on all but 5, river spots where the order of tied hands decides (Python's sort leaves it arbitrary) |

@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use super::behaviour::{soft_play, to_json as soft_json};
 use super::codec_acpc::{self, Game};
 use super::connector::{install_connector, load_connectors, remove_connector, ConnectorSpec};
-use super::gateway::{start_tcp, start_websocket};
+use super::gateway::start_websocket;
 use super::gossip::{self, Gossip};
 use super::http::{self, Handler, Request, Response, Server, Stopper};
 use super::json_util::{
@@ -68,9 +68,8 @@ pub struct ServeOptions {
     pub open_browser: bool,
     /// also listen on the network (0.0.0.0); other devices need the access token
     pub lan: bool,
-    /// JSON-RPC over WebSocket and TCP (127.0.0.1); 0 turns one off
+    /// JSON-RPC over WebSocket (127.0.0.1); 0 turns it off
     pub ws_port: u16,
-    pub tcp_port: u16,
     pub quiet: bool,
     pub nine_max_default: String,
     /// the database (kestrel.db); empty: files only
@@ -78,9 +77,11 @@ pub struct ServeOptions {
     pub token_file: String,
     /// domain names it is served under through a proxy or tunnel: only with the access token, writes only from https
     pub public_hosts: Vec<String>,
-    /// gossip with other Kestrels (docs/gossip.md): the fleet key's file (empty: off), peers to start from, this
-    /// Kestrel's own address as they reach it, and where the records are kept (empty: gossip.db beside the database)
+    /// gossip with other Kestrels over QUIC (docs/gossip.md): the fleet key's file (empty: off), where to listen
+    /// (host:port, UDP; empty: dial out only), peers to start from (host:port), this Kestrel's own address as they
+    /// reach it, and where the records are kept (empty: gossip.db beside the database)
     pub gossip_key: String,
+    pub gossip_listen: String,
     pub gossip_peers: Vec<String>,
     pub gossip_advertise: String,
     pub gossip_db: String,
@@ -109,13 +110,13 @@ impl Default for ServeOptions {
             open_browser: false,
             lan: false,
             ws_port: 8791,
-            tcp_port: 8792,
             quiet: false,
             nine_max_default: "nm51".into(),
             db: String::new(),
             token_file: String::new(),
             public_hosts: vec![],
             gossip_key: String::new(),
+            gossip_listen: String::new(),
             gossip_peers: vec![],
             gossip_advertise: String::new(),
             gossip_db: String::new(),
@@ -675,6 +676,7 @@ mod ifaddrs {
 
 /// this computer's IPv4 addresses, without loopback and link-local ones
 fn lan_addresses() -> Vec<String> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut out = vec![];
     #[cfg(target_os = "linux")]
     // SAFETY: getifaddrs fills a list that is walked read-only and freed once; AF_INET addresses are sockaddr_in,
@@ -912,9 +914,11 @@ fn start_gossip(o: &ServeOptions, book: &Arc<OpponentBook>) -> Result<Option<Arc
         format!("{}/gossip.db", o.out)
     };
     let node_key = format!("{db}.node-key");
-    let g = Arc::new(Gossip::open(gossip::Config {
+    let g = Gossip::open(gossip::Config {
         key: gossip::load_key(&o.gossip_key)?,
+        listen: o.gossip_listen.clone(),
         peers: o.gossip_peers.clone(),
+        models: installed_dir(o),
         advertise: o.gossip_advertise.clone(),
         db,
         node_key,
@@ -925,7 +929,7 @@ fn start_gossip(o: &ServeOptions, book: &Arc<OpponentBook>) -> Result<Option<Arc
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(30_000),
         ),
-    })?);
+    })?;
     let g2 = g.clone();
     book.set_hand_sink(Some(Box::new(move |platform, players, acts, shown, board| {
         let acts: Vec<Value> = acts
@@ -958,7 +962,7 @@ fn gossip_publisher(c: Arc<Ctx>, g: Arc<Gossip>) {
         let _ = g.publish(
             "health",
             "health",
-            &json!({"version": VERSION, "addr": c.o.gossip_advertise, "tables": tables, "playing": playing,
+            &json!({"version": VERSION, "addr": g.advertise(), "tables": tables, "playing": playing,
                     "models": models, "uptime_s": c.started.elapsed().as_secs()}),
         );
         for p in c.opponents.platforms().as_array().into_iter().flatten() {
@@ -983,79 +987,6 @@ fn gossip_publisher(c: Arc<Ctx>, g: Arc<Gossip>) {
             std::thread::sleep(Duration::from_millis(200));
         }
     }
-}
-
-/// a peer's request, signature checked: Ok(Some(nonce)), or Ok(None) with the refusal written
-fn gossip_peer(c: &Ctx, req: &Request, res: &mut Response) -> Option<(Arc<Gossip>, String)> {
-    let Some(g) = c.gossip.clone() else {
-        reply(res, json!({"error": "gossip is off"}), 404);
-        return None;
-    };
-    match g.check_request(
-        &req.method,
-        &req.path,
-        &req.header(gossip::HEADER),
-        &req.body,
-    ) {
-        Ok(n) => Some((g, n)),
-        Err(e) => {
-            reply(res, json!({"error": format!("refused: {e}")}), 403);
-            None
-        }
-    }
-}
-
-fn signed(g: &Gossip, req: &Request, nonce: &str, res: &mut Response, body: Vec<u8>, ctype: &str) {
-    let sig = g.sign_response(&req.path, nonce, &body);
-    res.set_header(gossip::HEADER, &sig);
-    res.status = 200;
-    res.set_content(body, ctype);
-}
-
-fn gossip_sync(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
-    let Some((g, nonce)) = gossip_peer(c, req, res) else {
-        return Ok(());
-    };
-    let ask = parse_body(req).ok_or("a JSON body")?;
-    let theirs: BTreeMap<String, i64> = ask["digest"]
-        .as_object()
-        .ok_or("digest must be an object")?
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
-        .collect();
-    let body =
-        json!({"node": g.node, "digest": g.digest()?, "records": g.missing(&theirs)?}).to_string();
-    signed(&g, req, &nonce, res, body.into_bytes(), "application/json");
-    Ok(())
-}
-
-fn gossip_push(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
-    let Some((g, nonce)) = gossip_peer(c, req, res) else {
-        return Ok(());
-    };
-    let ask = parse_body(req).ok_or("a JSON body")?;
-    let n = g.accept(&ask["records"])?;
-    signed(
-        &g,
-        req,
-        &nonce,
-        res,
-        json!({"accepted": n}).to_string().into_bytes(),
-        "application/json",
-    );
-    Ok(())
-}
-
-fn gossip_model_blob(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
-    let Some((g, nonce)) = gossip_peer(c, req, res) else {
-        return Ok(());
-    };
-    let name = req.matches.get(1).cloned().unwrap_or_default();
-    match gossip::package_model(Path::new(&installed_dir(&c.o)), &name) {
-        Ok(b) => signed(&g, req, &nonce, res, b, "application/gzip"),
-        Err(e) => reply(res, json!({"error": e}), 404),
-    }
-    Ok(())
 }
 
 fn gossip_on(c: &Ctx, res: &mut Response) -> Option<Arc<Gossip>> {
@@ -1162,12 +1093,24 @@ fn gossip_ideas(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) ->
     Ok(())
 }
 
+/// a live event to the whole fleet, not stored: {topic, data}
+fn gossip_live(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    let ask = parse_body(req).ok_or("a JSON body")?;
+    let topic = ask["topic"].as_str().ok_or("needs topic")?;
+    let id = g.live(topic, &ask["data"])?;
+    reply(res, json!({"id": id}), 200);
+    Ok(())
+}
+
 fn gossip_add_idea(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let Some(g) = gossip_on(c, res) else {
         return Ok(());
     };
     let idea = parse_body(req).ok_or("a JSON body")?;
-    let id = format!("{}-{}", g.node, gossip::now_ms());
+    let id = format!("{}-{}", g.node_hex(), gossip::now_ms());
     g.publish("idea", &id, &idea)?;
     reply(res, json!({"id": id}), 200);
     Ok(())
@@ -2408,9 +2351,6 @@ fn pre_routing(
     publics: Vec<String>,
 ) -> http::PreRouting {
     Box::new(move |req, res| {
-        if req.path.starts_with("/v1/gossip/peer/") {
-            return false; // other Kestrels: no host or token check, each route checks the fleet key's signature
-        }
         let deny = |res: &mut Response, why: &str| {
             res.status = 403;
             res.set_content(
@@ -2559,23 +2499,15 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
     if let Some(g) = gossip.clone() {
         let (c1, g1) = (ctx.clone(), g.clone());
         std::thread::spawn(move || gossip_publisher(c1, g1));
+        // everything gossip does goes into the event stream (/v1/events, the WebSocket's subscribe)
         let c2 = ctx.clone();
-        std::thread::spawn(move || g.run(move || c2.hub.quit.load(Ordering::Relaxed)));
+        g.set_event_sink(Some(Box::new(move |e| c2.hub.publish(e))));
+        g.start();
     }
     let mut srv = Server::new();
     let digits = |c: char| c.is_ascii_digit();
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-';
     srv.route("GET", "/v1/health", route(&ctx, health));
-    srv.route("POST", "/v1/gossip/peer/sync", route(&ctx, gossip_sync));
-    srv.route("POST", "/v1/gossip/peer/push", route(&ctx, gossip_push));
-    srv.route_capture(
-        "GET",
-        "/v1/gossip/peer/model/",
-        name_char,
-        (1, 64),
-        "",
-        route(&ctx, gossip_model_blob),
-    );
     srv.route("GET", "/v1/fleet", route(&ctx, fleet));
     srv.route("GET", "/v1/gossip/profiles", route(&ctx, gossip_profiles));
     srv.route("GET", "/v1/gossip/models", route(&ctx, gossip_models));
@@ -2591,6 +2523,7 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
     );
     srv.route("GET", "/v1/gossip/ideas", route(&ctx, gossip_ideas));
     srv.route("POST", "/v1/gossip/ideas", route(&ctx, gossip_add_idea));
+    srv.route("POST", "/v1/gossip/live", route(&ctx, gossip_live));
     srv.route("GET", "/v1/db", route(&ctx, db_info));
     srv.route("GET", "/v1/db/sessions", route(&ctx, db_sessions));
     srv.route("GET", "/v1/spots/similar", route(&ctx, spots_similar));
@@ -2718,14 +2651,6 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
     if o.ws_port != 0 {
         start_websocket(o.port, o.ws_port, quit.clone());
         let _ = writeln!(out, "  WebSocket ws://127.0.0.1:{}/", o.ws_port);
-    }
-    if o.tcp_port != 0 {
-        start_tcp(o.port, o.tcp_port, quit.clone());
-        let _ = writeln!(
-            out,
-            "  TCP 127.0.0.1:{} (JSON-RPC, a line each)",
-            o.tcp_port
-        );
     }
     if !pack_problem.is_empty() {
         let _ = writeln!(
