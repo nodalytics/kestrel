@@ -56,7 +56,7 @@ jobs:
           echo "commit $(git rev-parse --short HEAD); last release ${last:-none}"
           if [ -n "$last" ]; then
             echo "### Changes since $last" >> "$GITHUB_STEP_SUMMARY"
-            git log --format='- %s' "$last"..HEAD -- kestrel >> "$GITHUB_STEP_SUMMARY"
+            git log --format='- %s' "$last"..HEAD >> "$GITHUB_STEP_SUMMARY"  # the whole repository is Kestrel
           fi
       - name: tag and push
         if: ${{ !inputs.dry_run }}

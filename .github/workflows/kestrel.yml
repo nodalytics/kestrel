@@ -68,6 +68,26 @@ jobs:
         run: cmake --build build -j 4
       - name: self-test
         run: ctest --test-dir build --output-on-failure
+      - name: the access token is its owner's only (Windows; server_check.sh covers the rest)
+        if: runner.os == 'Windows'
+        run: |
+          set -u
+          T=$(mktemp -d); mkdir -p "$T/cfg"
+          echo 0123456789abcdef0123456789abcdef01234567 > "$T/cfg/token"  # an old token, its folder's access list
+          serve() {
+            ./build/kestreld.exe serve --port 18997 --lan on --ws-port 0 --tcp-port 0 --db off --pack "$T/nopack" \
+              --config "$T/cfg" --out "$T/out" > "$T/log" 2>&1 & pid=$!
+            for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:18997/v1/health && break; sleep 1; done  # the token is made first
+            kill $pid; wait $pid 2> /dev/null || true
+          }
+          serve
+          acl=$(icacls "$(cygpath -w "$T/cfg/token")"); echo "$acl"
+          echo "$acl" | grep -q 'OWNER RIGHTS:(F)' || { echo "::error::the token file does not grant its owner"; exit 1; }
+          if echo "$acl" | grep -qE 'Users|Everyone|Administrators|\(I\)'; then echo "::error::others can read the token file"; exit 1; fi
+          grep -q 0123456789abcdef0123456789abcdef01234567 "$T/cfg/token" && { echo "::error::the unprotected token was kept"; exit 1; }
+          first=$(cat "$T/cfg/token"); serve
+          [ "$(cat "$T/cfg/token")" = "$first" ] || { echo "::error::a protected token was replaced"; exit 1; }
+          echo "token file: owner and SYSTEM only; an old token replaced, a protected one kept"
       - name: the desktop app was built
         run: ls build/Kestrel* || ls -d build/Kestrel.app
 
@@ -87,9 +107,38 @@ jobs:
           if-no-files-found: error
           retention-days: 7  # the release job copies a tag's builds into the release; 128 kept builds (~9 GB) filled the quota
 
+  # every ctest test (server_check.sh included) built with AddressSanitizer and UndefinedBehaviorSanitizer: a memory
+  # error or undefined behaviour fails the run, where an ordinary build may pass by luck. ThreadSanitizer is not here:
+  # OpenMP's runtime is not instrumented, so it reports races that are not there
+  sanitizers:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y ninja-build zstd libssl-dev
+      - name: heads-up data pack
+        run: |
+          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
+            --dir pack-download
+          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x
+      - name: configure
+        run: >-
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKESTREL_QT=OFF
+          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+          "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer"
+          "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
+      - name: build
+        run: cmake --build build -j 4
+      - name: ctest
+        run: ctest --test-dir build --output-on-failure -j 4 --timeout 3600
+
   release:
     if: startsWith(github.ref, 'refs/tags/kestrel-v')
-    needs: build
+    needs: [build, sanitizers]
     runs-on: ubuntu-latest
     permissions:
       contents: write

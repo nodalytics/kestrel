@@ -100,6 +100,9 @@ if(NOT KESTREL_CORE_ONLY)
   add_library(kestrel_connectors connectors/src/connector.cpp connectors/src/store.cpp connectors/src/profile.cpp connectors/src/session.cpp connectors/src/opponents.cpp connectors/src/behaviour.cpp connectors/src/server.cpp
     connectors/src/gateway.cpp)
   target_link_libraries(kestrel_connectors PUBLIC kestrel_core PRIVATE httplib::httplib yaml-cpp::yaml-cpp ixwebsocket kestrel_sqlite)
+  if(WIN32)
+    target_link_libraries(kestrel_connectors PRIVATE advapi32)  # the token file's access list
+  endif()
   add_executable(kestreld daemon/kestreld.cpp)
   target_link_libraries(kestreld PRIVATE kestrel_core kestrel_connectors httplib::httplib)
   if(OpenMP_CXX_FOUND)
