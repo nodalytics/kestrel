@@ -3,7 +3,6 @@
 
 mod common;
 
-use std::path::PathBuf;
 use std::process::Command;
 
 fn run(program: &str, args: &[String]) {
@@ -94,7 +93,7 @@ fn selftest_cash6() {
 #[cfg(unix)]
 #[test]
 fn server_check() {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/server_check.sh");
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/server_check.sh");
     run(
         "bash",
         &[common::s(&script), env!("CARGO_BIN_EXE_kestreld").into()],
