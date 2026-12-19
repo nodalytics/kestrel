@@ -1,0 +1,90 @@
+//! What every test that reads Kestrel's data shares: where the data is, and a list of checks that reports each one
+//! (as the check programs printed them) and fails the test once, at the end, naming every check that failed.
+#![allow(dead_code)] // each test file uses part of this
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn manifest() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// the folder holding models/ninemax/ and pack/: $KESTREL_DATA, else the repository's root
+pub fn data() -> PathBuf {
+    std::env::var_os("KESTREL_DATA").map_or_else(manifest, PathBuf::from)
+}
+
+/// a 9-max network's folder
+pub fn model(name: &str) -> PathBuf {
+    data().join("models/ninemax").join(name)
+}
+
+/// the heads-up data pack: $KESTREL_PACK, else pack/ at the repository's root
+pub fn pack() -> PathBuf {
+    let p = std::env::var_os("KESTREL_PACK").map_or_else(|| data().join("pack"), PathBuf::from);
+    assert!(
+        p.join("tree.tsv").exists(),
+        "no heads-up data pack at {} (gh release download headsup-pack-run2; or set KESTREL_PACK)",
+        p.display()
+    );
+    p
+}
+
+/// the test vectors: tests/data/ at the repository's root
+pub fn testdata() -> PathBuf {
+    let p = manifest().join("tests/data");
+    assert!(
+        p.join("vectors_nm51.json").exists(),
+        "no test vectors at {}",
+        p.display()
+    );
+    p
+}
+
+pub fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// checks, printed as they run (cargo test shows them for a failing test, or with --nocapture)
+pub struct Checks {
+    t0: Instant,
+    failed: Vec<String>,
+    count: usize,
+}
+
+impl Checks {
+    pub fn new() -> Checks {
+        Checks {
+            t0: Instant::now(),
+            failed: vec![],
+            count: 0,
+        }
+    }
+
+    pub fn check(&mut self, ok: bool, what: &str) {
+        self.count += 1;
+        println!(
+            "  {:<4} {what}  [{:.1}s]",
+            if ok { "ok" } else { "FAIL" },
+            self.t0.elapsed().as_secs_f64()
+        );
+        if !ok {
+            self.failed.push(what.to_string());
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+
+    /// fails the test, naming every check that failed
+    pub fn finish(self) {
+        assert!(
+            self.failed.is_empty(),
+            "{} of {} checks failed:\n  {}",
+            self.failed.len(),
+            self.count,
+            self.failed.join("\n  ")
+        );
+    }
+}

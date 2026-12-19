@@ -1,6 +1,6 @@
 # Release Kestrel by hand: Actions -> kestrel-release -> Run workflow, with the version (e.g. 0.4.0).
 #
-# It checks the version is the one the code reports (server.cpp VERSION and kestreld's MCP version) and that the tag
+# It checks the version is the one the code reports (Cargo.toml's, which kestreld and its MCP report, and the app's) and that the tag
 # is new, creates the annotated tag kestrel-v<version> on the chosen commit (main by default) and pushes it, then
 # starts the two release builds on that tag:
 #   kestrel         builds and self-tests Linux, macOS and Windows, and publishes the GitHub Release with them
@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to release, without the v (e.g. 0.4.0); must match server.cpp VERSION"
+        description: "Version to release, without the v (e.g. 0.4.0); must match Cargo.toml's version"
         required: true
       ref:
         description: "Branch or commit to tag"
@@ -44,11 +44,11 @@ jobs:
         run: |
           set -eu
           echo "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::version must be X.Y.Z, got $VERSION"; exit 1; }
-          code=$(sed -nE 's/.*constexpr const char\* VERSION = "([^"]+)".*/\1/p' connectors/src/server.cpp)
-          mcp=$(sed -nE 's/.*mcp_stdio\(o\.port, "([^"]+)"\).*/\1/p' daemon/kestreld.cpp)
-          echo "server.cpp VERSION $code, kestreld MCP version $mcp"
-          [ "$code" = "$VERSION" ] || { echo "::error::server.cpp says $code, not $VERSION: bump it first"; exit 1; }
-          [ "$mcp" = "$VERSION" ] || { echo "::error::kestreld.cpp says $mcp, not $VERSION: bump it first"; exit 1; }
+          code=$(sed -nE '0,/^version = "([^"]+)"/s//\1/p' Cargo.toml)
+          app=$(sed -nE '0,/^version = "([^"]+)"/s//\1/p' app/Cargo.toml)
+          echo "Cargo.toml $code, app/Cargo.toml $app"
+          [ "$code" = "$VERSION" ] || { echo "::error::Cargo.toml says $code, not $VERSION: bump it first"; exit 1; }
+          [ "$app" = "$VERSION" ] || { echo "::error::app/Cargo.toml says $app, not $VERSION: bump it first"; exit 1; }
           if git ls-remote --exit-code --tags origin "refs/tags/kestrel-v$VERSION" >/dev/null; then
             echo "::error::kestrel-v$VERSION already exists"; exit 1
           fi

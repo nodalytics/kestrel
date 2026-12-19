@@ -1,7 +1,7 @@
-# Kestrel: build and self-test on Linux, macOS and Windows on every change, and publish a GitHub Release
-# with the packaged builds when a tag kestrel-v<version> is pushed; the kestrel-release workflow (run by hand) tags and
-# starts this. The self-test replays the Python reference (9-max network, ICM, the heads-up
-# blueprint on 1,160 logged Slumbot decisions); a build that does not reproduce it is not packaged.
+# Kestrel: build, lint and test on Linux, macOS and Windows on every change, and publish a GitHub Release with the
+# packaged builds when a tag kestrel-v<version> is pushed; the kestrel-release workflow (run by hand) tags and starts
+# this. The tests include every network's self-test against its Python vectors and server_check.sh against kestreld;
+# a build that does not pass them is not packaged.
 name: kestrel
 on:
   push:
@@ -19,55 +19,43 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-22.04, name: linux-x86_64, shell: bash}  # the older glibc, so the binary runs on more systems
-          - {os: macos-15, name: macos-arm64, shell: bash}  # macos-14 maps to a runner size this org does not have
-          - {os: windows-latest, name: windows-x86_64, shell: "msys2 {0}"}
+          - {os: ubuntu-22.04, name: linux-x86_64}  # the older glibc, so the binaries run on more systems
+          - {os: macos-15, name: macos-arm64}  # macos-14 maps to a runner size this org does not have
+          - {os: windows-latest, name: windows-x86_64}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        shell: ${{ matrix.shell }}
+        shell: bash
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          path-type: inherit  # gh (preinstalled on the runner) must be reachable
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-openssl mingw-w64-ucrt-x86_64-qt6-base mingw-w64-ucrt-x86_64-qt6-tools
-            git zstd tar zip
-      - if: runner.os == 'macOS'
-        run: brew install zstd ninja
-      - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y ninja-build zstd libssl-dev libgl1-mesa-dev libxkbcommon-dev
-      - if: runner.os != 'Windows'  # the desktop app; Windows takes Qt from MSYS2, built with the same compiler
-        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06  # v4.5.0
-        with:
-          version: "6.8.3"
-          cache: true
-
-      - name: heads-up data pack (for the self-test)
+      - name: tools
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then brew install zstd; fi
+          if ! command -v zstd > /dev/null; then choco install -y --no-progress zstandard; fi  # Windows, if missing
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+          cargo --version
+      - name: heads-up data pack (for the self-test and the package)
         run: |
           gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
             --dir pack-download
-          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x  # into pack/, where CMake looks
-
+          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x  # into pack/, where the tests look
       - name: version
         id: v
         run: |
           if [[ "$GITHUB_REF" == refs/tags/kestrel-v* ]]; then echo "version=${GITHUB_REF#refs/tags/kestrel-v}" >> "$GITHUB_OUTPUT"
           else echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"; fi
-
-      - name: configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DKESTREL_STATIC=ON -DKESTREL_SHIP_PACK=ON -DKESTREL_DEPLOY_QT=ON
+      - name: format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      # every platform: code behind cfg(windows) or cfg(unix) is only linted where it compiles
+      - name: clippy
+        run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - name: build
-        run: cmake --build build -j 4
-      - name: self-test
-        run: ctest --test-dir build --output-on-failure
+        run: cargo build --release --locked --workspace
+      - name: test (the self-tests and server_check.sh included)
+        run: cargo test --release --locked --workspace
       - name: the access token is its owner's only (Windows; server_check.sh covers the rest)
         if: runner.os == 'Windows'
         run: |
@@ -75,8 +63,8 @@ jobs:
           T=$(mktemp -d); mkdir -p "$T/cfg"
           echo 0123456789abcdef0123456789abcdef01234567 > "$T/cfg/token"  # an old token, its folder's access list
           serve() {
-            ./build/kestreld.exe serve --port 18997 --lan on --ws-port 0 --tcp-port 0 --db off --pack "$T/nopack" \
-              --config "$T/cfg" --out "$T/out" > "$T/log" 2>&1 & pid=$!
+            ./target/release/kestreld.exe serve --port 18997 --lan on --ws-port 0 --tcp-port 0 --db off \
+              --pack "$T/nopack" --config "$T/cfg" --out "$T/out" > "$T/log" 2>&1 & pid=$!
             for _ in $(seq 60); do curl -s -o /dev/null http://127.0.0.1:18997/v1/health && break; sleep 1; done  # the token is made first
             kill $pid; wait $pid 2> /dev/null || true
           }
@@ -88,16 +76,8 @@ jobs:
           first=$(cat "$T/cfg/token"); serve
           [ "$(cat "$T/cfg/token")" = "$first" ] || { echo "::error::a protected token was replaced"; exit 1; }
           echo "token file: owner and SYSTEM only; an old token replaced, a protected one kept"
-      - name: the desktop app was built
-        run: ls build/Kestrel* || ls -d build/Kestrel.app
-
       - name: package
-        run: |
-          pkg="kestrel-${{ steps.v.outputs.version }}-${{ matrix.name }}"
-          cmake --install build --prefix "$PWD/dist/$pkg"  # absolute: Qt's deployer refuses a relative prefix
-          cd dist
-          if [ "$RUNNER_OS" = Windows ]; then zip -qr "$pkg.zip" "$pkg"; else tar -czf "$pkg.tar.gz" "$pkg"; fi
-          ls -la
+        run: packaging/package.sh "${{ steps.v.outputs.version }}" "${{ matrix.name }}" "$PWD" "$PWD/dist"
       - uses: actions/upload-artifact@v4
         with:
           name: kestrel-${{ matrix.name }}
@@ -107,34 +87,26 @@ jobs:
           if-no-files-found: error
           retention-days: 7  # the release job copies a tag's builds into the release; 128 kept builds (~9 GB) filled the quota
 
-  # every ctest test (server_check.sh included) built with AddressSanitizer and UndefinedBehaviorSanitizer: a memory
-  # error or undefined behaviour fails the run, where an ordinary build may pass by luck. ThreadSanitizer is not here:
-  # OpenMP's runtime is not instrumented, so it reports races that are not there
+  # the tests under AddressSanitizer: the unsafe code (the OS calls behind the network address list and the Windows
+  # access list, and the bundled SQLite's boundary) is where Rust's guarantees stop. Nightly, as -Zsanitizer needs it
   sanitizers:
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
       GH_TOKEN: ${{ github.token }}
-      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
-      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      RUSTFLAGS: -Zsanitizer=address
+      RUSTDOCFLAGS: -Zsanitizer=address
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y ninja-build zstd libssl-dev
+      - run: rustup toolchain install nightly --profile minimal && rustup default nightly
       - name: heads-up data pack
         run: |
           gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
             --dir pack-download
           zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x
-      - name: configure
-        run: >-
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DKESTREL_QT=OFF
-          "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
-          "-DCMAKE_C_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer"
-          "-DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined"
-      - name: build
-        run: cmake --build build -j 4
-      - name: ctest
-        run: ctest --test-dir build --output-on-failure -j 4 --timeout 3600
+      - name: test
+        run: cargo test --release --locked -p kestrel-poker --target x86_64-unknown-linux-gnu
 
   release:
     if: startsWith(github.ref, 'refs/tags/kestrel-v')
@@ -158,6 +130,6 @@ jobs:
           Each archive holds the binaries, the web app, the heads-up data pack, the 9-max networks (nm51, the default tournament model; nm51-pro, nm51-pro2, nm46-pro, nm25-pro, the pro models, which play a poker pro's preflop way; nm46, an option for aggressive tables; nm25 and nm17, earlier champions; nm30 for bounty tournaments; nm37, experimental 6-max cash)
           and the self-test data; every build passed the self-test before it was packaged. Unpack it and
           double-click bin/kestreld (kestreld.exe on Windows): the app opens in your browser. Or open the
-          desktop app, bin/Kestrel (Kestrel.app on macOS, Kestrel.exe on Windows): the same tables, models,
-          connectors and settings, with Qt's libraries included. Check downloads against SHA256SUMS."
+          desktop app, bin/kestrel-app (kestrel-app.exe on Windows): the same tables, models, connectors and
+          settings in a window. Check downloads against SHA256SUMS."
           gh release create "$tag" dist/* --repo "$GITHUB_REPOSITORY" --title "Kestrel ${tag#kestrel-v}" --notes "$notes"

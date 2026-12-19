@@ -1,5 +1,5 @@
-build/
-build-*/
+# cargo's build output
+/target
 tmp_log.txt
 *.log
 __pycache__/
