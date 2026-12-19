@@ -1,45 +1,8 @@
-[package]
-# crates.io: "kestrel" is another project's crate; the library is still imported as kestrel
-name = "kestrel-poker"
-version = "0.6.0"
-edition = "2021"
-description = "Kestrel, the poker advisor and bot"
-license = "MIT"
-repository = "https://github.com/nodalytics/poker-analysis"
-homepage = "https://github.com/nodalytics/poker-analysis/tree/main/kestrel"
-keywords = ["poker", "holdem", "cfr", "icm", "bot"]
-categories = ["games", "command-line-utilities"]
-exclude = ["packaging/", "Dockerfile*", "target*/"]
-
-[lib]
-name = "kestrel"
-
-[dependencies]
-# threads for the batched network pass and search (each value is still summed in one fixed order)
-rayon = "1"
-# gossip between Kestrels: QUIC (quinn, on a small tokio runtime of its own), TLS 1.3 (rustls, already built in for
-# HTTPS) with throwaway certificates (rcgen), HMAC and Ed25519 (ring), and records in postcard
-postcard = { version = "1", features = ["use-std", "experimental-derive"] }
-quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
-rusqlite = { version = "0.44.0", features = ["bundled"] }
-serde = { version = "1.0.230", features = ["derive"] }
-# float_roundtrip: decimals read to the nearest double, as the C++ (nlohmann) reads them
-serde_json = { version = "1", features = ["float_roundtrip"] }
-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
-yaml-rust2 = { version = "0.13.2", default-features = false }
-
-# Windows: the access token's file and folder get an owner-only access list (no mode bits there)
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }
-
-# the desktop app (app/): its own crate, so kestreld and the library never pull in a GUI toolkit
+# Kestrel: the library and kestreld (kestrel/), and the desktop app (app/), its own crate so kestreld and the
+# library never pull in a GUI toolkit
 [workspace]
-members = [".", "app"]
+members = ["kestrel", "app"]
+resolver = "2"
 
 [profile.release]
 # the C++ is built at -O2/-O3 for the baseline CPU; no target-cpu here either, so the comparison is like for like

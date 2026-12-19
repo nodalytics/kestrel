@@ -21,11 +21,11 @@ for b in kestreld kestrel-app kestrel_selftest; do
     cp "${KESTREL_BINS:-$k/target/release}/$b$exe" "$root/bin/"
 done
 cp "$k/README.md" "$k/docs/design.md" "$share/"
-cp "$k/packaging/install-desktop.sh" "$share/"
+cp "$k/scripts/install-desktop.sh" "$share/"
 cp "$k/connectors/slumbot.yaml" "$share/connectors/"
 cp -R "$k/web" "$share/web"
 cp -R "$k/assets" "$share/assets"
-cp -R "$k/tests/data" "$share/testdata"
+cp -R "$k/kestrel/tests/data" "$share/testdata"
 
 # nm51 is the default; nm51-pro, nm51-pro2, nm46-pro, nm25-pro play a poker pro's preflop way; nm46 for aggressive
 # tables; nm25 and nm17 earlier champions; nm30 bounty (PKO) tournaments; nm37 6-max cash (experimental)

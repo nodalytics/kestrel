@@ -1,12 +1,12 @@
 # Building and testing
 
-Kestrel is Rust: the `kestrel-poker` crate (the library, `kestreld` and the check programs) and `kestrel-poker-app`
-(`app/`, the desktop app).
+Kestrel is Rust: a workspace of two crates, `kestrel/` (`kestrel-poker`: the library, `kestreld` and the check
+programs) and `app/` (`kestrel-poker-app`, the desktop app).
 
 ```
 cargo build --release --workspace
 cargo test --release --workspace          # every check, the self-tests and the server's hardening included
-target/release/kestrel_selftest --vectors tests/data --model models/ninemax/nm17 --pack pack
+target/release/kestrel_selftest --vectors kestrel/tests/data --model models/ninemax/nm17 --pack pack
 ```
 
 The self-test replays reference data written by the Python code in research's `scripts/` (in the private kestrel-research repository): `advisor_vectors.py` for 9-max, and `kestrel_hu_vectors.py` for 1,160 logged Slumbot decisions. For each decision it checks:
@@ -33,12 +33,14 @@ library's tests under AddressSanitizer.
 
 | Path | Contents |
 |---|---|
-| `src/core/` | game state (port of `ninemax_engine.Tables`), ICM, network features and forward pass, search, play rules, heads-up blueprint and buckets |
-| `src/connectors/` | the codecs (`acpc` heads-up, `structured` tables), the session runners, the server, the JSON-RPC gateway, the database, the opponent book and gossip |
-| `src/bin/kestreld.rs` | kestreld, the program Kestrel ships; the other `src/bin/` programs are checks the tests run |
+| `kestrel/src/core/` | game state (port of `ninemax_engine.Tables`), ICM, network features and forward pass, search, play rules, heads-up blueprint and buckets |
+| `kestrel/src/connectors/` | the codecs (`acpc` heads-up, `structured` tables), the session runners, the server, the JSON-RPC gateway, the database, the opponent book and gossip |
+| `kestrel/src/bin/kestreld.rs` | kestreld, the program Kestrel ships; the other `kestrel/src/bin/` programs are checks the tests run |
 | `app/` | the desktop app (egui), a client of kestreld's API |
 | `connectors/*.yaml` | connector files; `slumbot.yaml` is the worked example |
 | `testplatform/` | PokerKit tournament platforms for testing table connectors: one 9-max table (`ninemax_platform.py`), several tables with the field reported (`mtt_platform.py`, and over a WebSocket `mtt_ws_platform.py`), and the WebSocket one (`ws_platform.py`) |
-| `tests/` | the integration tests; `tests/data/` holds reference vectors from research's `scripts/advisor_vectors.py` |
+| `kestrel/tests/` | the integration tests; `kestrel/tests/data/` holds reference vectors from research's `scripts/advisor_vectors.py` |
+| `scripts/` | packaging a release (`package.sh`) and the Linux desktop entry (`install-desktop.sh`) |
+| `docker/` | the lab's compose file, deploy script and nginx site |
 | `docs/` | the design and these pages |
 | `assets/` | the logo: `logo.svg` (app icon), `logo-mark.svg` (the bird), `logo-animated.svg` (hovering, for busy states) |

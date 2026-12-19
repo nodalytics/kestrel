@@ -41,7 +41,7 @@ nm51-pro found none worth adding, although the miner finds a planted leak costin
 
 ## Measured rules
 
-Tournament models also follow two measured rules (2026-12-01, `src/core/play_rules.rs`): they never play a move their network gives less than 5% (a drawn 1% fold of AQ under the gun was the noise), and before the flop they fold a raised pot two or more others are already in unless they hold JJ+ or AK. Together +0.83 bb/100 against the network alone; five other preflop rules were measured and not added (research's `docs/2026-11-23-review-and-plan.md`, "The pro's corrections").
+Tournament models also follow two measured rules (2026-12-01, `kestrel/src/core/play_rules.rs`): they never play a move their network gives less than 5% (a drawn 1% fold of AQ under the gun was the noise), and before the flop they fold a raised pot two or more others are already in unless they hold JJ+ or AK. Together +0.83 bb/100 against the network alone; five other preflop rules were measured and not added (research's `docs/2026-11-23-review-and-plan.md`, "The pro's corrections").
 
 ## Reading opponents
 

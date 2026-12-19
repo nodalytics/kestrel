@@ -9,9 +9,9 @@ fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// the folder holding models/ninemax/ and pack/: $KESTREL_DATA, else the repository's root
+/// the folder holding models/ninemax/ and pack/: $KESTREL_DATA, else the repository's root (the crate's parent)
 pub fn data() -> PathBuf {
-    std::env::var_os("KESTREL_DATA").map_or_else(manifest, PathBuf::from)
+    std::env::var_os("KESTREL_DATA").map_or_else(|| manifest().join(".."), PathBuf::from)
 }
 
 /// a 9-max network's folder
@@ -30,7 +30,7 @@ pub fn pack() -> PathBuf {
     p
 }
 
-/// the test vectors: tests/data/ at the repository's root
+/// the test vectors: the crate's tests/data/
 pub fn testdata() -> PathBuf {
     let p = manifest().join("tests/data");
     assert!(

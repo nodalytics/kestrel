@@ -3,12 +3,12 @@
 # refuses a request that came through a public host name, even from this computer (a reverse proxy on the same machine).
 # A refused session leaves no table. Adding and removing connectors: this computer only, checked, never a shipped name, and seen at once.
 # Starts its own server on a free port with a scratch config, sessions folder and no database, and stops it by its PID.
-#   tests/server_check.sh path/to/kestreld          (exits 1 on a failure)
+#   kestrel/tests/server_check.sh path/to/kestreld          (exits 1 on a failure)
 set -u
 KD=${1:?usage: server_check.sh KESTRELD}
 T=$(mktemp -d)
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-SHIPPED=$(cd "$(dirname "$0")/../connectors" && pwd)  # the repo's connector files (slumbot: a heads-up one)
+SHIPPED=$(cd "$(dirname "$0")/../../connectors" && pwd)  # the repo's connector files (slumbot: a heads-up one)
 XDG_CONFIG_HOME="$T/xdg" "$KD" serve --port "$PORT" --lan on --public-host kestrel.test --config "$T/cfg" --out "$T/out" --db off \
     --ws-port 0 --pack "$T/nopack" --connectors "$SHIPPED" > "$T/server.log" 2>&1 &
 PID=$!

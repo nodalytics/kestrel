@@ -77,7 +77,7 @@ jobs:
           [ "$(cat "$T/cfg/token")" = "$first" ] || { echo "::error::a protected token was replaced"; exit 1; }
           echo "token file: owner and SYSTEM only; an old token replaced, a protected one kept"
       - name: package
-        run: packaging/package.sh "${{ steps.v.outputs.version }}" "${{ matrix.name }}" "$PWD" "$PWD/dist"
+        run: scripts/package.sh "${{ steps.v.outputs.version }}" "${{ matrix.name }}" "$PWD" "$PWD/dist"
       - uses: actions/upload-artifact@v4
         with:
           name: kestrel-${{ matrix.name }}

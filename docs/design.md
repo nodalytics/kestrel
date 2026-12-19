@@ -35,7 +35,7 @@ it reads, before it runs.
 
 Kestrel serves the same methods two ways. The methods are `health`, `list_connectors`, `list_engines`,
 `start_session`, `list_sessions`, `session_status`, `stop_session`, `start_practice`, `practice_act`, `decide` and
-`icm_equity` (`src/connectors/gateway.rs`). The WebSocket is a front door to REST: each request is passed to the REST API on
+`icm_equity` (`kestrel/src/connectors/gateway.rs`). The WebSocket is a front door to REST: each request is passed to the REST API on
 this computer, so the same checks apply. (A TCP socket and MCP over stdio were removed in 0.6.0: the WebSocket does what
 TCP did, and MCP handed platform text to an LLM as if it were trusted.)
 
