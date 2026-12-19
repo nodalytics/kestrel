@@ -2,13 +2,10 @@
 
 # Kestrel
 
-Kestrel is a poker advisor and self-playing bot, in Rust. It covers 9-max tournaments, with heads-up as a second
-mode. It plays by itself on platforms that offer a bot API, through connectors described in a file, and serves
-REST, WebSocket, TCP and MCP on `127.0.0.1`, with a web page and a desktop app on top. Kestrels can also share what
-they learn with each other ([gossip](docs/gossip.md)).
+Kestrel is a poker advisor and self-playing bot for 9-max tournaments, with heads-up as a second mode. It plays on
+platforms that offer a bot API, through connectors described in a file, and comes with a web page and a desktop app.
 
-Kestrel's advice is for study and its own bot tables. It has no connector for real-money sites, and it is not for
-real-time assistance there.
+Kestrel's advice is for study and its own bot tables, not for real-money sites or real-time assistance there.
 
 ## Start it
 
