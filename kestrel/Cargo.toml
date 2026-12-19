@@ -15,6 +15,8 @@ name = "kestrel"
 [dependencies]
 # threads for the batched network pass and search (each value is still summed in one fixed order)
 rayon = "1"
+# this computer's network addresses, for the "On your network" links (every system)
+if-addrs = "0.13"
 # gossip between Kestrels: QUIC (quinn, on a small tokio runtime of its own), TLS 1.3 (rustls, already built in for
 # HTTPS) with throwaway certificates (rcgen), HMAC and Ed25519 (ring), and records in postcard
 postcard = { version = "1", features = ["use-std", "experimental-derive"] }

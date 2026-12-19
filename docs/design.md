@@ -1,17 +1,20 @@
-# Kestrel, the C++ advisor: core, interfaces and connectors (phase D, started 2026-11-14)
+# Kestrel, the advisor: core, interfaces and connectors (started 2026-11-14)
 
 **Kestrel** is the advisor's new name (2026-11-14), after the small hawk that hovers, watches and strikes. The
 daemon is `kestreld` and the app is `Kestrel`; Kestrel is the repo itself; the research that feeds it (training, the Python reference) is in the private
 kestrel-research repository, and the ten networks it ships are in `models/`. Paths such as `research/...` and `archive/...` below are in that repository.
 
-Phase D of `research/docs/2026-11-11-next-phases.md`, widened on 2026-11-14: besides advising, the
+Kestrel is written in Rust: a Cargo workspace of two crates, `kestrel/` (package `kestrel-poker`, the library
+`kestrel`, `kestreld` and the check programs in `kestrel/src/bin/`) and `app/` (`kestrel-poker-app`, the desktop app
+`kestrel-app`). It was first written in C++ (from 2026-11-14) and ported to Rust against the same test vectors; where
+a measurement below was taken on the C++ build, it says so. Besides advising, the
 advisor **plays by itself** on platforms that offer a bot API, through **connectors described in a file** (YAML or
 JSON) that are added after the build, without recompiling. You give it a connector file and a session plan, start
 it, and leave it: it plays, logs every hand, and reports results with confidence intervals.
 
 ## How it reaches platforms
 
-Kestrel plays through a platform's API (HTTP, WebSocket, TCP or MCP), described in a connector file. It has no
+Kestrel plays through a platform's API (HTTP or WebSocket), described in a connector file. It has no
 screen reading and no clicking, so it cannot drive a desktop poker client. Connector files carry no declarations
 about money or bot policy (decided 2026-11-14); which platforms to connect is the user's call.
 
@@ -24,12 +27,15 @@ it reads, before it runs.
 
 | Part | What | Depends on |
 |---|---|---|
-| `core/` (library) | Card and hand types; the single-table game state (a port of `ninemax_engine.Tables`: menus, legality, the big-blind ante, empty seats, side pots); ICM (`icm.py`); the push/fold charts (`results/ninemax/icm_pushfold*.json`); the 9-max network's features and forward pass (a port of `features()` and `NineNet`); bucket lookup through `bp` (`bp_bucket`); the heads-up blueprint through `bp` | C++20, nlohmann/json, and the 7-card evaluator and hand indexer at the pinned commits the trainer uses |
+| `kestrel/src/core/` (library) | Card and hand types; the single-table game state (a port of `ninemax_engine.Tables`: menus, legality, the big-blind ante, empty seats, side pots); ICM (`icm.py`); the push/fold charts (`results/ninemax/icm_pushfold*.json`); the 9-max network's features and forward pass (a port of `features()` and `NineNet`); bucket lookup through `bp` (`bp_bucket`); the heads-up blueprint through `bp` | Rust, serde_json, rayon, and the 7-card evaluator and hand indexer at the pinned commits the trainer uses |
 | `engines` | One interface, `decide(state) -> action distribution`. The router picks by game: 9-max tournament at 25bb or less goes to the tournament network (`models/ninemax/nm17`), or push/fold at 10bb or less; deep heads-up cash goes to the heads-up blueprint pack, which played Slumbot level or slightly ahead: +12.4 bb/100 [−16, +41], and +30.9 [−10, +72] with the defence floor, 5,000 hands each, luck-adjusted (`research/docs/2026-11-08-blueprint-speed-accuracy.md`) | core |
-| `api/` | Kestrel's own **local API** (REST and WebSocket; see below), bound to `127.0.0.1`: `POST /v1/decide`, `GET /v1/health`, `GET /v1/connectors`, `POST /v1/connectors` (add), `DELETE /v1/connectors/{name}`, `POST /v1/connectors/reload`, `POST /v1/sessions` (start), `GET /v1/sessions/{id}` (progress, bb/100 with an interval), `DELETE /v1/sessions/{id}` (stop) | cpp-httplib, IXWebSocket, standalone asio, nlohmann/json |
-| `connectors/` | The runtime that reads connector files and plays sessions over HTTP, WebSocket or MCP | cpp-httplib (with OpenSSL for https), yaml-cpp |
-| `kestreld` | The headless daemon: the API plus the session runner. **Set and forget** runs here | the above |
-| `Kestrel` (app) | Qt 6 GUI: review, trainer, spot study, hand sync, connector and session panels, and capture-only screenshots. It is a client of the same core | Qt 6 |
+| `kestrel/src/connectors/server.rs` | Kestrel's own **local API** (REST and WebSocket; see below), bound to `127.0.0.1`: `POST /v1/decide`, `GET /v1/health`, `GET /v1/connectors`, `POST /v1/connectors` (add), `DELETE /v1/connectors/{name}`, `POST /v1/connectors/reload`, `POST /v1/sessions` (start), `GET /v1/sessions/{id}` (progress, bb/100 with an interval), `DELETE /v1/sessions/{id}` (stop) | Kestrel's own small HTTP server (`http.rs`), tungstenite, std threads, serde_json |
+| `kestrel/src/connectors/` | The runtime that reads connector files and plays sessions over HTTP or WebSocket | ureq 3 (rustls, for https), tungstenite, yaml-rust2, rusqlite (SQLite built in) |
+| `kestreld` (`kestrel/src/bin/kestreld.rs`) | The headless daemon: the API plus the session runner. **Set and forget** runs here | the above |
+| `Kestrel` (app, `app/`) | egui desktop app: review, trainer, spot study, hand sync, connector and session panels, and capture-only screenshots. It is a client of kestreld's local API | egui |
+
+Kestrels can also share what they learn between themselves over QUIC (`kestrel/src/connectors/gossip/`: quinn,
+rustls, ring, postcard); see [`gossip.md`](gossip.md).
 
 ## Interfaces: REST and WebSocket
 
@@ -49,12 +55,12 @@ The live events are those of `/v1/events`, each with its `seq`: `table` (a table
 `platform_error` and `replay_error`, and `practice_hand`, `practice_decision` and `practice_your_turn` from practice
 tables.
 
-Connectors use the same set of transports towards a platform: `http`, `websocket`, `tcp` (line-delimited JSON) and
-`mcp`.
+Connectors towards a platform have two transports built, `http` and `websocket`. TCP (line-delimited JSON) and MCP
+transports are not built yet.
 
 ## Two GUIs: desktop and web
 
-- **Desktop:** `Kestrel`, a Qt 6 app with tabs for tables, review, spot study, trainer, opponents, models,
+- **Desktop:** `Kestrel`, an egui app with tabs for tables, review, spot study, trainer, opponents, models,
   connectors, settings and the log. It is a client of `kestreld`'s REST API and its live events (`GET /v1/events`).
 - **Web:** `kestreld` serves a web page at `http://127.0.0.1:<port>/`, built on the REST API.
   From it you can ask for advice on a spot, manage connectors, start and stop sessions, and watch them play live.
@@ -89,23 +95,17 @@ Modern and sleek, as one design across the web page and the app:
 - **Advice as a bar:** each action's probability as a segmented bar, with the EV and the reason (network, push/fold
   chart, blueprint) in one line.
 - Keyboard first (command palette, shortcuts), responsive down to a phone width, readable contrast (WCAG AA).
-- The Qt app uses the same tokens through a QSS theme and Qt Quick-like spacing, so it does not look like a default
+- The desktop app uses the same tokens through an egui theme (`app/src/theme.rs`), so it does not look like a default
   widget app.
 
-## MCP, both ways
+## MCP and TCP
 
-- **As a connector transport:** a connector can name an MCP server instead of an HTTP base URL. That covers a
-  platform, or our own simulator, exposed as MCP tools. The file maps the hand steps to tool calls and their
-  results to fields:
-  `transport: {mcp: {command: [python, mcp_server.py]}}` (stdio) or `{mcp: {url: http://127.0.0.1:8770/mcp}}`
-  (streamable HTTP), with `hand.start: {tool: new_hand, args: {...}}`, `hand.act: {tool: act, args: {...}}`.
-- **As a server:** `kestreld --mcp` serves the advisor's own tools (`decide`, `icm_equity`, `pushfold`,
-  `start_session`, `session_status`, `stop_session`, `list_connectors`). Any MCP client, an LLM agent among them,
-  can then ask for advice or run sessions. It binds `127.0.0.1` only. The repo's Python MCP server
-  (`archive/mcp_server.py`) stays the toolkit reference.
-
-The same boundary applies: an MCP connector is still an API connector, under the same `real_money` and
-`bots_permitted` rules.
+Kestrel's own interfaces are REST and WebSocket only; `kestreld mcp` and the TCP socket were removed in 0.6.0 (see
+Interfaces). As connector transports towards a platform, `tcp` and `mcp` are not built. If a platform needs one, the
+design is unchanged: a connector names an MCP server instead of an HTTP base URL (`transport: {mcp: {command:
+[python, mcp_server.py]}}` over stdio, or `{mcp: {url: http://127.0.0.1:8770/mcp}}`), with `hand.start: {tool:
+new_hand, args: {...}}` and `hand.act: {tool: act, args: {...}}` mapping the hand steps to tool calls. An MCP connector
+is still an API connector, under the same `real_money` and `bots_permitted` rules.
 
 ## Connector files
 
@@ -160,7 +160,7 @@ kind, to}}`, kinds fold/check/call/bet/raise/allin, others such as blinds skippe
 tournament (2026-12-02) a connector also names the rest of the field: `players_left` (the players left in the whole
 tournament) and either `field_stacks` (every stack left, this table's included: a list of numbers, or
 `{at, items: {stack}}`) or `average_stack`; `payouts` is then the field's ladder, places 1.. of the whole tournament,
-of any length. Kestrel takes ICM over the field (`icm.hpp` `field_icm`: Malmuth-Harville over every player left, the
+of any length. Kestrel takes ICM over the field (`kestrel/src/core/icm.rs` `field_icm`: Malmuth-Harville over every player left, the
 others in up to 32 bins by stack), turns it into the payouts for this table's places 1..9, and plays those; with only
 `players_left` the others are put at this table's average stack. At the final table (`players_left` at most the
 players seated) the ladder is the table's payouts, as for a single table. Without these fields, or with
@@ -183,7 +183,7 @@ A field can also be a constant: `{value: "${env:KESTREL_..._USER}"}`. `answer` s
 names, and `${amount}` as the street total (`amount: to`) or the chips put in now (`add`); `"${num:amount}"` sends it
 as a number.
 
-The adapter (`core/ninemax_spot`) replays the hand into Kestrel's table: seats placed by position from the button,
+The adapter (`kestrel/src/core/ninemax_spot.rs`) replays the hand into Kestrel's table: seats placed by position from the button,
 chips rescaled to the big blind, and every bet at **its own size**, since the network reads the table state (pot,
 stacks, contributions, raise count, aggressor) rather than menu slots. Mapping sizes to the nearest menu size broke on
 real tables: a 1bb flop bet nearer an all-in than the smallest menu bet became an all-in, and a raise leaving 3 chips
@@ -201,7 +201,7 @@ answer; `reject: true` (a refused move) is answered with a check, then a fold, a
 sends a route (after busting or a closed table); `flow.start` is sent whenever the socket opens. `${nonce}` is new for
 every message (Open Poker's `client_action_id`). An action can give its size three ways: the street total (`to`),
 the chips it put in (`add`), or the stack left after it (`left`), so a platform's optional fields are not needed.
-The WebSocket uses IXWebSocket with TLS through the same OpenSSL as https, verifying the server's certificate.
+The WebSocket uses tungstenite with TLS through rustls, as https does through ureq, verifying the server's certificate.
 
 Tested against `testplatform/ws_platform.py`, the PokerKit platform speaking Open Poker's protocol (turn tokens,
 hand ids, `client_action_id`, `action_rejected` codes, busting and rejoining): 1,000 hands with 0 errors, 0 replay
@@ -219,7 +219,7 @@ of the pool on two seeds against an even share of 0.111 (rule bots, not a streng
 
 ## Verified against the Python reference
 
-Each port gets test vectors written by the Python code it replaces, and the C++ build must reproduce them:
+Each port gets test vectors written by the Python code it replaces, and Kestrel must reproduce them:
 - the game state: random hands at 2–9 players, with and without the ante, as `ninemax_check.py` checks against
   PokerKit;
 - features and network output: the same states, `features()` and logits to 1e-4;
@@ -227,7 +227,7 @@ Each port gets test vectors written by the Python code it replaces, and the C++ 
 - the Slumbot codec: the action strings in `results/slumbot*/hands.jsonl`, replayed to the same pots and legal ranges
   as `slumbot_client.py`.
 
-`kestreld --selftest` runs all of them.
+`kestrel_selftest` (`kestrel/src/bin/kestrel_selftest.rs`, run by `kestrel/tests/selftest.rs`) runs all of them, with the vectors in `kestrel/tests/data`.
 
 ## Status (2026-11-14)
 
@@ -237,23 +237,23 @@ Each port gets test vectors written by the Python code it replaces, and the C++ 
 | Connectors: user-written YAML/JSON, user-listed routes with request and response structure, HTTP(S) | done; Slumbot plays by itself |
 | `kestreld serve`: REST API and the live stream (server-sent events), tables side by side | done |
 | Web app: live tables, screens 1–N, grid, new table, light and dark themes, logo | done |
-| WebSocket interface | done: one JSON-RPC method table (health, list_connectors, list_engines, start/list/status/stop sessions, start_practice, practice_act, decide, icm_equity) over WebSocket `ws://127.0.0.1:8791/` (with `subscribe` for pushed events), a front door to the REST API, so the same checks apply: it refuses pages from other origins, and malformed requests get JSON-RPC errors. The TCP and MCP interfaces were removed in 0.6.0. WebSocket as a connector transport: done (see Table connectors); TCP and MCP as connector transports when a platform needs them |
+| WebSocket interface | done: one JSON-RPC method table (health, list_connectors, list_engines, start/list/status/stop sessions, start_practice, practice_act, decide, icm_equity) over WebSocket `ws://127.0.0.1:8791/` (with `subscribe` for pushed events), a front door to the REST API, so the same checks apply: it refuses pages from other origins, and malformed requests get JSON-RPC errors. The TCP and MCP interfaces were removed in 0.6.0. WebSocket as a connector transport: done (see Table connectors); TCP and MCP as connector transports are not built, to be added when a platform needs them |
 | `structured` codec: 9-max models at 2-9 handed platform tables | done 2026-11-14 (see Table connectors): `kestreld play FILE --model <9-max folder> --tournaments N`, sessions from the web app with the table drawn live (seats, stacks, ICM, the hand's log, Kestrel's options), and `POST /v1/decide` with `game: ninemax` for advice on any spot. A test platform, `testplatform/ninemax_platform.py` with `connectors/testplatform.yaml` |
 | Kestrel against Slumbot, with the defence floor (2026-11-14) | 3,000 hands: −1.9 bb/100 [−67, +56], even with Slumbot; no platform errors; 19 hands left the blueprint's tree (checked or called). The Python bot read +12.4 and +30.9 (with the floor) over 5,000 hands each; all within each other's intervals. Telling the versions apart needs tens of thousands of hands or luck adjustment (AIVAT) |
 | Defence floor in the heads-up engine | done: on 5,853 logged decisions it fires 36 times and agrees with Python on all but 5, river spots where the order of tied hands decides (Python's sort leaves it arbitrary) |
 | Practice tournaments (9-max models) | done: a final table from 2 to 9 players, every seat played by the chosen 9-max model (watch every decision with its probabilities) or you against it (your seat waits for your move; the model's cards and probabilities stay hidden; optional advice for your spot). Stacks carry over, blinds rise every 15 hands, busted players finish in places, ICM recomputed each hand. **Matches between models** (2026-11-27): any lineup of 2-9 seats, each a model or you (at most one seat), e.g. nm25, nm46, you, nm45 round the table; by default everyone moves one seat each tournament so position luck evens out, and a leaderboard ranks the models by mean prize per seat over the finished tournaments against an equal share, with a 95% interval (`match.json` in the table's folder at the end). Models must share a table's rules: the same ante and open-limp rule, tournament networks, and bounties for all or none; bet menus may differ, each seat playing its own (2026-11-27, for the wide-menu nm48). In the web app: Practice, "Choose the table", seat by seat; the default is you in seat 1 and the default model's game's models in turn. `POST /v1/practice` (`model`, or `seats`/`models` and `rotate`), `POST /v1/practice/{id}/act`. Practice games do not train the model: models are trained on the lab and shipped through the pipeline |
 | River buckets for 9-max models | the pack rebuilds river buckets from hand-strength cut points; against the training tables 7% of river states read the neighbouring bucket (all off by exactly one), pre-flop, flop and turn match exactly. The exact 123 MB `river_buckets.u8` can be put in the pack folder and is used when present |
-| Qt 6 app (`Kestrel`, `app/`) | started 2026-11-15: a client of the same local API. **Tables:** every table drawn as the web app draws it (seats round the oval with stacks, ICM, cards and last actions; heads-up as two seats; board and pot), this hand's log, Kestrel's decision with its probabilities, your move at a practice seat (with optional advice), a live grid of all tables, the web app's keys (1-9, g, n, t); new tables and practice tournaments. **Models:** the list, install a package (checked against its .sha256). **Connectors:** the list, check a file, add one (checked before it is copied). **Settings, as admin:** every server option in `settings.json` (ports, LAN and the access links, a new access token, the default 9-max model, re-solve iterations, TexasSolver, folders), applied by restarting the server (`POST /v1/admin/shutdown`, this computer only). **Log:** kestreld's output. It starts `kestreld start` when no server is running. **Review:** session logs from the sessions folder, each hand drawn with its result, the session's bb/100 with an interval, and the luck-adjusted result (`kestreld luck`). **Spot study:** any spot (a 2-9 handed table or heads-up) through `/v1/decide`, drawn, with every legal move's probability. **Trainer:** random pre-flop tournament spots (6-9 players, 8-30bb, ICM payouts, first in or facing an open): your move, then the model's distribution, scored by agreement. Built when Qt 6 (Widgets, Network) is found; CI builds it on Linux, macOS and Windows and the release archives carry it with Qt's libraries (`KESTREL_DEPLOY_QT`). Still to come: hand sync |
-| A database for hands, sessions and opponents | done 2026-11-16: SQLite built in (3.54.1), `kestrel.db` in the data folder; sessions, practice tables and the opponent book write to it beside their files; `kestreld db stats\|sessions\|import`, `GET /v1/db`, `/v1/db/sessions`, `/v1/hands`; checked on the test platform (32 hands, a search session, practice, imports idempotent) |
+| Desktop app (`Kestrel`, `app/`; Qt 6 at first, egui since the Rust port) | started 2026-11-15: a client of the same local API. **Tables:** every table drawn as the web app draws it (seats round the oval with stacks, ICM, cards and last actions; heads-up as two seats; board and pot), this hand's log, Kestrel's decision with its probabilities, your move at a practice seat (with optional advice), a live grid of all tables, the web app's keys (1-9, g, n, t); new tables and practice tournaments. **Models:** the list, install a package (checked against its .sha256). **Connectors:** the list, check a file, add one (checked before it is copied). **Settings, as admin:** every server option in `settings.json` (ports, LAN and the access links, a new access token, the default 9-max model, re-solve iterations, TexasSolver, folders), applied by restarting the server (`POST /v1/admin/shutdown`, this computer only). **Log:** kestreld's output. It starts `kestreld start` when no server is running. **Review:** session logs from the sessions folder, each hand drawn with its result, the session's bb/100 with an interval, and the luck-adjusted result (`kestreld luck`). **Spot study:** any spot (a 2-9 handed table or heads-up) through `/v1/decide`, drawn, with every legal move's probability. **Trainer:** random pre-flop tournament spots (6-9 players, 8-30bb, ICM payouts, first in or facing an open): your move, then the model's distribution, scored by agreement. Built with the rest of the workspace (`cargo build --release --workspace`); CI builds it on Linux, macOS and Windows. Still to come: hand sync |
+| A database for hands, sessions and opponents | done 2026-11-16: SQLite built in (3.54.1 on the C++ build; rusqlite with the bundled library now), `kestrel.db` in the data folder; sessions, practice tables and the opponent book write to it beside their files; `kestreld db stats\|sessions\|import`, `GET /v1/db`, `/v1/db/sessions`, `/v1/hands`; checked on the test platform (32 hands, a search session, practice, imports idempotent) |
 | Opponent tracking by username, then bounded exploitation | **statistics done 2026-11-15; reading over-shovers and calling stations, 2026-12-01 (README); and over-bluffers (how often a player bets first after the flop, calibrated on 660,000 HandHQ hands; README), 2026-12-02; the rest to do.** A book per platform (`<sessions>/opponents.json`, `GET /v1/opponents[?platform=]`): hands, VPIP, pre-flop raise, 3-bet (of the chances), fold to a continuation bet, post-flop aggression, went to showdown, the last 20 hands shown. Recorded after every hand, from the finished hand's whole history when the connector gives it (`last_hand`, `last_actions`, `last_shown`, `last_board`; Open Poker's `hand_result` has it), else from what Kestrel saw (which stops at its own last move, so folds after it are missed: fold to c-bet read 0% for every bot until the history was used). Shown under each seat (VPIP/raise/3-bet · hands) in the web and desktop apps, and in the desktop app's Opponents tab. Checked against the test platform's rule bots: the station reads 89% VPIP and 0% raising, the tag 14% and 11%. Requested 2026-11-14. Per platform and username, kept across sessions: hands seen, VPIP, pre-flop raise and 3-bet rates, fold to continuation bet, aggression, went-to-showdown and the hands shown; shown per seat in the web app. Exploitation only within limits that grow with the sample, and only after it measures better than the model's own play on Slumbot and the practice tables: the research's adaptive bot lost (−22.9 bb/100) when its call-down rule met a strong player, and Slumbot-specific hand reading read +12 after luck adjustment (+57 raw). A connector names where usernames are in its responses (`fields`). **Not losing to strong players** is designed in, three ways:
   1. **Safe exploitation** (Ganzfried & Sandholm): risk only what the opponent has already given away through their mistakes. Against a strong player who gives nothing away, Kestrel plays its own strategy.
   2. **Weight by the evidence** (data-biased and restricted responses, Johanson & Bowling): the opponent model counts in proportion to the sample, so a few dozen hands barely move the strategy.
   3. **Exploit measured leaks only:** deviate only where a player's statistics differ from the model's own play in that spot by more than their noise. A balanced player gives no such signal, and the call-down rule that lost to Slumbot would never have fired. |
 | Open Poker (openpoker.ai, 6-max cash over WebSocket): an account, a 6-max cash model and a connector | waiting on the user's sign-in (magic link to the account's email); protocol read from the lab (see Platforms) |
-| Search at play time: the heads-up safe river re-solve, then 9-max search | heads-up re-solve done: matches Python's `libresolve` on 121 logged river decisions (119 within 7e-4; one spot at 3e-3, float vs double normalisation through 500 CFR+ iterations); made faster on 2026-11-14: one-pass strategies, reused scratch memory, the root's subtrees on 4 threads (summed in order, so the result is the serial solve's), optional `-DKESTREL_NATIVE=ON`. On the lab: 0.68 s → 0.31 s per river decision over all 121, still matching Python. Opt-in per table. 9-max once it beats the plain network |
+| Search at play time: the heads-up safe river re-solve, then 9-max search | heads-up re-solve done: matches Python's `libresolve` on 121 logged river decisions (119 within 7e-4; one spot at 3e-3, float vs double normalisation through 500 CFR+ iterations); made faster on 2026-11-14: one-pass strategies, reused scratch memory, the root's subtrees on 4 threads (summed in order, so the result is the serial solve's), optional `-DKESTREL_NATIVE=ON` (a native-CPU CMake flag; the Rust build has none). On the lab, on the C++ build: 0.68 s → 0.31 s per river decision over all 121, still matching Python. Opt-in per table. 9-max once it beats the plain network |
 | Model and solver chosen per table | done: heads-up `hu-blueprint` with `none`, `kestrel-river` or `texassolver`; 9-max models (`nm51` the default from 2026-11-29, `nm25` before it, `nm17`; `nm51-pro` from 2026-12-06, the pro's rule set) with `none`, `search` or `search-robust` (2026-11-16); in the web and desktop apps, the API (`GET /v1/engines`, `POST /v1/sessions`, `POST /v1/decide` with `solver`) and `kestreld play --solver` |
 | TexasSolver as a solver | done: the Python bot's script and tree walk, from the blueprint's ranges on the turn and river; matches the Python bot on 12 logged decisions to 5e-7 (single-threaded, deterministic). Live it is slow, tens of seconds per turn solve here, so it suits Slumbot more than platforms with turn timers. Run as a separate program (AGPL); configured with `--texassolver BIN --texassolver-resources DIR`, and refused without the hand-ranking tables |
-| CI: Linux, macOS, Windows builds, self-test, GitHub Releases on `kestrel-v*` tags | done |
+| CI: Linux, macOS, Windows builds (formatting, clippy, `cargo test`), GitHub Releases on `kestrel-v*` tags | done |
 
 ## Platforms (searched 2026-11-14)
 
@@ -328,7 +328,7 @@ its API (unknown until access is granted) with the `acpc` codec or a structured 
 same settings as the Slumbot sessions, luck-adjusted, so the two results compare.
 
 **pokbot: not planned.** Bots are uploaded and run on the organiser's server within 5 ms a decision (stdin/stdout
-JSON), so Kestrel would have to be shipped to a third party and fit that budget (the river re-solve takes 310 ms),
+JSON), so Kestrel would have to be shipped to a third party and fit that budget (the river re-solve took 310 ms on the C++ build),
 and its installer is a `curl | sh` from a domain that is a bare IP address. It is reconsidered if it gains a remote
 API like the others.
 
@@ -336,12 +336,13 @@ API like the others.
 
 Search is a play-time technique: Libratus and Pluribus re-solved the spot in front of them when it was their turn,
 and that is where it pays. It belongs in Kestrel, not only in training.
-- **Heads-up:** the safe river re-solve (`research/blueprint/resolve.cpp`, already C++) is linked into Kestrel
-  next. It is solved from the start of the river with both blueprint ranges, and its gadget keeps every opponent
+- **Heads-up:** the safe river re-solve (a port of `research/blueprint/resolve.cpp`, now `kestrel/src/core/resolve.rs`) is in Kestrel as
+  the `kestrel-river` solver. It is solved from the start of the river with both blueprint ranges, and its gadget keeps every opponent
   hand at or below its blueprint value. It is off by default until it measures better than the blueprint against
   Slumbot or LBR.
-- **9-max tournaments (in Kestrel 2026-11-16, solvers `search` and `search-robust`):** a C++ port of
-  `research/scripts/ninemax_search.py` (`core/src/ninemax_search.cpp`), checked with `kestrel_search_match`:
+- **9-max tournaments (in Kestrel 2026-11-16, solvers `search` and `search-robust`):** a port of
+  `research/scripts/ninemax_search.py` (`kestrel/src/core/ninemax_search.rs`; measured on the C++ build, checked with
+  `kestrel_search_match`, now `kestrel/src/bin/kestrel_search_match.rs`):
   nm25 tables drawn as in training, 4,000 deals, the hero in every seat of every deal once plain and once with
   search, the gain scored deal by deal (bb/100 of ICM equity, 95% interval):
 
@@ -361,8 +362,8 @@ and that is where it pays. It belongs in Kestrel, not only in training.
   The port reproduces Python at 1,024 deals; at 256 it loses, because it plays the move with the best estimated
   value and 256 deals leave those estimates too noisy (it then picks noise). At 1,024 deals it gains against every
   kind of opponent, +3.7 to +6.2 bb/100, each interval above zero; 2,048 adds nothing (+4.20 against +4.12) at twice
-  the time. So Kestrel offers 1,024 to 4,096 deals, default 1,024 (about 2 s a decision on 8 cores). Robust search
-  at 1,024 is not yet measured in C++; at 256 it lost less than version 1 (−2.3 against −5.2).
+  the time. So Kestrel offers 1,024 to 4,096 deals, default 1,024 (about 2 s a decision on 8 cores, on the C++ build). Robust search
+  at 1,024 is not yet measured; at 256 it lost less than version 1 (−2.3 against −5.2).
 
 ## Embeddings and similarity (2026-11-16)
 
@@ -372,7 +373,7 @@ answers a question; none of it changes how Kestrel plays until a measured test s
 
 **Built:**
 
-1. **Opponent profiles** (`connectors/src/profile.cpp`). Six rates per player (VPIP, pre-flop raise, 3-bet, fold to
+1. **Opponent profiles** (`kestrel/src/connectors/profile.rs`). Six rates per player (VPIP, pre-flop raise, 3-bet, fold to
    a continuation bet, post-flop aggression frequency, went to showdown), each pulled towards the average of the
    reference types by 8 chances of prior so a short sample cannot look extreme, centred on that average and scaled
    by the types' spread, then compared by cosine similarity with six reference types (nit, tag, lag, maniac,
@@ -380,7 +381,7 @@ answers a question; none of it changes how Kestrel plays until a measured test s
    the HUD line under each seat, the desktop app's Opponents tab (type, similarity, the runner-up, who the player
    plays most like) and `GET /v1/opponents?platform=P&player=U` (`profile`, `like`). Statistics only: Kestrel does
    not change its play on them yet.
-2. **Similar spots** (`core/src/net.cpp` `embed_hidden`, `connectors/src/store.cpp`). Every decision at a 9-max
+2. **Similar spots** (`kestrel/src/core/net.rs` `embed_hidden`, `kestrel/src/connectors/store.rs`). Every decision at a 9-max
    table stores the network's last hidden layer, projected to 128 numbers by a fixed random Gaussian matrix (the
    same on every machine) and scaled to length 1, in the database's `spots` table with its hand, position and the
    move played. The nearest stored spots of the same model by cosine similarity are returned by
@@ -412,7 +413,7 @@ answers a question; none of it changes how Kestrel plays until a measured test s
 
 Kestrel records the whole table of every 9-max hand it plays (players, every action, shown cards), so it can look for
 **soft play between two of the other players**: partners who avoid betting into each other and fold to each other's
-bets. `connectors/src/behaviour.cpp` is a port of research's `table_analysis.py` soft-play test:
+bets. `kestrel/src/connectors/behaviour.rs` is a port of research's `table_analysis.py` soft-play test:
 
 - for every pair (A, B): A's bets and raises after the flop with B still in, and A's folds facing B's bet;
 - each against **logistic main effects**, A's own style and everyone's play against B, so a tight player or one that
@@ -425,8 +426,7 @@ bets. `connectors/src/behaviour.cpp` is a port of research's `table_analysis.py`
 table to leave, a report to the platform), not something Kestrel acts on.
 
 Checked three ways: against the Python version on 2,000-hand test-platform lineups (planted allies flagged, Holm p
-0.0095, and nothing on the lineup without them; p-values equal to 1e-15); and by `kestrel_behaviour_check` (ctest
-`behaviour_check`), synthetic tables of eight players with their own styles and a moving button, three seeds each: the
+0.0095, and nothing on the lineup without them; p-values equal to 1e-15); and by `kestrel_behaviour_check` (run by `kestrel/tests/behaviour.rs`), synthetic tables of eight players with their own styles and a moving button, three seeds each: the
 planted pair alone flagged every time, nobody without it. A fixed order of play flagged two innocent pairs (a
 frequent bettor acting first cuts the bets of those after it, an interaction main effects cannot hold); real tables
 rotate, and so does the check.
@@ -468,7 +468,7 @@ players and add nothing to training. Kestrel itself never deals: the platform do
 
 ## Order of work
 
-1. **Core, headless (done 2026-11-14):** the network weights in a flat file (`scripts/ninemax_export_bin.py`), the test vectors, the
+1. **Core, headless (done 2026-11-14):** the network weights in a flat file (research's `scripts/ninemax_export_bin.py`), the test vectors, the
    game state, features, the forward pass and ICM. The self-test passes on the first build: 120 hands, 1,118
    decisions. Actors, legal actions and raise sizes match exactly; features to 1.6e-5, logits to 5e-5, payoffs to
    2.4e-4 chips, ICM to 7e-7. The heads-up engine (a port of `blueprint_bot.py` over the data pack, with its
@@ -479,11 +479,11 @@ players and add nothing to training. Kestrel itself never deals: the platform do
 3. **Tournament play:** our own tournament simulator, served through the same connector interface. No public
    tournament bot arena is known. Playing networks against each other and against the clones through the advisor's
    own API tests the whole path.
-4. **GUIs:** the web page served by `kestreld` (first, since it needs no Qt), the read-only tab on the watch page,
-   then the Qt 6 app.
+4. **GUIs:** the web page served by `kestreld` (first, since it needs no desktop toolkit), the read-only tab on the watch page,
+   then the desktop app.
 
 ## Build needs
 
-CMake 3.28 or later and a C++20 compiler (g++ 13 on the lab, 14 here). The small libraries (cpp-httplib,
-nlohmann/json, yaml-cpp) are fetched by CMake. HTTPS needs the OpenSSL headers and the GUI needs Qt 6. On Debian:
-`sudo apt install libssl-dev qt6-base-dev`.
+A Rust toolchain (stable). `cargo build --release --workspace` builds both crates and `cargo test --release
+--workspace` runs every check; the crates, SQLite (bundled) and rustls are fetched or built by Cargo, so there is no
+system library to install for the library and `kestreld`. See [`build.md`](build.md).

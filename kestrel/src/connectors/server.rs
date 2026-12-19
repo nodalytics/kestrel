@@ -650,55 +650,21 @@ mod winacl {
     }
 }
 
-#[cfg(target_os = "linux")]
-mod ifaddrs {
-    use std::os::raw::{c_char, c_int, c_uint, c_void};
-    #[repr(C)]
-    pub struct Sockaddr {
-        pub family: u16,
-        pub data: [u8; 14],
-    }
-    #[repr(C)]
-    pub struct Ifaddrs {
-        pub next: *mut Ifaddrs,
-        pub name: *mut c_char,
-        pub flags: c_uint,
-        pub addr: *mut Sockaddr,
-        pub netmask: *mut Sockaddr,
-        pub ifu: *mut Sockaddr,
-        pub data: *mut c_void,
-    }
-    extern "C" {
-        pub fn getifaddrs(ifap: *mut *mut Ifaddrs) -> c_int;
-        pub fn freeifaddrs(ifa: *mut Ifaddrs);
-    }
-}
-
-/// this computer's IPv4 addresses, without loopback and link-local ones
+/// this computer's IPv4 addresses, without loopback and link-local ones (every system: if-addrs reads getifaddrs on
+/// Linux and macOS, GetAdaptersAddresses on Windows)
 fn lan_addresses() -> Vec<String> {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut out = vec![];
-    #[cfg(target_os = "linux")]
-    // SAFETY: getifaddrs fills a list that is walked read-only and freed once; AF_INET addresses are sockaddr_in,
-    // whose bytes 2..6 (after the family and port) are the address
-    unsafe {
-        let mut ifa = std::ptr::null_mut();
-        if ifaddrs::getifaddrs(&mut ifa) == 0 {
-            let mut i = ifa;
-            while !i.is_null() {
-                let a = (*i).addr;
-                if !a.is_null() && (*a).family == 2 {
-                    let d = &(*a).data;
-                    let ip = format!("{}.{}.{}.{}", d[2], d[3], d[4], d[5]);
-                    if !ip.starts_with("127.") && !ip.starts_with("169.254.") {
-                        out.push(ip);
-                    }
-                }
-                i = (*i).next;
+    let mut out: Vec<String> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|i| match i.ip() {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => {
+                Some(v4.to_string())
             }
-            ifaddrs::freeifaddrs(ifa);
-        }
-    }
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -2687,4 +2653,21 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         }
     }
     Ok(if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    /// the "On your network" links: IPv4 only, never loopback or link-local, and on a CI runner (which has a network,
+    /// on Linux, macOS and Windows alike) at least one
+    #[test]
+    fn lan_addresses_on_every_system() {
+        let a = super::lan_addresses();
+        for ip in &a {
+            let v4: std::net::Ipv4Addr = ip.parse().expect("an IPv4 address");
+            assert!(!v4.is_loopback() && !v4.is_link_local(), "{ip}");
+        }
+        if std::env::var_os("CI").is_some() {
+            assert!(!a.is_empty(), "no network address found on this runner");
+        }
+    }
 }
