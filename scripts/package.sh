@@ -23,7 +23,7 @@ done
 cp "$k/README.md" "$k/docs/design.md" "$share/"
 cp "$k/scripts/install-desktop.sh" "$share/"
 cp "$k/connectors/slumbot.yaml" "$share/connectors/"
-cp -R "$k/web" "$share/web"
+cp -R "$k/kestrel/web" "$share/web"
 cp -R "$k/assets" "$share/assets"
 cp -R "$k/kestrel/tests/data" "$share/testdata"
 

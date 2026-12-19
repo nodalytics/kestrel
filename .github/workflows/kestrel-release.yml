@@ -45,10 +45,10 @@ jobs:
           set -eu
           echo "$VERSION" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || { echo "::error::version must be X.Y.Z, got $VERSION"; exit 1; }
           code=$(sed -nE '0,/^version = "([^"]+)"/s//\1/p' kestrel/Cargo.toml)
-          app=$(sed -nE '0,/^version = "([^"]+)"/s//\1/p' app/Cargo.toml)
-          echo "kestrel/Cargo.toml $code, app/Cargo.toml $app"
+          app=$(sed -nE '0,/^version = "([^"]+)"/s//\1/p' kestrel/app/Cargo.toml)
+          echo "kestrel/Cargo.toml $code, kestrel/app/Cargo.toml $app"
           [ "$code" = "$VERSION" ] || { echo "::error::kestrel/Cargo.toml says $code, not $VERSION: bump it first"; exit 1; }
-          [ "$app" = "$VERSION" ] || { echo "::error::app/Cargo.toml says $app, not $VERSION: bump it first"; exit 1; }
+          [ "$app" = "$VERSION" ] || { echo "::error::kestrel/app/Cargo.toml says $app, not $VERSION: bump it first"; exit 1; }
           if git ls-remote --exit-code --tags origin "refs/tags/kestrel-v$VERSION" >/dev/null; then
             echo "::error::kestrel-v$VERSION already exists"; exit 1
           fi

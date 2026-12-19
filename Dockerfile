@@ -13,7 +13,7 @@ RUN cargo build --release --locked --bin kestreld --bin kestrel_selftest \
     && mkdir -p /opt/kestrel/bin /opt/kestrel/share/kestrel/connectors \
     && cp target/release/kestreld target/release/kestrel_selftest /opt/kestrel/bin/ \
     && S=/opt/kestrel/share/kestrel \
-    && cp -R web $S/web && cp -R assets $S/assets && cp -R kestrel/tests/data $S/testdata \
+    && cp -R kestrel/web $S/web && cp -R assets $S/assets && cp -R kestrel/tests/data $S/testdata \
     && cp connectors/*.yaml $S/connectors/ \
     && for m in nm51 nm51-pro nm51-pro2 nm46-pro nm25-pro nm46 nm25 nm17 nm30 nm37; do \
          mkdir -p $S/models/ninemax/$m && cp models/ninemax/$m/net.bin models/ninemax/$m/net.json $S/models/ninemax/$m/; \

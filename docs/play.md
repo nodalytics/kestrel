@@ -14,7 +14,7 @@ kestreld connectors list                               # Kestrel's own and yours
 kestreld play connectors/slumbot.yaml --hands 100 --out sessions/ts --pack pack \
     --solver texassolver --texassolver tools/TexasSolver/build/console_solver \
     --texassolver-resources tools/TexasSolver/resources   # model + solver: the blueprint with TexasSolver
-kestreld serve --pack pack --connectors connectors --web web --assets assets
+kestreld serve --pack pack --connectors connectors --web kestrel/web --assets assets
                                                        # the web app at http://127.0.0.1:8790/ with live tables
 ```
 

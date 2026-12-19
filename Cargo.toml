@@ -1,7 +1,7 @@
-# Kestrel: the library and kestreld (kestrel/), and the desktop app (app/), its own crate so kestreld and the
+# Kestrel: the library and kestreld (kestrel/), and the desktop app (kestrel/app/), its own crate so kestreld and the
 # library never pull in a GUI toolkit
 [workspace]
-members = ["kestrel", "app"]
+members = ["kestrel", "kestrel/app"]
 resolver = "2"
 
 [profile.release]

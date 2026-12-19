@@ -1,7 +1,7 @@
 # Building and testing
 
 Kestrel is Rust: a workspace of two crates, `kestrel/` (`kestrel-poker`: the library, `kestreld` and the check
-programs) and `app/` (`kestrel-poker-app`, the desktop app).
+programs) and `kestrel/app/` (`kestrel-poker-app`, the desktop app).
 
 ```
 cargo build --release --workspace
@@ -36,7 +36,8 @@ library's tests under AddressSanitizer.
 | `kestrel/src/core/` | game state (port of `ninemax_engine.Tables`), ICM, network features and forward pass, search, play rules, heads-up blueprint and buckets |
 | `kestrel/src/connectors/` | the codecs (`acpc` heads-up, `structured` tables), the session runners, the server, the JSON-RPC gateway, the database, the opponent book and gossip |
 | `kestrel/src/bin/kestreld.rs` | kestreld, the program Kestrel ships; the other `kestrel/src/bin/` programs are checks the tests run |
-| `app/` | the desktop app (egui), a client of kestreld's API |
+| `kestrel/app/` | the desktop app (egui), a client of kestreld's API |
+| `kestrel/web/` | the web page kestreld serves |
 | `connectors/*.yaml` | connector files; `slumbot.yaml` is the worked example |
 | `testplatform/` | PokerKit tournament platforms for testing table connectors: one 9-max table (`ninemax_platform.py`), several tables with the field reported (`mtt_platform.py`, and over a WebSocket `mtt_ws_platform.py`), and the WebSocket one (`ws_platform.py`) |
 | `kestrel/tests/` | the integration tests; `kestrel/tests/data/` holds reference vectors from research's `scripts/advisor_vectors.py` |

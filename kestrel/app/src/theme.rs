@@ -1,4 +1,4 @@
-//! The web app's colours (web/index.html :root), dark and light, as app/theme.h has them, and egui's look set from
+//! The web app's colours (kestrel/web/index.html :root), dark and light, as app/theme.h has them, and egui's look set from
 //! them as the Qt style sheet sets Qt's.
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};

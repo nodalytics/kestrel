@@ -33,7 +33,7 @@ Kestrel serves the same methods two ways:
 ```
 kestreld check connectors/slumbot.yaml        # what a connector talks to and the KESTREL_* variables it reads
 kestreld play connectors/slumbot.yaml --hands 1000 --out sessions/slumbot --pack pack
-kestreld serve --pack pack --connectors connectors   # the web app at http://127.0.0.1:8790/
+kestreld serve --pack pack --connectors connectors --web kestrel/web   # the web app at http://127.0.0.1:8790/
 ```
 
 ## Documentation

@@ -9,6 +9,9 @@ repository = "https://github.com/nodalytics/kestrel"
 keywords = ["poker", "holdem", "cfr", "icm", "bot"]
 categories = ["games", "command-line-utilities"]
 
+# the desktop app is its own crate (kestrel-poker-app), and the web page is data kestreld serves
+exclude = ["app/", "web/"]
+
 [lib]
 name = "kestrel"
 
