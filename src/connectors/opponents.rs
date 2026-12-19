@@ -150,9 +150,51 @@ struct Inner {
     store: Option<Arc<Store>>,
 }
 
+/// told of every finished hand the book records (gossip's calibration hands): platform, players, actions, the cards
+/// shown at showdown, board; public information only
+pub type HandSink = Box<
+    dyn Fn(&str, &[String], &[SeenAction], &BTreeMap<String, Vec<String>>, &[String]) + Send + Sync,
+>;
+
 pub struct OpponentBook {
     path: String,
     inner: Mutex<Inner>,
+    sink: Mutex<Option<HandSink>>,
+}
+
+/// one player's profile from several books (the fleet's): the counts added, the rates recomputed
+pub fn merge_stats(list: &[&Value]) -> Value {
+    let mut t = OpponentStats::default();
+    for j in list {
+        let s = from_json(j);
+        t.hands += s.hands;
+        t.vpip += s.vpip;
+        t.pfr += s.pfr;
+        t.threebet += s.threebet;
+        t.threebet_chance += s.threebet_chance;
+        t.cbet_folds += s.cbet_folds;
+        t.cbet_faced += s.cbet_faced;
+        t.aggressive += s.aggressive;
+        t.passive += s.passive;
+        t.saw_flop += s.saw_flop;
+        t.showdown += s.showdown;
+        t.preshove += s.preshove;
+        t.preshove_chance += s.preshove_chance;
+        t.bet_shown += s.bet_shown;
+        t.bluff_shown += s.bluff_shown;
+        t.open_chances += s.open_chances;
+        t.open_bets += s.open_bets;
+        t.shown.extend(s.shown);
+    }
+    while t.shown.len() > 20 {
+        t.shown.pop_front();
+    }
+    let mut j = t.to_json();
+    if let Some(o) = j.as_object_mut() {
+        o.remove("recent_x"); // the forgetting counts are each book's own
+        o.remove("recent_n");
+    }
+    j
 }
 
 fn prior_of(players: &BTreeMap<String, OpponentStats>) -> RatePrior {
@@ -187,6 +229,7 @@ impl OpponentBook {
                 unsaved: 0,
                 store: None,
             }),
+            sink: Mutex::new(None),
         }
     }
 
@@ -204,6 +247,9 @@ impl OpponentBook {
         board: &[String],
         me: &str,
     ) {
+        if let Some(f) = self.sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            f(platform, players, acts, shown, board);
+        }
         let mut g = self.lock();
         let mut in_hand: BTreeSet<&str> = players.iter().map(String::as_str).collect();
         in_hand.remove(me);
@@ -385,6 +431,10 @@ impl OpponentBook {
     }
 
     /// also save the book into the database
+    pub fn set_hand_sink(&self, f: Option<HandSink>) {
+        *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = f;
+    }
+
     pub fn set_store(&self, s: Option<Arc<Store>>) {
         self.lock().store = s;
     }

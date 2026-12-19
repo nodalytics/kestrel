@@ -15,12 +15,13 @@ use super::behaviour::{soft_play, to_json as soft_json};
 use super::codec_acpc::{self, Game};
 use super::connector::{install_connector, load_connectors, remove_connector, ConnectorSpec};
 use super::gateway::{start_tcp, start_websocket};
+use super::gossip::{self, Gossip};
 use super::http::{self, Handler, Request, Response, Server, Stopper};
 use super::json_util::{
     contains, dump_indent1, get_f64, get_str, type_name, value_bool, value_f64, value_int,
     value_str,
 };
-use super::opponents::OpponentBook;
+use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use super::store::Store;
 use crate::core::buckets::buckets_init;
@@ -77,6 +78,12 @@ pub struct ServeOptions {
     pub token_file: String,
     /// domain names it is served under through a proxy or tunnel: only with the access token, writes only from https
     pub public_hosts: Vec<String>,
+    /// gossip with other Kestrels (docs/gossip.md): the fleet key's file (empty: off), peers to start from, this
+    /// Kestrel's own address as they reach it, and where the records are kept (empty: gossip.db beside the database)
+    pub gossip_key: String,
+    pub gossip_peers: Vec<String>,
+    pub gossip_advertise: String,
+    pub gossip_db: String,
 }
 
 impl Default for ServeOptions {
@@ -108,6 +115,10 @@ impl Default for ServeOptions {
             db: String::new(),
             token_file: String::new(),
             public_hosts: vec![],
+            gossip_key: String::new(),
+            gossip_peers: vec![],
+            gossip_advertise: String::new(),
+            gossip_db: String::new(),
         }
     }
 }
@@ -207,16 +218,20 @@ impl Engines {
     }
 }
 
+/// where installed model packages are: --models' folder, else the default
+fn installed_dir(o: &ServeOptions) -> String {
+    if o.models.is_empty() {
+        default_models_dir()
+    } else {
+        o.models.clone()
+    }
+}
+
 /// the 9-max tournament networks: installed packages (verified) and plain model folders with net.json; the default
 /// first, the others by name
 fn nine_max_models(o: &ServeOptions) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
-    let installed = if o.models.is_empty() {
-        default_models_dir()
-    } else {
-        o.models.clone()
-    };
-    for m in list_models(Path::new(&installed)) {
+    for m in list_models(Path::new(&installed_dir(o))) {
         if m.verified && m.players == 9 && Path::new(&m.dir).join("net.json").exists() {
             out.push((m.name, m.dir));
         }
@@ -488,6 +503,12 @@ fn os_hex(n: usize) -> Result<String, String> {
 
 /// the access token for other devices: 40 hex digits in a file only its owner can read, created with mode 0600 in a
 /// 0700 folder; a token file others could read is replaced, since the token may have leaked
+/// a secret file readable by its owner only (0600, or an owner-only access list on Windows), made when missing or
+/// readable by others: the access token, and gossip's fleet key
+pub fn secret_file(file: &str) -> Result<String, String> {
+    access_token(file)
+}
+
 fn access_token(file: &str) -> Result<String, String> {
     let p = Path::new(file);
     let dir = p.parent().unwrap_or(Path::new(""));
@@ -839,6 +860,8 @@ struct Ctx {
     db: Option<Arc<Store>>,
     pack_problem: String,
     stopper: Mutex<Option<Stopper>>,
+    gossip: Option<Arc<Gossip>>,
+    started: std::time::Instant,
 }
 
 type Res = Result<(), String>;
@@ -869,6 +892,283 @@ fn int_param(req: &Request, k: &str, dflt: i32, lo: i32, hi: i32) -> i32 {
 
 fn parse_body(req: &Request) -> Option<Value> {
     serde_json::from_slice(&req.body).ok()
+}
+
+// ---- gossip (docs/gossip.md) ----
+
+/// the gossip set up from the options, its publishing of finished hands hooked to the opponent book; None when off
+fn start_gossip(o: &ServeOptions, book: &Arc<OpponentBook>) -> Result<Option<Arc<Gossip>>, String> {
+    if o.gossip_key.is_empty() {
+        return Ok(None);
+    }
+    let db = if !o.gossip_db.is_empty() {
+        o.gossip_db.clone()
+    } else if !o.db.is_empty() {
+        Path::new(&o.db)
+            .with_file_name("gossip.db")
+            .display()
+            .to_string()
+    } else {
+        format!("{}/gossip.db", o.out)
+    };
+    let g = Arc::new(Gossip::open(gossip::Config {
+        key: gossip::load_key(&o.gossip_key)?,
+        peers: o.gossip_peers.clone(),
+        advertise: o.gossip_advertise.clone(),
+        db,
+        // the tests' override; every 30 s otherwise
+        interval: Duration::from_millis(
+            std::env::var("KESTREL_GOSSIP_INTERVAL_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30_000),
+        ),
+    })?);
+    let g2 = g.clone();
+    book.set_hand_sink(Some(Box::new(move |platform, players, acts, shown, board| {
+        let acts: Vec<Value> = acts
+            .iter()
+            .map(|a| json!({"player": a.player, "street": a.street, "kind": a.kind}))
+            .collect();
+        let hand = json!({"platform": platform, "players": players, "actions": acts, "shown": shown, "board": board});
+        let _ = g2.publish("calibration", platform, &hand); // a hand gossip refuses is not shared
+    })));
+    Ok(Some(g))
+}
+
+/// health every minute, changed profiles every minute, installed models every five minutes
+fn gossip_publisher(c: Arc<Ctx>, g: Arc<Gossip>) {
+    let mut minute = 0u64;
+    while !c.hub.quit.load(Ordering::Relaxed) {
+        let (tables, playing) = {
+            let h = lock(&c.hub.m);
+            let playing = h
+                .tables
+                .values()
+                .filter(|t| lock(&t.st).status == "playing")
+                .count();
+            (h.tables.len(), playing)
+        };
+        let models: Vec<String> = gossip::installed_models(Path::new(&installed_dir(&c.o)))
+            .iter()
+            .filter_map(|m| m["name"].as_str().map(String::from))
+            .collect();
+        let _ = g.publish(
+            "health",
+            "health",
+            &json!({"version": VERSION, "addr": c.o.gossip_advertise, "tables": tables, "playing": playing,
+                    "models": models, "uptime_s": c.started.elapsed().as_secs()}),
+        );
+        for p in c.opponents.platforms().as_array().into_iter().flatten() {
+            let Some(p) = p["platform"].as_str() else {
+                continue;
+            };
+            for (name, stats) in c.opponents.platform(p).as_object().into_iter().flatten() {
+                let _ = g.publish_profile(p, name, stats);
+            }
+        }
+        if minute.is_multiple_of(5) {
+            for m in gossip::installed_models(Path::new(&installed_dir(&c.o))) {
+                let name = m["name"].as_str().unwrap_or("").to_string();
+                let _ = g.publish("model", &name, &m);
+            }
+        }
+        minute += 1;
+        for _ in 0..300 {
+            if c.hub.quit.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// a peer's request, signature checked: Ok(Some(nonce)), or Ok(None) with the refusal written
+fn gossip_peer(c: &Ctx, req: &Request, res: &mut Response) -> Option<(Arc<Gossip>, String)> {
+    let Some(g) = c.gossip.clone() else {
+        reply(res, json!({"error": "gossip is off"}), 404);
+        return None;
+    };
+    match g.check_request(
+        &req.method,
+        &req.path,
+        &req.header(gossip::HEADER),
+        &req.body,
+    ) {
+        Ok(n) => Some((g, n)),
+        Err(e) => {
+            reply(res, json!({"error": format!("refused: {e}")}), 403);
+            None
+        }
+    }
+}
+
+fn signed(g: &Gossip, req: &Request, nonce: &str, res: &mut Response, body: Vec<u8>, ctype: &str) {
+    let sig = g.sign_response(&req.path, nonce, &body);
+    res.set_header(gossip::HEADER, &sig);
+    res.status = 200;
+    res.set_content(body, ctype);
+}
+
+fn gossip_sync(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some((g, nonce)) = gossip_peer(c, req, res) else {
+        return Ok(());
+    };
+    let ask = parse_body(req).ok_or("a JSON body")?;
+    let theirs: BTreeMap<String, i64> = ask["digest"]
+        .as_object()
+        .ok_or("digest must be an object")?
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_i64()?)))
+        .collect();
+    let body =
+        json!({"node": g.node, "digest": g.digest()?, "records": g.missing(&theirs)?}).to_string();
+    signed(&g, req, &nonce, res, body.into_bytes(), "application/json");
+    Ok(())
+}
+
+fn gossip_push(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some((g, nonce)) = gossip_peer(c, req, res) else {
+        return Ok(());
+    };
+    let ask = parse_body(req).ok_or("a JSON body")?;
+    let n = g.accept(&ask["records"])?;
+    signed(
+        &g,
+        req,
+        &nonce,
+        res,
+        json!({"accepted": n}).to_string().into_bytes(),
+        "application/json",
+    );
+    Ok(())
+}
+
+fn gossip_model_blob(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some((g, nonce)) = gossip_peer(c, req, res) else {
+        return Ok(());
+    };
+    let name = req.matches.get(1).cloned().unwrap_or_default();
+    match gossip::package_model(Path::new(&installed_dir(&c.o)), &name) {
+        Ok(b) => signed(&g, req, &nonce, res, b, "application/gzip"),
+        Err(e) => reply(res, json!({"error": e}), 404),
+    }
+    Ok(())
+}
+
+fn gossip_on(c: &Ctx, res: &mut Response) -> Option<Arc<Gossip>> {
+    if c.gossip.is_none() {
+        reply(
+            res,
+            json!({"error": "gossip is off (kestreld serve --gossip-key FILE)"}),
+            404,
+        );
+    }
+    c.gossip.clone()
+}
+
+fn fleet(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    reply(res, g.fleet()?, 200);
+    Ok(())
+}
+
+fn limit_param(req: &Request, dflt: i64) -> i64 {
+    req.param("limit")
+        .and_then(|l| l.parse::<i64>().ok())
+        .unwrap_or(dflt)
+        .clamp(1, 10_000)
+}
+
+fn gossip_profiles(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    let platform = req.param("platform").ok_or("needs ?platform=")?.to_string();
+    let prefix = match req.param("player") {
+        Some(p) => format!("{platform}/{p}"),
+        None => format!("{platform}/"),
+    };
+    let mut by_player: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for r in g.records("profile", &prefix, 1_000_000)? {
+        let key = r["key"].as_str().unwrap_or("");
+        if req.param("player").is_some() && key != prefix {
+            continue;
+        }
+        let player = key[platform.len() + 1..].to_string();
+        by_player.entry(player).or_default().push(r["body"].clone());
+    }
+    let out: serde_json::Map<String, Value> = by_player
+        .iter()
+        .map(|(p, list)| {
+            let mut j = opponents::merge_stats(&list.iter().collect::<Vec<_>>());
+            j["kestrels"] = list.len().into();
+            (p.clone(), j)
+        })
+        .collect();
+    reply(res, json!({"platform": platform, "players": out}), 200);
+    Ok(())
+}
+
+fn gossip_models(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    reply(res, json!({"models": g.records("model", "", 10_000)?}), 200);
+    Ok(())
+}
+
+fn gossip_install(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    let ask = parse_body(req).ok_or("a JSON body")?;
+    let (Some(origin), Some(name)) = (ask["origin"].as_str(), ask["name"].as_str()) else {
+        return Err("needs origin and name".into());
+    };
+    match g.install_model(origin, name, Path::new(&installed_dir(&c.o))) {
+        Ok(v) => reply(res, v, 200), // engines load models by name when asked, so it is playable at once
+        Err(e) => reply(res, json!({"error": e}), 400),
+    }
+    Ok(())
+}
+
+fn gossip_calibration(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    let platform = req.param("platform").unwrap_or("").to_string();
+    let mut hands = g.records("calibration", &platform, limit_param(req, 1000))?;
+    if !platform.is_empty() {
+        hands.retain(|h| h["key"] == platform.as_str());
+    }
+    reply(res, json!({"hands": hands}), 200);
+    Ok(())
+}
+
+fn gossip_ideas(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    reply(
+        res,
+        json!({"ideas": g.records("idea", "", limit_param(req, 200))?}),
+        200,
+    );
+    Ok(())
+}
+
+fn gossip_add_idea(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(g) = gossip_on(c, res) else {
+        return Ok(());
+    };
+    let idea = parse_body(req).ok_or("a JSON body")?;
+    let id = format!("{}-{}", g.node, gossip::now_ms());
+    g.publish("idea", &id, &idea)?;
+    reply(res, json!({"id": id}), 200);
+    Ok(())
 }
 
 fn health(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -> Res {
@@ -2106,6 +2406,9 @@ fn pre_routing(
     publics: Vec<String>,
 ) -> http::PreRouting {
     Box::new(move |req, res| {
+        if req.path.starts_with("/v1/gossip/peer/") {
+            return false; // other Kestrels: no host or token check, each route checks the fleet key's signature
+        }
         let deny = |res: &mut Response, why: &str| {
             res.status = 403;
             res.set_content(
@@ -2232,6 +2535,7 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
             Err(e) => eprintln!("kestreld: {e}; continuing with files only"),
         }
     }
+    let gossip = start_gossip(o, &opponents)?;
     let ctx = Arc::new(Ctx {
         o: o.clone(),
         hub: Hub {
@@ -2247,11 +2551,44 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         db,
         pack_problem: pack_problem.clone(),
         stopper: Mutex::new(None),
+        gossip: gossip.clone(),
+        started: std::time::Instant::now(),
     });
+    if let Some(g) = gossip.clone() {
+        let (c1, g1) = (ctx.clone(), g.clone());
+        std::thread::spawn(move || gossip_publisher(c1, g1));
+        let c2 = ctx.clone();
+        std::thread::spawn(move || g.run(move || c2.hub.quit.load(Ordering::Relaxed)));
+    }
     let mut srv = Server::new();
     let digits = |c: char| c.is_ascii_digit();
     let name_char = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-';
     srv.route("GET", "/v1/health", route(&ctx, health));
+    srv.route("POST", "/v1/gossip/peer/sync", route(&ctx, gossip_sync));
+    srv.route("POST", "/v1/gossip/peer/push", route(&ctx, gossip_push));
+    srv.route_capture(
+        "GET",
+        "/v1/gossip/peer/model/",
+        name_char,
+        (1, 64),
+        "",
+        route(&ctx, gossip_model_blob),
+    );
+    srv.route("GET", "/v1/fleet", route(&ctx, fleet));
+    srv.route("GET", "/v1/gossip/profiles", route(&ctx, gossip_profiles));
+    srv.route("GET", "/v1/gossip/models", route(&ctx, gossip_models));
+    srv.route(
+        "POST",
+        "/v1/gossip/models/install",
+        route(&ctx, gossip_install),
+    );
+    srv.route(
+        "GET",
+        "/v1/gossip/calibration",
+        route(&ctx, gossip_calibration),
+    );
+    srv.route("GET", "/v1/gossip/ideas", route(&ctx, gossip_ideas));
+    srv.route("POST", "/v1/gossip/ideas", route(&ctx, gossip_add_idea));
     srv.route("GET", "/v1/db", route(&ctx, db_info));
     srv.route("GET", "/v1/db/sessions", route(&ctx, db_sessions));
     srv.route("GET", "/v1/spots/similar", route(&ctx, spots_similar));

@@ -65,6 +65,9 @@ fn usage() -> i32 {
                       [--public-host NAME]... (served under that domain: token only) [--config DIR]
                       [--connector-edits local|token]  who may add and remove connectors from the app
                       (local: this computer only, the default; token: any device with the access token)
+                      [--gossip-key FILE --gossip-peers URL[,URL] [--gossip-advertise URL] [--gossip-db FILE]]
+                      talk to other Kestrels holding the same key (docs/gossip.md)
+       kestreld gossip key FILE          make a fleet key (owner-only); copy the file to every Kestrel in the fleet
 "
     );
     2
@@ -675,6 +678,15 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
                 o.remote_connector_edits = v == "token";
             }
             "--config" => o.token_file = format!("{v}/token"),
+            "--gossip-key" => o.gossip_key = v,
+            "--gossip-peers" => o.gossip_peers.extend(
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            ),
+            "--gossip-advertise" => o.gossip_advertise = v,
+            "--gossip-db" => o.gossip_db = v,
             _ => return Ok(usage()),
         }
         k += 2;
@@ -883,8 +895,24 @@ fn run(args: &[String]) -> Result<i32, String> {
         "list" => Ok(list_command(args)),
         "db" => db_command(args),
         "serve" => serve_command(args),
+        "gossip" => gossip_command(args),
         _ => connector_command(args),
     }
+}
+
+/// kestreld gossip key FILE: the fleet key, made once and copied to every Kestrel in the fleet
+fn gossip_command(args: &[String]) -> Result<i32, String> {
+    if args.len() != 4 || args[2] != "key" {
+        return Ok(usage());
+    }
+    let file = &args[3];
+    let existed = Path::new(file).exists();
+    kestrel::connectors::server::secret_file(file)?;
+    println!(
+        "{} {file} (readable by you only): copy it to every Kestrel in the fleet, and start each with --gossip-key",
+        if existed { "kept" } else { "made" }
+    );
+    Ok(0)
 }
 
 fn main() {

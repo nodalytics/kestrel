@@ -4,6 +4,7 @@ pub mod behaviour;
 pub mod codec_acpc;
 pub mod connector;
 pub mod gateway;
+pub mod gossip;
 pub mod http;
 pub use crate::core::json_util;
 pub mod opponents;
