@@ -105,25 +105,28 @@ enum Frame {
     Map(Map<String, Value>, Option<String>, usize),
 }
 
-/// the most nodes a document may build, aliases counted at their full size: an alias copies its anchor's value, so
-/// nested aliases (a "billion laughs") grow exponentially from a few lines; a connector file is a few hundred nodes
-const MAX_NODES: usize = 100_000;
+/// the most a document may build, in nodes plus bytes of text (keys included), aliases counted at their full size: an
+/// alias copies its anchor's value, so nested aliases (a "billion laughs") grow exponentially from a few lines. A
+/// connector file is at most 256 KB, so a few times that is room enough
+const MAX_SIZE: usize = 4_000_000;
 
 #[derive(Default)]
 struct Builder {
     stack: Vec<Frame>,
-    anchors: HashMap<usize, (Value, usize)>, // the value and its size in nodes
+    anchors: HashMap<usize, (Value, usize)>, // the value and its size (size())
     doc: Option<Value>,
     docs: usize,
     nodes: usize,
     too_big: bool,
+    bad_key: bool,
 }
 
-/// a value's size in nodes, itself included
+/// a value's size: one per node, plus the bytes of its text and its keys
 fn size(v: &Value) -> usize {
     1 + match v {
+        Value::String(s) => s.len(),
         Value::Array(a) => a.iter().map(size).sum(),
-        Value::Object(m) => m.values().map(size).sum(),
+        Value::Object(m) => m.iter().map(|(k, x)| k.len() + size(x)).sum(),
         _ => 0,
     }
 }
@@ -142,6 +145,7 @@ impl Builder {
             }
             Some(Frame::Seq(a, _)) => a.push(v),
             Some(Frame::Map(m, key, _)) => match key.take() {
+                None if v.is_array() || v.is_object() => self.bad_key = true, // connector keys are plain text
                 None => *key = Some(key_text(&v)),
                 Some(k) => {
                     m.insert(k, v); // a repeated key: the last one, as nlohmann's o[k] = ...
@@ -163,10 +167,10 @@ fn key_text(v: &Value) -> String {
 impl MarkedEventReceiver for Builder {
     fn on_event(&mut self, ev: Event, _mark: Marker) {
         match ev {
-            _ if self.too_big => {}
+            _ if self.too_big || self.bad_key => {}
             Event::DocumentStart => self.docs += 1,
             Event::Scalar(s, style, anchor, tag) => {
-                self.nodes += 1;
+                self.nodes += 1 + s.len();
                 // inside a map awaiting a key, keep the key's own text (a key "1" or "true" stays as written)
                 let awaiting_key = matches!(self.stack.last(), Some(Frame::Map(_, None, _)));
                 let explicit = tag
@@ -198,7 +202,7 @@ impl MarkedEventReceiver for Builder {
             Event::Alias(id) => {
                 let n = self.anchors.get(&id).map_or(1, |a| a.1);
                 self.nodes += n;
-                if self.nodes > MAX_NODES {
+                if self.nodes > MAX_SIZE {
                     self.too_big = true; // before the copy, so the copying itself stays within the budget
                     return;
                 }
@@ -215,9 +219,12 @@ pub fn from_yaml(text: &str) -> Result<Value, String> {
     let mut b = Builder::default();
     let mut p = Parser::new_from_str(text);
     p.load(&mut b, false).map_err(|e| format!("yaml: {e}"))?;
-    if b.too_big || b.nodes > MAX_NODES {
+    if b.bad_key {
+        return Err("yaml: a key must be plain text, not a list or a map".into());
+    }
+    if b.too_big || b.nodes > MAX_SIZE {
         return Err(format!(
-            "yaml: the document expands past {MAX_NODES} nodes (aliases included)"
+            "yaml: the document expands past {MAX_SIZE} nodes and bytes (aliases included)"
         ));
     }
     Ok(b.doc.unwrap_or(Value::Null))
@@ -257,6 +264,20 @@ mod tests {
     fn aliases_still_resolve() {
         let v = from_yaml("a: &x {k: 1}\nb: *x\n").unwrap();
         assert_eq!(v["b"]["k"], 1);
+    }
+
+    #[test]
+    fn aliased_text_is_counted_by_its_bytes() {
+        // one 100 KB string copied 100 times: few nodes, 10 MB of text
+        let big = "x".repeat(100_000);
+        let t = format!("a: &a {big}\nb: [{}]\n", ["*a"; 100].join(", "));
+        assert!(from_yaml(&t).unwrap_err().contains("expands past"));
+    }
+
+    #[test]
+    fn keys_must_be_plain_text() {
+        let e = from_yaml("a: &a [1, 2]\n? *a\n: 3\n").unwrap_err();
+        assert!(e.contains("key must be plain text"), "{e}");
     }
 
     #[test]

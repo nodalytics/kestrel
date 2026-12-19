@@ -628,7 +628,7 @@ impl Transport for HttpTransport {
                 Ok((status, _)) if (300..400).contains(&status) => {
                     // not followed (above); a redirect's empty body must not read as "nothing yet"
                     return Err(CallError::Transport(format!(
-                        "HTTP {status}: the platform redirected {method} {url}, and redirects are not followed"
+                        "HTTP {status}: the platform redirected {method} {path}, and redirects are not followed" // no query: it may hold a key
                     )));
                 }
                 Ok((status, text)) if status < 500 => {
