@@ -3,6 +3,7 @@
 pub mod behaviour;
 pub mod codec_acpc;
 pub mod connector;
+pub mod desktop;
 pub mod gateway;
 pub mod gossip;
 pub mod http;
