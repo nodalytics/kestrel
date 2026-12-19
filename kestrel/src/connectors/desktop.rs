@@ -1,0 +1,376 @@
+//! Desktop scraping transport (`desktop.rs`): a connector transport that reads and
+//! controls the desktop instead of talking over HTTP or WebSocket. Uses rustautogui
+//! for screen capture, template matching, mouse and keyboard control.
+//!
+//! A desktop connector's transport block looks like:
+//!
+//! ```yaml
+//! transport:
+//!   type: desktop
+//!   monitor: 0
+//!   templates:
+//!     fold_button:
+//!       file: "templates/fold.png"
+//!       match_mode: Segmented
+//!       precision: 0.9
+//!   regions:
+//!     hole_cards: [700, 800, 200, 100]
+//!   actions:
+//!     fold: {template: fold_button, button: left}
+//! ```
+//!
+//! Routes use an `op` field:
+//! - `{op: state}` — capture the table state from screen (regions + templates)
+//! - `{op: find, template: name}` — find a template on screen
+//! - `{op: click, template: name}` — click the best match of a template
+//! - `{op: click, action: name}` — click a named action (looked up in `actions`)
+//! - `{op: type, text: "..."}` — type text
+//! - `{op: capture, region: name}` — save a screenshot to /tmp/glance_capture.png
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+
+use super::connector::{ConnectorSpec, Transport, Vars, CallError};
+use super::json_util::{get_int, value_str};
+
+/// a named template image, loaded from disk and searched for on screen
+struct TemplateInfo {
+    region: Option<(u32, u32, u32, u32)>,
+    match_mode: MatchMode,
+    precision: f64,
+    alias: String,
+}
+
+/// a named screen region
+#[derive(Clone, Copy)]
+struct RegionInfo {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// a named action: click a template or type text
+#[derive(Clone)]
+enum ActionInfo {
+    Click { template: String, button: MouseButton },
+    Type { text: String },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MatchMode {
+    Segmented,
+    FFT,
+}
+
+/// Wrapper that makes rustautogui's RustAutoGui `Send`. The transport is only ever
+/// used from a single session thread, so this is safe.
+struct SendGui(rustautogui::RustAutoGui);
+
+unsafe impl Send for SendGui {}
+
+/// the desktop transport: screen capture, template matching, mouse and keyboard
+pub struct DesktopTransport {
+    gui: SendGui,
+    templates: HashMap<String, TemplateInfo>,
+    regions: HashMap<String, RegionInfo>,
+    actions: HashMap<String, ActionInfo>,
+}
+
+impl DesktopTransport {
+    pub fn new(spec: &ConnectorSpec) -> Result<DesktopTransport, String> {
+        let tr = super::json_util::at(&spec.raw, "transport")?;
+        let tr = tr
+            .as_object()
+            .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
+
+        let mut raw_gui = rustautogui::RustAutoGui::new(false)
+            .map_err(|e| format!("{}: cannot initialise rustautogui: {e}", spec.name))?;
+
+        let mut templates = HashMap::new();
+        if let Some(tmpls) = tr.get("templates").and_then(Value::as_object) {
+            for (name, t) in tmpls.iter() {
+                let name = name.clone();
+                let t = t
+                    .as_object()
+                    .ok_or_else(|| format!("{}: template {name} must be an object", spec.name))?;
+                let file = t
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .ok_or_else(|| format!("{}: template {name} has no file", spec.name))?;
+                let alias = t
+                    .get("alias")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .unwrap_or_else(|| name.clone());
+                let mode = match t.get("match_mode").and_then(Value::as_str) {
+                    Some("Segmented") => MatchMode::Segmented,
+                    Some("FFT") => MatchMode::FFT,
+                    Some(other) => return Err(format!("{}: unknown match_mode {}", spec.name, other)),
+                    None => MatchMode::Segmented,
+                };
+                let precision = t
+                    .get("precision")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.9);
+                let region = t.get("region").and_then(|r| {
+                    let a = r.as_array()?;
+                    if a.len() != 4 {
+                        return None;
+                    }
+                    Some((
+                        get_int(&a[0]).ok()? as u32,
+                        get_int(&a[1]).ok()? as u32,
+                        get_int(&a[2]).ok()? as u32,
+                        get_int(&a[3]).ok()? as u32,
+                    ))
+                });
+                let info = TemplateInfo {
+                    region,
+                    match_mode: mode,
+                    precision,
+                    alias,
+                };
+                let mm = match info.match_mode {
+                    MatchMode::Segmented => rustautogui::MatchMode::Segmented,
+                    MatchMode::FFT => rustautogui::MatchMode::FFT,
+                };
+                let region_opt = info.region.map(|(x, y, w, h)| (x, y, w, h));
+                raw_gui.prepare_template_from_file(&file, region_opt, mm).map_err(|e| {
+                    format!("{}: cannot load template {name} from {file}: {e}", spec.name)
+                })?;
+                templates.insert(name, info);
+            }
+        }
+
+        let mut regions = HashMap::new();
+        if let Some(regs) = tr.get("regions").and_then(Value::as_object) {
+            for (name, r) in regs.iter() {
+                let name = name.clone();
+                let a = r
+                    .as_array()
+                    .ok_or_else(|| format!("{}: region {name} must be [x, y, w, h]", spec.name))?;
+                if a.len() != 4 {
+                    return Err(format!("{}: region {name} must have 4 values", spec.name));
+                }
+                regions.insert(
+                    name,
+                    RegionInfo {
+                        x: get_int(&a[0])? as u32,
+                        y: get_int(&a[1])? as u32,
+                        w: get_int(&a[2])? as u32,
+                        h: get_int(&a[3])? as u32,
+                    },
+                );
+            }
+        }
+
+        let mut actions = HashMap::new();
+        if let Some(acts) = tr.get("actions").and_then(Value::as_object) {
+            for (name, a) in acts.iter() {
+                let name = name.clone();
+                let a = a
+                    .as_object()
+                    .ok_or_else(|| format!("{}: action {name} must be an object", spec.name))?;
+                if let Some(template) = a.get("template").and_then(Value::as_str) {
+                    let button = match a.get("button").and_then(Value::as_str) {
+                        Some("left") => MouseButton::Left,
+                        Some("right") => MouseButton::Right,
+                        Some("middle") => MouseButton::Middle,
+                        Some(other) => return Err(format!("{}: unknown button {}", spec.name, other)),
+                        None => MouseButton::Left,
+                    };
+                    actions.insert(
+                        name,
+                        ActionInfo::Click {
+                            template: template.to_string(),
+                            button,
+                        },
+                    );
+                } else if let Some(text) = a.get("type").and_then(Value::as_str) {
+                    actions.insert(name, ActionInfo::Type { text: text.to_string() });
+                } else {
+                    return Err(format!("{}: action {name} needs a template or type", spec.name));
+                }
+            }
+        }
+
+        Ok(DesktopTransport {
+            gui: SendGui(raw_gui),
+            templates,
+            regions,
+            actions,
+        })
+    }
+
+    /// find a stored template on screen, return the best match location
+    fn find_template(&mut self, name: &str) -> Result<Option<(u32, u32, f32)>, String> {
+        let info = self
+            .templates
+            .get(name)
+            .ok_or_else(|| format!("no template {name}"))?;
+        let alias = &info.alias;
+        let found = self
+            .gui
+            .0
+            .find_stored_image_on_screen(info.precision as f32, alias)
+            .map_err(|e| format!("template search for {name} failed: {e}"))?;
+        Ok(found.and_then(|locs| locs.into_iter().next().map(|(x, y, c)| (x, y, c))))
+    }
+
+    /// click at the best match of a template
+    fn click_template(&mut self, name: &str, button: MouseButton) -> Result<(), String> {
+        let (x, y, _) = self
+            .find_template(name)?
+            .ok_or_else(|| format!("template {name} not found on screen"))?;
+        self.gui
+            .0
+            .move_mouse_to_pos(x, y, 0.5)
+            .map_err(|e| format!("cannot move mouse: {e}"))?;
+        match button {
+            MouseButton::Left => self.gui.0.left_click().map_err(|e| format!("cannot click: {e}"))?,
+            MouseButton::Right => self.gui.0.right_click().map_err(|e| format!("cannot click: {e}"))?,
+            MouseButton::Middle => self.gui.0.middle_click().map_err(|e| format!("cannot click: {e}"))?,
+        }
+        Ok(())
+    }
+
+    /// perform a named action from the connector's `actions` map
+    fn do_action(&mut self, name: &str) -> Result<(), String> {
+        let action = self
+            .actions
+            .get(name)
+            .ok_or_else(|| format!("no action {name}"))?
+            .clone();
+        match action {
+            ActionInfo::Click { template, button } => self.click_template(&template, button),
+            ActionInfo::Type { text } => self
+                .gui
+                .0
+                .keyboard_input(&text)
+                .map_err(|e| format!("cannot type: {e}")),
+        }
+    }
+
+    /// read all configured regions and templates, build a JSON document for the session
+    fn read_state(&mut self) -> Result<Value, String> {
+        let mut doc = json!({});
+        for (name, region) in &self.regions {
+            doc["regions"][name] = json!({
+                "x": region.x,
+                "y": region.y,
+                "w": region.w,
+                "h": region.h,
+            });
+        }
+        // clone template names so we can borrow self mutably for find_template
+        let names: Vec<String> = self.templates.keys().cloned().collect();
+        for name in &names {
+            match self.find_template(name)? {
+                Some((x, y, conf)) => {
+                    doc["templates"][name] = json!({
+                        "found": true,
+                        "x": x,
+                        "y": y,
+                        "confidence": conf,
+                    });
+                }
+                None => {
+                    doc["templates"][name] = json!({"found": false});
+                }
+            }
+        }
+        Ok(doc)
+    }
+}
+
+impl Transport for DesktopTransport {
+    fn call(&mut self, route: &Value, _vars: &Vars) -> Result<Value, CallError> {
+        let op = value_str(route, "op", "state")?;
+        match op.as_str() {
+            "state" => self.read_state().map_err(|e| CallError::Other(e)),
+            "find" => {
+                let template = route
+                    .get("template")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CallError::Other("route.find needs a template".into()))?;
+                match self.find_template(template)? {
+                    Some((x, y, conf)) => Ok(json!({
+                        "found": true,
+                        "x": x,
+                        "y": y,
+                        "confidence": conf,
+                    })),
+                    None => Ok(json!({"found": false})),
+                }
+            }
+            "click" => {
+                // either a named action or an inline template
+                if let Some(action) = route.get("action").and_then(Value::as_str) {
+                    self.do_action(action)
+                        .map(|_| json!({"ok": true}))
+                        .map_err(|e| CallError::Other(e))?;
+                } else {
+                    let template = route
+                        .get("template")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| CallError::Other("route.click needs a template".into()))?;
+                    let button = match value_str(route, "button", "left")?.as_str() {
+                        "right" => MouseButton::Right,
+                        "middle" => MouseButton::Middle,
+                        _ => MouseButton::Left,
+                    };
+                    self.click_template(&template, button)
+                        .map(|_| json!({"ok": true}))
+                        .map_err(|e| CallError::Other(e))?;
+                }
+                Ok(json!({"ok": true}))
+            }
+            "type" => {
+                let text = route
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CallError::Other("route.type needs text".into()))?;
+                self.gui
+                    .0
+                    .keyboard_input(text)
+                    .map(|_| json!({"ok": true}))
+                    .map_err(|e| CallError::Other(e.to_string()))
+            }
+            "capture" => {
+                let region_name = route
+                    .get("region")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| CallError::Other("route.capture needs a region".into()))?;
+                let _region = self
+                    .regions
+                    .get(region_name)
+                    .ok_or_else(|| CallError::Other(format!("no region {region_name}")))?;
+                self.gui
+                    .0
+                    .save_screenshot("/tmp/glance_capture.png")
+                    .map(|_| {
+                        json!({
+                            "region": region_name,
+                            "saved": "/tmp/glance_capture.png",
+                        })
+                    })
+                    .map_err(|e| CallError::Other(format!("cannot capture screen: {e}")))
+            }
+            other => Err(CallError::Other(format!("unknown desktop op {other}"))),
+        }
+    }
+
+    fn streaming(&self) -> bool {
+        false
+    }
+}
