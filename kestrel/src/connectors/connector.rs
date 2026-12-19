@@ -277,9 +277,8 @@ fn rand_u32() -> u32 {
     u32::from_ne_bytes(b)
 }
 
-fn getrandom(b: &mut [u8]) -> std::io::Result<()> {
-    use std::io::Read;
-    std::fs::File::open("/dev/urandom")?.read_exact(b)
+fn getrandom(b: &mut [u8]) -> Result<(), ring::error::Unspecified> {
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), b)
 }
 
 /// Remove the connector of that name from a folder; false if the folder has none.

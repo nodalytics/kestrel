@@ -494,9 +494,8 @@ impl Hub {
 /// a fresh hex digit string from the OS
 fn os_hex(n: usize) -> Result<String, String> {
     let mut b = vec![0u8; n];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut b))
-        .map_err(|e| format!("no random source: {e}"))?;
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b)
+        .map_err(|_| "no random source".to_string())?;
     Ok(b.iter()
         .map(|x| b"0123456789abcdef"[(x & 15) as usize] as char)
         .collect())

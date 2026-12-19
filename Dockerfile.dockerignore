@@ -4,6 +4,5 @@ pack/
 .git/
 .github/
 .claude/
-kestrel/app/
 testplatform/
 docs/
