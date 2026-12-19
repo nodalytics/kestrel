@@ -22,6 +22,9 @@ const SKEW_S: i64 = 300;
 const KEEP: i64 = 100_000;
 /// a model download
 const MAX_MODEL: u64 = 256 << 20;
+/// how far a record's seq may run ahead of the last one held from its Kestrel: one forged near i64::MAX would
+/// otherwise shut out that Kestrel's real records for good
+const MAX_JUMP: i64 = 1_000_000;
 
 pub const HEADER: &str = "X-Kestrel-Gossip";
 
@@ -543,6 +546,9 @@ impl Gossip {
         if seq <= have {
             return Ok(false);
         }
+        if seq > have + MAX_JUMP {
+            return Err("a record's seq jumps too far ahead".into());
+        }
         db.execute(
             "INSERT INTO digest (origin, seq) VALUES (?1, ?2) ON CONFLICT (origin) DO UPDATE SET seq = ?2",
             params![origin, seq],
@@ -601,6 +607,9 @@ impl Gossip {
         let tx = g.db.transaction().map_err(db_err)?;
         let mut n = 0;
         for r in list {
+            if r["origin"] == self.node.as_str() {
+                continue; // our own records come only from us
+            }
             // one bad record is refused alone: the rest of the batch is still good
             if let Ok(true) = Self::insert(&tx, r) {
                 n += 1;
@@ -1082,6 +1091,20 @@ mod tests {
             json!({"origin": a.node, "seq": 9, "kind": "secrets", "key": "k", "at": 0, "body": {}}),
         );
         assert_eq!(b.accept(&Value::Array(recs)).unwrap(), 1);
+        // a record claiming to be b's own, and one numbered far ahead
+        let forged = json!([
+            {"origin": b.node, "seq": 50, "kind": "health", "key": "health", "at": 0, "body": {"version": "x"}},
+            {"origin": a.node, "seq": i64::MAX, "kind": "idea", "key": "9", "at": 0, "body": {"title": "x", "text": "t"}}
+        ]);
+        assert_eq!(b.accept(&forged).unwrap(), 0);
+        assert!(b.records("health", "", 10).unwrap().is_empty());
+        a.publish("idea", "3", &json!({"title": "next", "text": "t"}))
+            .unwrap();
+        assert_eq!(
+            b.accept(&Value::Array(a.missing(&b.digest().unwrap()).unwrap()))
+                .unwrap(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }

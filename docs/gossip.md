@@ -42,7 +42,10 @@ kestreld serve --gossip-key FILE --gossip-peers http://other-host:8790 [--gossip
 Every request and every answer is signed with HMAC-SHA256 over the method, the path, a timestamp, a nonce and the
 body. A request more than five minutes off, or with a nonce already used, is refused, so a captured request cannot be
 replayed. Anyone without the key is refused. Anyone **with** the key is trusted, including to speak for another
-Kestrel: treat the key like the access token.
+Kestrel, and to name addresses this Kestrel will call (in health records): treat the key like the access token, and
+give it only to Kestrels you run. Two limits hold even against a member: records claiming to be this Kestrel's own are
+refused, and a record's number may run at most a million ahead of the last one held from its Kestrel, so a forged one
+cannot shut the real one out.
 
 The signature proves who sent a message, not that nobody read it. Across the internet, run gossip over HTTPS (a
 proxy) or an SSH tunnel.
