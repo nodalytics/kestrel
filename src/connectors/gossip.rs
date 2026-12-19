@@ -5,6 +5,7 @@
 
 use ring::hmac;
 use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +37,8 @@ pub struct Config {
     /// this Kestrel's own address as the others reach it; empty: others never call it
     pub advertise: String,
     pub db: String,
+    /// this Kestrel's own secret (owner-only, made when missing): its signing key and so its node id
+    pub node_key: String,
     pub interval: Duration,
 }
 
@@ -55,7 +58,10 @@ struct Inner {
 }
 
 pub struct Gossip {
+    /// the first 8 bytes of SHA-256 of the public key, in hex: a record under this id is signed by its key
     pub node: String,
+    signer: Ed25519KeyPair,
+    public: String,
     advertise: String,
     seeds: Vec<String>,
     interval: Duration,
@@ -106,11 +112,12 @@ fn db_err(e: rusqlite::Error) -> String {
     format!("gossip database: {e}")
 }
 
+/// user_version 2: records carry their Kestrel's public key and signature (version 1, unsigned, is dropped)
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS records (
     origin TEXT NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, at INTEGER NOT NULL,
-    body TEXT NOT NULL, PRIMARY KEY (origin, seq));
+    body TEXT NOT NULL, pub TEXT NOT NULL, sig TEXT NOT NULL, PRIMARY KEY (origin, seq));
 CREATE INDEX IF NOT EXISTS records_kind ON records (kind, key);
 -- the highest seq seen per Kestrel: it survives replaced and pruned records
 CREATE TABLE IF NOT EXISTS digest (origin TEXT PRIMARY KEY, seq INTEGER NOT NULL);
@@ -357,6 +364,16 @@ fn appended(kind: &str) -> bool {
     kind == "calibration" || kind == "idea"
 }
 
+/// a node id from its public key
+fn node_of(public: &[u8]) -> String {
+    hex(&ring::digest::digest(&ring::digest::SHA256, public).as_ref()[..8])
+}
+
+/// what a record's signature covers: every field, the body as the exact text signed
+fn record_message(origin: &str, seq: i64, kind: &str, key: &str, at: i64, body: &str) -> Vec<u8> {
+    format!("kestrel-gossip-record\n{origin}\n{seq}\n{kind}\n{key}\n{at}\n{body}").into_bytes()
+}
+
 fn node_ok(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -375,22 +392,30 @@ impl Gossip {
             .map_err(db_err)?;
         db.execute_batch("PRAGMA synchronous = NORMAL;")
             .map_err(db_err)?;
+        let version: i64 = db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_err)?;
+        if version < 2 {
+            db.execute_batch("DROP TABLE IF EXISTS records; DROP TABLE IF EXISTS digest;")
+                .map_err(db_err)?;
+        }
         db.execute_batch(SCHEMA).map_err(db_err)?;
-        let node = match db
-            .query_row("SELECT v FROM meta WHERE k = 'node'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()
-            .map_err(db_err)?
-        {
-            Some(n) => n,
-            None => {
-                let n = random_hex(8);
-                db.execute("INSERT INTO meta (k, v) VALUES ('node', ?1)", params![n])
-                    .map_err(db_err)?;
-                n
-            }
-        };
+        db.execute_batch("PRAGMA user_version = 2;")
+            .map_err(db_err)?;
+        let secret = crate::connectors::server::secret_file(&cfg.node_key)?;
+        let seed = ring::digest::digest(
+            &ring::digest::SHA256,
+            format!("kestrel-gossip-node\n{secret}").as_bytes(),
+        );
+        let signer = Ed25519KeyPair::from_seed_unchecked(seed.as_ref())
+            .map_err(|_| "gossip: cannot make this Kestrel's signing key".to_string())?;
+        let public = hex(signer.public_key().as_ref());
+        let node = node_of(signer.public_key().as_ref());
+        db.execute(
+            "INSERT INTO meta (k, v) VALUES ('node', ?1) ON CONFLICT (k) DO UPDATE SET v = ?1",
+            params![node],
+        )
+        .map_err(db_err)?;
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             .max_redirects(0)
@@ -405,6 +430,8 @@ impl Gossip {
             .collect();
         Ok(Gossip {
             node,
+            signer,
+            public,
             advertise: cfg.advertise.trim_end_matches('/').to_string(),
             seeds,
             interval: cfg.interval,
@@ -533,7 +560,30 @@ impl Gossip {
         let kind = r["kind"].as_str().ok_or("a record's kind")?;
         let key = r["key"].as_str().ok_or("a record's key")?;
         let at = r["at"].as_i64().ok_or("a record's time")?;
-        let body = clean(kind, key, &r["body"])?;
+        // the body is the exact text its Kestrel signed; it must already be clean, nothing dropped
+        let text = r["body"]
+            .as_str()
+            .filter(|t| t.len() <= MAX_BODY)
+            .ok_or("a record's body")?;
+        let body: Value = serde_json::from_str(text).map_err(|_| "a record's body is not JSON")?;
+        if clean(kind, key, &body)? != body {
+            return Err(format!("gossip {kind}: fields outside its kind"));
+        }
+        let public = r["pub"]
+            .as_str()
+            .and_then(unhex)
+            .filter(|p| p.len() == 32)
+            .ok_or("a record's public key")?;
+        if node_of(&public) != origin {
+            return Err("a record whose key is not its origin's".into());
+        }
+        let sig = r["sig"]
+            .as_str()
+            .and_then(unhex)
+            .ok_or("an unsigned record")?;
+        UnparsedPublicKey::new(&ED25519, &public)
+            .verify(&record_message(origin, seq, kind, key, at, text), &sig)
+            .map_err(|_| "a record with a bad signature".to_string())?;
         let have: i64 = db
             .query_row(
                 "SELECT seq FROM digest WHERE origin = ?1",
@@ -571,8 +621,9 @@ impl Gossip {
             .map_err(db_err)?;
         }
         db.execute(
-            "INSERT INTO records (origin, seq, kind, key, at, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![origin, seq, kind, key, at, body.to_string()],
+            "INSERT INTO records (origin, seq, kind, key, at, body, pub, sig) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![origin, seq, kind, key, at, text, hex(&public), hex(&sig)],
         )
         .map_err(db_err)?;
         Ok(true)
@@ -592,7 +643,12 @@ impl Gossip {
             .map_err(db_err)?
             .unwrap_or(0)
                 + 1;
-        let r = json!({"origin": self.node, "seq": seq, "kind": kind, "key": key, "at": now_ms(), "body": body});
+        let (at, text) = (now_ms(), body.to_string());
+        let sig = self
+            .signer
+            .sign(&record_message(&self.node, seq, kind, key, at, &text));
+        let r = json!({"origin": self.node, "seq": seq, "kind": kind, "key": key, "at": at, "body": text,
+                       "pub": self.public, "sig": hex(sig.as_ref())});
         Self::insert(&g.db, &r)?;
         Ok(seq)
     }
@@ -636,16 +692,18 @@ impl Gossip {
             let mut st = g
                 .db
                 .prepare(
-                    "SELECT origin, seq, kind, key, at, body FROM records WHERE origin = ?1 AND seq > ?2 \
-                     ORDER BY seq LIMIT ?3",
+                    "SELECT origin, seq, kind, key, at, body, pub, sig FROM records WHERE origin = ?1 \
+                     AND seq > ?2 ORDER BY seq LIMIT ?3",
                 )
                 .map_err(db_err)?;
             let rows = st
                 .query_map(params![origin, have, left], |r| {
-                    Ok(json!({"origin": r.get::<_, String>(0)?, "seq": r.get::<_, i64>(1)?,
+                    Ok(
+                        json!({"origin": r.get::<_, String>(0)?, "seq": r.get::<_, i64>(1)?,
                               "kind": r.get::<_, String>(2)?, "key": r.get::<_, String>(3)?,
-                              "at": r.get::<_, i64>(4)?,
-                              "body": serde_json::from_str::<Value>(&r.get::<_, String>(5)?).unwrap_or(Value::Null)}))
+                              "at": r.get::<_, i64>(4)?, "body": r.get::<_, String>(5)?,
+                              "pub": r.get::<_, String>(6)?, "sig": r.get::<_, String>(7)?}),
+                    )
                 })
                 .map_err(db_err)?;
             for r in rows {
@@ -949,6 +1007,7 @@ mod tests {
             peers: vec![],
             advertise: String::new(),
             db: dir.join(format!("{name}.db")).display().to_string(),
+            node_key: dir.join(format!("{name}.node-key")).display().to_string(),
             interval: Duration::from_secs(30),
         })
         .unwrap()
@@ -1105,6 +1164,74 @@ mod tests {
                 .unwrap(),
             1
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_member_cannot_speak_for_another() {
+        let d = tmp();
+        let fleet = b"k0123456789abcdef0123456789abcdef";
+        let (a, b, c) = (
+            node(&d, "a", fleet),
+            node(&d, "b", fleet),
+            node(&d, "c", fleet),
+        );
+        a.publish("idea", "1", &json!({"title": "a's", "text": "t"}))
+            .unwrap();
+        let real = a.missing(&BTreeMap::new()).unwrap()[0].clone();
+        let sign = |who: &Gossip, r: &Value| {
+            let m = record_message(
+                r["origin"].as_str().unwrap(),
+                r["seq"].as_i64().unwrap(),
+                r["kind"].as_str().unwrap(),
+                r["key"].as_str().unwrap(),
+                r["at"].as_i64().unwrap(),
+                r["body"].as_str().unwrap(),
+            );
+            hex(who.signer.sign(&m).as_ref())
+        };
+        let mut forged = real.clone();
+        forged["seq"] = 2.into();
+        forged["body"] = json!({"title": "not a's", "text": "t", "tags": []})
+            .to_string()
+            .into();
+        // c's key under a's id
+        let mut f1 = forged.clone();
+        f1["pub"] = c.public.clone().into();
+        f1["sig"] = sign(&c, &f1).into();
+        assert!(Gossip::insert(&b.lock().db, &f1)
+            .unwrap_err()
+            .contains("origin"));
+        // a's key, c's signature
+        let mut f2 = forged.clone();
+        f2["sig"] = sign(&c, &f2).into();
+        assert!(Gossip::insert(&b.lock().db, &f2)
+            .unwrap_err()
+            .contains("signature"));
+        // a's real record with its body changed
+        let mut f3 = real.clone();
+        f3["body"] = json!({"title": "changed", "text": "t", "tags": []})
+            .to_string()
+            .into();
+        assert!(Gossip::insert(&b.lock().db, &f3)
+            .unwrap_err()
+            .contains("signature"));
+        // signed by a, but with a field its kind does not have
+        let mut f4 = forged.clone();
+        f4["body"] = json!({"title": "x", "text": "t", "tags": [], "hole": ["Ah", "Kd"]})
+            .to_string()
+            .into();
+        f4["sig"] = sign(&a, &f4).into();
+        assert!(Gossip::insert(&b.lock().db, &f4)
+            .unwrap_err()
+            .contains("outside"));
+        assert_eq!(b.accept(&json!([f1, f2, f3, f4])).unwrap(), 0);
+        assert!(b.records("idea", "", 10).unwrap().is_empty());
+        assert_eq!(b.accept(&json!([real])).unwrap(), 1);
+        // the id is the key's, and survives a restart
+        let id = a.node.clone();
+        drop(a);
+        assert_eq!(node(&d, "a", fleet).node, id);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

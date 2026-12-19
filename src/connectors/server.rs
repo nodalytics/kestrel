@@ -911,11 +911,13 @@ fn start_gossip(o: &ServeOptions, book: &Arc<OpponentBook>) -> Result<Option<Arc
     } else {
         format!("{}/gossip.db", o.out)
     };
+    let node_key = format!("{db}.node-key");
     let g = Arc::new(Gossip::open(gossip::Config {
         key: gossip::load_key(&o.gossip_key)?,
         peers: o.gossip_peers.clone(),
         advertise: o.gossip_advertise.clone(),
         db,
+        node_key,
         // the tests' override; every 30 s otherwise
         interval: Duration::from_millis(
             std::env::var("KESTREL_GOSSIP_INTERVAL_MS")

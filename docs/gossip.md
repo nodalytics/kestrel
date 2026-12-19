@@ -41,11 +41,19 @@ kestreld serve --gossip-key FILE --gossip-peers http://other-host:8790 [--gossip
 
 Every request and every answer is signed with HMAC-SHA256 over the method, the path, a timestamp, a nonce and the
 body. A request more than five minutes off, or with a nonce already used, is refused, so a captured request cannot be
-replayed. Anyone without the key is refused. Anyone **with** the key is trusted, including to speak for another
-Kestrel, and to name addresses this Kestrel will call (in health records): treat the key like the access token, and
-give it only to Kestrels you run. Two limits hold even against a member: records claiming to be this Kestrel's own are
-refused, and a record's number may run at most a million ahead of the last one held from its Kestrel, so a forged one
-cannot shut the real one out.
+replayed. Anyone without the key is refused.
+
+Each Kestrel also has its own Ed25519 key, made on first start beside its gossip database (`gossip.db.node-key`,
+readable by its owner only), and its node id is the first 8 bytes of the SHA-256 of the public key. Every record
+carries that public key and a signature over all its fields, the body as the exact text signed. A receiver refuses a
+record whose key does not hash to its origin, whose signature fails, or whose body holds a field its kind does not
+have. So a member holding the fleet key can say what it likes about itself, but cannot speak for another Kestrel, and
+a record passed on through several Kestrels arrives as its author signed it. Losing the node key file gives the
+Kestrel a new id; its old records stay under the old one.
+
+What a member can still do is name an address in its own health record, which the others will call: give the fleet
+key only to Kestrels you run, and treat it like the access token. A record's number may run at most a million ahead
+of the last one held from its Kestrel.
 
 The signature proves who sent a message, not that nobody read it. Across the internet, run gossip over HTTPS (a
 proxy) or an SSH tunnel.
