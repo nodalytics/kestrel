@@ -5,6 +5,7 @@
 //! poker-apis/docs/kestrel-rust/2026-12-20-game-selection-autopilot-design.md
 
 pub mod balance;
+pub mod cli;
 pub mod director;
 pub mod ledger;
 pub mod scan;
