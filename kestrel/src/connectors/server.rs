@@ -375,6 +375,7 @@ struct TableRun {
     hands: i32,
     players: i32,
     human: bool,
+    observe: bool,
     stop: Arc<AtomicBool>,
     st: Mutex<TableState>,
     wait: Mutex<Wait>,
@@ -393,6 +394,7 @@ impl TableRun {
         hands: i32,
         players: i32,
         human: bool,
+        observe: bool,
     ) -> TableRun {
         TableRun {
             id,
@@ -403,6 +405,7 @@ impl TableRun {
             hands,
             players,
             human,
+            observe,
             stop: Arc::new(AtomicBool::new(false)),
             st: Mutex::new(TableState {
                 status: "starting".into(),
@@ -1387,6 +1390,12 @@ fn engines(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -> Res {
     Ok(())
 }
 
+/// Whether a POST /v1/sessions body requests observe (paper-trading) mode. Absent ⇒ false, so a
+/// session is never a silent dry run: observe must be asked for explicitly.
+fn session_observe(body: &Value) -> bool {
+    value_bool(body, "observe", false).unwrap_or(false)
+}
+
 fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let body = parse_body(req);
     let Some(body) = body.filter(|b| obj_get(b, "connector").is_some_and(Value::is_string)) else {
@@ -1495,6 +1504,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
     };
     // everything that can refuse the request comes before the table exists: a refusal leaves no table behind
     c.hub.prune_ended();
+    let observe = session_observe(&body);
     let t = c.hub.add(|id| {
         TableRun::new(
             id,
@@ -1505,6 +1515,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
             hands,
             spec.players,
             false,
+            observe,
         )
     });
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": name, "status": "starting", "model": model,
@@ -1539,6 +1550,7 @@ fn table_thread(
         plan.search_robust = t.solver == "search-robust";
         plan.search_exploit = t.solver == "search-exploit";
     }
+    plan.observe = t.observe;
     if plan.observe {
         lock(&t.st).scorer = Some(PaperTrade::new());
     }
@@ -1777,7 +1789,7 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     c.hub.prune_ended();
     let t = c.hub.add(|id| {
         TableRun::new(
-            id, "practice", spec, &model, "none", hands, pc.players, pc.human,
+            id, "practice", spec, &model, "none", hands, pc.players, pc.human, false,
         )
     });
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
@@ -2728,5 +2740,12 @@ mod tests {
         assert_eq!(s.score["decisions"], 1);
         assert_eq!(s.score["hands"], 1);
         assert_eq!(s.state["sentinel"], 1, "the score must go to its own slot, not clobber state");
+    }
+
+    #[test]
+    fn sessions_observe_field() {
+        assert!(super::session_observe(&serde_json::json!({"observe": true})));
+        assert!(!super::session_observe(&serde_json::json!({})), "absent must be false (no silent dry run)");
+        assert!(!super::session_observe(&serde_json::json!({"observe": false})));
     }
 }
