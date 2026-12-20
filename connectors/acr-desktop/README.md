@@ -25,15 +25,27 @@ So the connector harvests its own set with the Rust pipeline.
   bad `suits_vm` diamonds/spades)
 - Cross-frame leave-one-frame-out: rank 13/15, suit 12/18, **0 wrong reads**
   (every miss is a safe reject, not a misread)
+- Digits **10/10** (`0`–`9`) + `$`, harvested from three 9-max stack frames
 
 `5 6 7` were harvested from a maximized 9-max observe table (bigger cards; same
 client skin, so the normalized glyphs match the 6-max set). Only `5 6 7` were
 taken from those frames — adding big-card copies of ranks that already had
 6-max templates caused `8`<->`9` cross-size confusion.
 
-Digit (0–9) templates for the number reader are **not here yet** (separate
-work; a `7` in a stack is present in the source frames, ready for when the
-digit reader lands).
+## Digits (`digits/`)
+
+Number-reader templates for ACR stack/bet/pot amounts (`digit_vision::DigitReader`),
+harvested with `digit_vision::harvest_number` so they match what the reader
+produces at read time. Complete `0`–`9` plus the leading `$` (dropped at read
+time), taken from three 9-max "Calhan" stack frames.
+
+- Leave-one-frame-out cross-frame read: 21/26 OK, 5 safe rejects, **0 wrong**.
+  The rejects are the genuinely hard cases (a dimmed sit-out stack, a folded
+  seat, an `8`/`0`-confusable `80`) — a reject returns `value: null`, never a
+  wrong number. Money-safety rests on a complete set + a reject margin + a
+  decimal rule (0 or 2 places; a 4+ digit integer with no point is a missed
+  decimal and is rejected) + verify-after-act; see the `digit_vision` module
+  doc. More sample frames would lower the reject rate.
 
 ## Regenerating / adding cards
 
@@ -46,3 +58,10 @@ To add cards: capture a VM frame showing them, add rows to the `ENTRIES` table
 in `kestrel/examples/harvest_cards.rs` (give each the card's rect; a `""` suit
 makes the entry rank-only), and re-run. The tool prints a cross-frame check so
 regressions are visible.
+
+Digits are regenerated the same way with the sibling tool (labelled stack
+regions live in its `ENTRIES` table; it prints a leave-one-frame-out check):
+
+```
+cargo run -p kestrel-poker --example harvest_digits -- <poker-apis-dir> connectors/acr-desktop/templates
+```
