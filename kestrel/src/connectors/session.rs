@@ -27,7 +27,7 @@ use crate::core::headsup::{HUBlueprint, HUOption};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
-use crate::core::ninemax_spot::{ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot};
+use crate::core::ninemax_spot::{ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta};
 use crate::core::play_rules::{open_bet_rate, postflop_aggression, shove_rate};
 use crate::core::random::{discrete, Mt64};
 
@@ -914,13 +914,24 @@ fn split_last(p: &str) -> (String, String) {
 /// Tag a decision event for observe (paper-trading) mode. No-op when not observing, so a
 /// normal (non-observe) stream is byte-identical. `key` is the decision's join key
 /// (`<hand>/<actions.len()>`), `searched` whether the advice was re-solved.
-fn tag_observe_decision(ev: &mut Value, observe: bool, key: &str, searched: bool) {
+fn tag_observe_decision(
+    ev: &mut Value,
+    observe: bool,
+    key: &str,
+    searched: bool,
+    delta: Option<&ResolveDelta>,
+) {
     if !observe {
         return;
     }
     ev["observe"] = json!(true);
     ev["key"] = json!(key);
     ev["searched"] = json!(searched);
+    if let Some(d) = delta {
+        ev["resolve_policy_shift"] = json!(d.policy_shift);
+        ev["resolve_top_changed"] = json!(d.top_changed);
+        ev["resolve_ev_delta_bb"] = json!(d.ev_delta_bb);
+    }
 }
 
 /// a 2-9 handed table (codec structured) played by a 9-max tournament network
@@ -1780,7 +1791,13 @@ pub fn run_ninemax_session(
             ev["field_players"] = json!(adv.field_players);
         }
         ev["places"] = json!(places);
-        tag_observe_decision(&mut ev, plan.observe, &acted_at, adv.searched);
+        tag_observe_decision(
+            &mut ev,
+            plan.observe,
+            &acted_at,
+            adv.searched,
+            adv.resolve_delta.as_ref(),
+        );
         st.emit(ev);
     }
     sum.outages = outages.load(Ordering::Relaxed);
@@ -1826,17 +1843,28 @@ mod observe_tests {
     fn observe_decision_event_is_tagged() {
         // not observing: the event is untouched (additive — a non-observe stream is unchanged)
         let mut ev = json!({"type": "decision", "chose": "call"});
-        tag_observe_decision(&mut ev, false, "3/2", true);
+        tag_observe_decision(&mut ev, false, "3/2", true, None);
         assert!(ev.get("observe").is_none());
         assert!(ev.get("key").is_none());
         assert!(ev.get("searched").is_none());
+        assert!(ev.get("resolve_ev_delta_bb").is_none());
 
-        // observing: observe/key/searched are added, existing fields preserved
+        // observing, not re-solved: observe/key/searched added, no resolve_* fields, fields preserved
         let mut ev = json!({"type": "decision", "chose": "call"});
-        tag_observe_decision(&mut ev, true, "3/2", true);
+        tag_observe_decision(&mut ev, true, "3/2", false, None);
         assert_eq!(ev["observe"], json!(true));
         assert_eq!(ev["key"], json!("3/2"));
-        assert_eq!(ev["searched"], json!(true));
+        assert_eq!(ev["searched"], json!(false));
         assert_eq!(ev["chose"], json!("call"));
+        assert!(ev.get("resolve_ev_delta_bb").is_none());
+
+        // observing + re-solved: the per-spot delta fields appear
+        let d = ResolveDelta { policy_shift: 0.4, top_changed: true, ev_delta_bb: 1.5 };
+        let mut ev = json!({"type": "decision"});
+        tag_observe_decision(&mut ev, true, "4/3", true, Some(&d));
+        assert_eq!(ev["searched"], json!(true));
+        assert_eq!(ev["resolve_policy_shift"], json!(0.4));
+        assert_eq!(ev["resolve_top_changed"], json!(true));
+        assert_eq!(ev["resolve_ev_delta_bb"], json!(1.5));
     }
 }
