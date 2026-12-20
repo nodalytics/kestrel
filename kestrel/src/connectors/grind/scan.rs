@@ -103,7 +103,10 @@ mod tests {
     }
     impl FakeLobby {
         fn returning_same_row() -> Self {
-            FakeLobby { lists: 0, scrolls: 0 }
+            FakeLobby {
+                lists: 0,
+                scrolls: 0,
+            }
         }
         fn list_calls(&self) -> u32 {
             self.lists
@@ -143,7 +146,11 @@ mod tests {
     fn scan_is_bounded_and_dedups() {
         // fake transport returns the same single row on every `list`; scroll is a no-op.
         let mut t = FakeLobby::returning_same_row();
-        let cfg = LobbyCfg { rows_per_page: 1, max_pages: 5, action_budget: 100 };
+        let cfg = LobbyCfg {
+            rows_per_page: 1,
+            max_pages: 5,
+            action_budget: 100,
+        };
         let got = scan_lobby(&mut t, &cfg).unwrap();
         assert_eq!(got.len(), 1); // de-duped across pages
         assert!(t.list_calls() <= 5); // never exceeds max_pages

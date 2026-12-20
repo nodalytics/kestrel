@@ -60,7 +60,9 @@ pub fn run_dry<F: FnMut(&mut dyn Transport) -> Balance>(
         // pre-scan safety: never scan or size on an unreadable balance or one below the floor.
         let bankroll = match bal {
             Balance::Unreadable => {
-                outcomes.push(Outcome::Halted { reason: "balance unreadable".into() });
+                outcomes.push(Outcome::Halted {
+                    reason: "balance unreadable".into(),
+                });
                 break;
             }
             Balance::Known(v) if v < cfg.policy.floor => {
@@ -99,7 +101,10 @@ pub fn run_dry<F: FnMut(&mut dyn Transport) -> Balance>(
         match best {
             Some((score, cand, buyin)) => {
                 ledger.record_intent(cand.format, &cand.name, buyin, score, now_secs() as i64)?;
-                outcomes.push(Outcome::WouldEnter { name: cand.name.clone(), buyin });
+                outcomes.push(Outcome::WouldEnter {
+                    name: cand.name.clone(),
+                    buyin,
+                });
             }
             None => outcomes.push(Outcome::Idle),
         }
@@ -124,7 +129,11 @@ mod tests {
     }
     impl FakeTable {
         fn with(rows: Value) -> Self {
-            FakeTable { rows, lists: 0, commits: 0 }
+            FakeTable {
+                rows,
+                lists: 0,
+                commits: 0,
+            }
         }
     }
     impl Transport for FakeTable {
@@ -145,7 +154,11 @@ mod tests {
 
     fn profitable_spin() -> SpinEv {
         // mu = 1.25 → ev = 1.25*0.95 - 1 = +0.1875 (profitable), variance > 0
-        SpinEv { multipliers: vec![(0.5, 2.5), (0.5, 0.0)], rake: 0.05, avg_secs: 180.0 }
+        SpinEv {
+            multipliers: vec![(0.5, 2.5), (0.5, 0.0)],
+            rake: 0.05,
+            avg_secs: 180.0,
+        }
     }
 
     fn temp_store(tag: &str) -> Store {
@@ -156,9 +169,16 @@ mod tests {
 
     fn cfg<'a>(edge: &'a SpinEv, max_cycles: u32) -> DirectorCfg<'a> {
         DirectorCfg {
-            lobby: LobbyCfg { rows_per_page: 1, max_pages: 1, action_budget: 10 },
+            lobby: LobbyCfg {
+                rows_per_page: 1,
+                max_pages: 1,
+                action_budget: 10,
+            },
             policy: BankrollPolicy::default(),
-            breaker: Breaker { max_cycles, max_session_secs: 3600 },
+            breaker: Breaker {
+                max_cycles,
+                max_session_secs: 3600,
+            },
             edge,
         }
     }
@@ -173,10 +193,23 @@ mod tests {
         let st = temp_store("pick");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 1), &ledger, |_t: &mut dyn Transport| Balance::Known(1000.0), &clock).unwrap();
+        let out = run_dry(
+            &mut t,
+            &cfg(&edge, 1),
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Known(1000.0),
+            &clock,
+        )
+        .unwrap();
         assert_eq!(out.len(), 1);
         // higher buy-in → higher bankroll-fraction edge → higher growth score at equal +EV.
-        assert_eq!(out[0], Outcome::WouldEnter { name: "spin-10".into(), buyin: 10.0 });
+        assert_eq!(
+            out[0],
+            Outcome::WouldEnter {
+                name: "spin-10".into(),
+                buyin: 10.0
+            }
+        );
         assert_eq!(st.game_intent_count().unwrap(), 1);
         assert_eq!(t.commits, 0);
     }
@@ -188,7 +221,14 @@ mod tests {
         let st = temp_store("halt");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 5), &ledger, |_t: &mut dyn Transport| Balance::Unreadable, &clock).unwrap();
+        let out = run_dry(
+            &mut t,
+            &cfg(&edge, 5),
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Unreadable,
+            &clock,
+        )
+        .unwrap();
         assert!(matches!(out.as_slice(), [Outcome::Halted { .. }]));
         assert_eq!(t.lists, 0); // halted before scanning
     }
@@ -200,7 +240,14 @@ mod tests {
         let st = temp_store("idle");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 1), &ledger, |_t: &mut dyn Transport| Balance::Known(1000.0), &clock).unwrap();
+        let out = run_dry(
+            &mut t,
+            &cfg(&edge, 1),
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Known(1000.0),
+            &clock,
+        )
+        .unwrap();
         assert_eq!(out, vec![Outcome::Idle]);
         assert_eq!(t.commits, 0);
         assert_eq!(t.lists, 1); // one scan pass this cycle
@@ -224,9 +271,16 @@ mod tests {
             }
         };
         let cfg = DirectorCfg {
-            lobby: LobbyCfg { rows_per_page: 1, max_pages: 1, action_budget: 10 },
+            lobby: LobbyCfg {
+                rows_per_page: 1,
+                max_pages: 1,
+                action_budget: 10,
+            },
             policy: BankrollPolicy::default(),
-            breaker: Breaker { max_cycles: 5, max_session_secs: 3600 },
+            breaker: Breaker {
+                max_cycles: 5,
+                max_session_secs: 3600,
+            },
             edge: &edge,
         };
         let out = run_dry(
@@ -251,7 +305,14 @@ mod tests {
         let st = temp_store("breaker");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 2), &ledger, |_t: &mut dyn Transport| Balance::Known(1000.0), &clock).unwrap();
+        let out = run_dry(
+            &mut t,
+            &cfg(&edge, 2),
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Known(1000.0),
+            &clock,
+        )
+        .unwrap();
         assert_eq!(out.len(), 2); // max_cycles = 2
     }
 }

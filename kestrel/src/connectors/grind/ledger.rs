@@ -21,7 +21,8 @@ impl GameLedger<'_> {
         score: f64,
         ts: i64,
     ) -> Result<(), String> {
-        self.store.add_game_intent(format.tag(), name, buyin, score, ts)
+        self.store
+            .add_game_intent(format.tag(), name, buyin, score, ts)
     }
 
     /// the learned edge prior for a format (0.0 when no results yet).
@@ -44,7 +45,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
         let l = GameLedger { store: &st };
-        l.record_intent(Format::Spin, "spin-5", 5.0, 0.01, 1).unwrap();
+        l.record_intent(Format::Spin, "spin-5", 5.0, 0.01, 1)
+            .unwrap();
         assert_eq!(l.prior_edge(Format::Spin), 0.0); // intents don't move the prior; results would
     }
 }
