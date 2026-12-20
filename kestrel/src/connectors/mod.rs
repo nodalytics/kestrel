@@ -1,6 +1,7 @@
 //! The connectors, ported from the C++ `connectors/` (research/kestrel-cpp/PORTING.md lists what is ported).
 
 pub mod behaviour;
+pub mod card_vision;
 pub mod codec_acpc;
 pub mod connector;
 pub mod desktop;
