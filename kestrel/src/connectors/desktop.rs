@@ -755,6 +755,177 @@ impl Transport for DesktopTransport {
     }
 }
 
+// ---- semantic shaping of the raw state doc (Phase 1b-ii, M1) --------------
+// The structured session wants a `players` array, `hole`/`board` code arrays
+// and a scalar `button` seat; the raw `state` doc has only flat `numbers`/
+// `cards`/`templates` slots. These pure, config-driven helpers add the shaped
+// keys — keeping the shared `at()` mapper untouched.
+
+/// one table seat's number slots, for assembling the `players` array.
+#[derive(Clone, Debug)]
+pub struct SeatCfg {
+    pub id: String,
+    pub stack_slot: String,
+    pub bet_slot: Option<String>,
+}
+
+#[allow(dead_code)] // wired into read_state_from in Task 2
+/// a number slot's `value` (`numbers.<slot>.value`), or Null when missing/unreliable.
+fn slot_value(numbers: &Value, slot: &str) -> Value {
+    numbers
+        .get(slot)
+        .and_then(|s| s.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[allow(dead_code)] // wired in Task 2
+/// assemble the `players` array from flat per-seat number slots. A missing /
+/// unreliable stack maps to `null` (the session drops `stack > 0`), never a
+/// fabricated value.
+fn shape_players(numbers: &Value, seats: &[SeatCfg]) -> Value {
+    let arr: Vec<Value> = seats
+        .iter()
+        .map(|s| {
+            let mut o = serde_json::Map::new();
+            o.insert("id".into(), json!(s.id));
+            o.insert("stack".into(), slot_value(numbers, &s.stack_slot));
+            let bet = s
+                .bet_slot
+                .as_deref()
+                .map(|b| slot_value(numbers, b))
+                .unwrap_or(Value::Null);
+            o.insert("bet".into(), bet);
+            Value::Object(o)
+        })
+        .collect();
+    Value::Array(arr)
+}
+
+#[allow(dead_code)] // wired in Task 2
+/// assemble an array of card codes from the named card slots, taking a slot's
+/// `code` ONLY when both rank and suit were read (skip `{error}`/partial — a
+/// code is never emitted for an unread slot).
+fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
+    let arr: Vec<Value> = slots
+        .iter()
+        .filter_map(|slot| {
+            let c = cards.get(slot)?;
+            let rank_ok = c.get("rank").is_some_and(|v| !v.is_null());
+            let suit_ok = c.get("suit").is_some_and(|v| !v.is_null());
+            if rank_ok && suit_ok {
+                c.get("code").filter(|v| v.is_string()).cloned()
+            } else {
+                None
+            }
+        })
+        .collect();
+    Value::Array(arr)
+}
+
+#[allow(dead_code)] // wired in Task 2
+/// the seat whose anchor is nearest the dealer puck, or `None` when the puck is
+/// absent, too far from any anchor, or ambiguous (two anchors nearly tied).
+fn button_seat(
+    templates: &Value,
+    puck: &str,
+    anchors: &[(String, (i64, i64))],
+    max_dist: i64,
+) -> Option<String> {
+    let t = templates.get(puck)?;
+    if t.get("found").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let x = t.get("x").and_then(Value::as_i64)?;
+    let y = t.get("y").and_then(Value::as_i64)?;
+    let d2 = |a: &(i64, i64)| (a.0 - x).pow(2) + (a.1 - y).pow(2);
+    let mut best: Option<(&String, i64)> = None;
+    let mut second: Option<i64> = None;
+    for (id, a) in anchors {
+        let dd = d2(a);
+        match best {
+            Some((_, bd)) if dd < bd => {
+                second = Some(bd);
+                best = Some((id, dd));
+            }
+            Some(_) => {
+                if second.is_none_or(|s| dd < s) {
+                    second = Some(dd);
+                }
+            }
+            None => best = Some((id, dd)),
+        }
+    }
+    let (id, bd) = best?;
+    if bd > max_dist * max_dist {
+        return None; // nearest anchor too far — puck not where we expect
+    }
+    if let Some(sd) = second {
+        // ambiguous: nearest within ~80% (squared) of the runner-up
+        if (bd as f64) >= 0.8 * (sd as f64) {
+            return None;
+        }
+    }
+    Some(id.clone())
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn shape_players_maps_seats_and_nulls() {
+        let numbers = json!({
+            "p1_stack": {"value": 20.0, "reliable": true},
+            "p2_stack": {"value": null, "reliable": false}
+        });
+        let seats = vec![
+            SeatCfg { id: "1".into(), stack_slot: "p1_stack".into(), bet_slot: None },
+            SeatCfg { id: "2".into(), stack_slot: "p2_stack".into(), bet_slot: None },
+        ];
+        assert_eq!(
+            shape_players(&numbers, &seats),
+            json!([
+                {"id": "1", "stack": 20.0, "bet": null},
+                {"id": "2", "stack": null, "bet": null}
+            ])
+        );
+    }
+
+    #[test]
+    fn shape_card_group_skips_unread() {
+        let cards = json!({
+            "hole1": {"rank": "4", "suit": "h", "code": "4h"},
+            "hole2": {"error": "slot out of frame bounds"}
+        });
+        assert_eq!(
+            shape_card_group(&cards, &["hole1".into(), "hole2".into()]),
+            json!(["4h"])
+        );
+    }
+
+    #[test]
+    fn button_seat_nearest_anchor() {
+        let t = json!({"dealer": {"found": true, "x": 100, "y": 100}});
+        let anchors = vec![("1".into(), (100, 90)), ("2".into(), (500, 500))];
+        assert_eq!(button_seat(&t, "dealer", &anchors, 1000), Some("1".into()));
+    }
+
+    #[test]
+    fn button_seat_ambiguous_is_none() {
+        let t = json!({"dealer": {"found": true, "x": 300, "y": 100}});
+        let anchors = vec![("1".into(), (100, 100)), ("2".into(), (500, 100))];
+        assert_eq!(button_seat(&t, "dealer", &anchors, 1000), None);
+    }
+
+    #[test]
+    fn button_seat_absent_is_none() {
+        let t = json!({"dealer": {"found": false}});
+        let anchors = vec![("1".into(), (100, 90))];
+        assert_eq!(button_seat(&t, "dealer", &anchors, 1000), None);
+    }
+}
+
 #[cfg(test)]
 mod observe_tests {
     use super::*;
