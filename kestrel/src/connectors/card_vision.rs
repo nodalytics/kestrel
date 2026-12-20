@@ -151,7 +151,7 @@ fn crop_relative(img: &GrayImage, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<
     Some(imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image())
 }
 
-fn resize_scale(img: &GrayImage, sx: f64, sy: f64, filter: FilterType) -> GrayImage {
+pub(crate) fn resize_scale(img: &GrayImage, sx: f64, sy: f64, filter: FilterType) -> GrayImage {
     let nw = ((img.width() as f64 * sx).round() as u32).max(1);
     let nh = ((img.height() as f64 * sy).round() as u32).max(1);
     imageops::resize(img, nw, nh, filter)
@@ -167,7 +167,7 @@ fn otsu_inv(img: &GrayImage) -> GrayImage {
 }
 
 /// scale a binary mask into a centred 64×64 canvas, then invert to black-on-white.
-fn fit_to_canvas(mask: &GrayImage) -> GrayImage {
+pub(crate) fn fit_to_canvas(mask: &GrayImage) -> GrayImage {
     let (w, h) = (mask.width(), mask.height());
     let scale = SYMBOL_SIZE / (w.max(h).max(1) as f64);
     let nw = ((w as f64 * scale).round_ties_even() as u32).clamp(1, TEMPLATE_SIZE);
@@ -221,7 +221,7 @@ fn label_area(labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>, label: u32, bx: 
 }
 
 /// Sørensen–Dice overlap of the foreground (pixel < 128) of two equal-size masks.
-fn dice(a: &GrayImage, b: &GrayImage) -> f64 {
+pub(crate) fn dice(a: &GrayImage, b: &GrayImage) -> f64 {
     if a.dimensions() != b.dimensions() {
         return 0.0;
     }
