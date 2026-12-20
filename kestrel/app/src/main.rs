@@ -154,7 +154,11 @@ fn mkdirs(p: &str) {
 
 /// render the paper-trading scoreboard (the four honest metrics) for an observe session
 fn scoreboard(ui: &mut egui::Ui, p: &Palette, s: &Value) {
-    let f1 = |v: &Value| v.as_f64().map(|x| format!("{x:.2}")).unwrap_or_else(|| "–".into());
+    let f1 = |v: &Value| {
+        v.as_f64()
+            .map(|x| format!("{x:.2}"))
+            .unwrap_or_else(|| "–".into())
+    };
     let pct = |v: &Value| {
         v.as_f64()
             .map(|x| format!("{:.0}%", x * 100.0))
@@ -165,7 +169,11 @@ fn scoreboard(ui: &mut egui::Ui, p: &Palette, s: &Value) {
     ui.label(RichText::new("Paper-trading scoreboard").strong());
     ui.label(muted(
         p,
-        format!("{} hands · {} decisions", int(s, "hands", 0), int(s, "decisions", 0)),
+        format!(
+            "{} hands · {} decisions",
+            int(s, "hands", 0),
+            int(s, "decisions", 0)
+        ),
     ));
 
     let ag = &s["agreement"];
@@ -196,7 +204,10 @@ fn scoreboard(ui: &mut egui::Ui, p: &Palette, s: &Value) {
     ));
     ui.label(muted(
         p,
-        format!("{} fully size-verified (rest matched on action type only)", int(rz, "exact_hands", 0)),
+        format!(
+            "{} fully size-verified (rest matched on action type only)",
+            int(rz, "exact_hands", 0)
+        ),
     ));
 
     let sd = &s["solver_delta"];
@@ -878,7 +889,8 @@ impl App {
         if observe {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("● Paper trading — advice only; nothing is sent to the table").strong(),
+                RichText::new("● Paper trading — advice only; nothing is sent to the table")
+                    .strong(),
             );
         }
         if t.get("bb100").is_some() && string(t, "kind") != "practice" {

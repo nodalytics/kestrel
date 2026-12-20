@@ -23,32 +23,188 @@ type Region = (u32, u32, u32, u32); // x0, y0, x1, y1
 // every digit 0-9 (+ the leading $) with multiple samples each.
 // (frame, frame_tag, slot, region, value)
 const ENTRIES: &[(&str, &str, &str, Region, &str)] = &[
-    ("calhan_8h7d10h9h.png", "f1", "s1", (468, 180, 588, 203), "207.23"),
-    ("calhan_8h7d10h9h.png", "f1", "s2", (205, 236, 325, 259), "569.33"),
-    ("calhan_8h7d10h9h.png", "f1", "s3", (958, 229, 1068, 252), "69.87"),
-    ("calhan_8h7d10h9h.png", "f1", "s4", (693, 180, 812, 203), "390.52"),
-    ("calhan_8h7d10h9h.png", "f1", "s5", (188, 436, 282, 459), "200"),
-    ("calhan_8h7d10h9h.png", "f1", "s6", (988, 428, 1098, 451), "431.28"),
-    ("calhan_8h7d10h9h.png", "f1", "s7", (333, 593, 422, 616), "86"),
-    ("calhan_8h7d10h9h.png", "f1", "s8", (853, 593, 952, 616), "200"),
-    ("calhan_8h7d10h9h.png", "f1", "s9", (602, 652, 718, 675), "215.45"),
-    ("calhan_5s6dkd8d.png", "f2", "s1", (468, 180, 588, 203), "200"),
-    ("calhan_5s6dkd8d.png", "f2", "s2", (205, 236, 325, 259), "565.90"),
-    ("calhan_5s6dkd8d.png", "f2", "s4", (693, 180, 812, 203), "404.50"),
-    ("calhan_5s6dkd8d.png", "f2", "s5", (188, 436, 282, 459), "203"),
-    ("calhan_5s6dkd8d.png", "f2", "s6", (988, 428, 1098, 451), "435.28"),
-    ("calhan_5s6dkd8d.png", "f2", "s7", (333, 593, 422, 616), "80"),
-    ("calhan_5s6dkd8d.png", "f2", "s8", (853, 593, 952, 616), "195.50"),
-    ("calhan_5s6dkd8d.png", "f2", "s9", (602, 652, 718, 675), "215.45"),
-    ("calhan_4c7cjsjc.png", "f3", "s1", (468, 180, 588, 203), "207.23"),
-    ("calhan_4c7cjsjc.png", "f3", "s2", (205, 236, 325, 259), "569.33"),
-    ("calhan_4c7cjsjc.png", "f3", "s3", (958, 229, 1068, 252), "62.11"),
-    ("calhan_4c7cjsjc.png", "f3", "s4", (693, 180, 812, 203), "395.29"),
-    ("calhan_4c7cjsjc.png", "f3", "s5", (188, 436, 282, 459), "200"),
-    ("calhan_4c7cjsjc.png", "f3", "s6", (988, 428, 1098, 451), "260.39"),
-    ("calhan_4c7cjsjc.png", "f3", "s7", (333, 593, 422, 616), "86"),
-    ("calhan_4c7cjsjc.png", "f3", "s8", (853, 593, 952, 616), "200"),
-    ("calhan_4c7cjsjc.png", "f3", "s9", (602, 652, 718, 675), "215.45"),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s1",
+        (468, 180, 588, 203),
+        "207.23",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s2",
+        (205, 236, 325, 259),
+        "569.33",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s3",
+        (958, 229, 1068, 252),
+        "69.87",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s4",
+        (693, 180, 812, 203),
+        "390.52",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s5",
+        (188, 436, 282, 459),
+        "200",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s6",
+        (988, 428, 1098, 451),
+        "431.28",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s7",
+        (333, 593, 422, 616),
+        "86",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s8",
+        (853, 593, 952, 616),
+        "200",
+    ),
+    (
+        "calhan_8h7d10h9h.png",
+        "f1",
+        "s9",
+        (602, 652, 718, 675),
+        "215.45",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s1",
+        (468, 180, 588, 203),
+        "200",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s2",
+        (205, 236, 325, 259),
+        "565.90",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s4",
+        (693, 180, 812, 203),
+        "404.50",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s5",
+        (188, 436, 282, 459),
+        "203",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s6",
+        (988, 428, 1098, 451),
+        "435.28",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s7",
+        (333, 593, 422, 616),
+        "80",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s8",
+        (853, 593, 952, 616),
+        "195.50",
+    ),
+    (
+        "calhan_5s6dkd8d.png",
+        "f2",
+        "s9",
+        (602, 652, 718, 675),
+        "215.45",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s1",
+        (468, 180, 588, 203),
+        "207.23",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s2",
+        (205, 236, 325, 259),
+        "569.33",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s3",
+        (958, 229, 1068, 252),
+        "62.11",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s4",
+        (693, 180, 812, 203),
+        "395.29",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s5",
+        (188, 436, 282, 459),
+        "200",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s6",
+        (988, 428, 1098, 451),
+        "260.39",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s7",
+        (333, 593, 422, 616),
+        "86",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s8",
+        (853, 593, 952, 616),
+        "200",
+    ),
+    (
+        "calhan_4c7cjsjc.png",
+        "f3",
+        "s9",
+        (602, 652, 718, 675),
+        "215.45",
+    ),
 ];
 
 fn load_region(frames_dir: &Path, frame: &str, r: Region) -> Option<GrayImage> {
@@ -60,7 +216,11 @@ fn load_region(frames_dir: &Path, frame: &str, r: Region) -> Option<GrayImage> {
 }
 
 fn name_of(ch: char) -> String {
-    if ch == '$' { "dollar".to_string() } else { ch.to_string() }
+    if ch == '$' {
+        "dollar".to_string()
+    } else {
+        ch.to_string()
+    }
 }
 
 fn main() {
@@ -92,16 +252,26 @@ fn main() {
         }
         for (ch, g) in tmp {
             let i = counts.entry(ch).or_insert(0);
-            g.save(out.join(format!("{}_{ftag}_{slot}_{i}.png", name_of(ch)))).unwrap();
+            g.save(out.join(format!("{}_{ftag}_{slot}_{i}.png", name_of(ch))))
+                .unwrap();
             *i += 1;
             tagged.push((ch, frame, g));
         }
     }
 
-    let cov: BTreeSet<char> = tagged.iter().map(|t| t.0).filter(|c| c.is_ascii_digit()).collect();
+    let cov: BTreeSet<char> = tagged
+        .iter()
+        .map(|t| t.0)
+        .filter(|c| c.is_ascii_digit())
+        .collect();
     let has_dollar = tagged.iter().any(|t| t.0 == '$');
     println!("harvested {} glyphs -> {}", tagged.len(), out.display());
-    println!("digit coverage ({}/10): {:?}  dollar={}", cov.len(), cov, has_dollar);
+    println!(
+        "digit coverage ({}/10): {:?}  dollar={}",
+        cov.len(),
+        cov,
+        has_dollar
+    );
 
     // leave-one-frame-out: read each frame's stacks with templates from the OTHER frames only.
     println!("\n=== leave-one-frame-out (cross-frame read) ===");
@@ -111,8 +281,11 @@ fn main() {
             Some(r) => r,
             None => continue,
         };
-        let templ: Vec<(char, GrayImage)> =
-            tagged.iter().filter(|t| t.1 != *frame).map(|t| (t.0, t.2.clone())).collect();
+        let templ: Vec<(char, GrayImage)> = tagged
+            .iter()
+            .filter(|t| t.1 != *frame)
+            .map(|t| (t.0, t.2.clone()))
+            .collect();
         let reader = DigitReader::from_templates(templ, DigitConfig::default());
         let res = reader.read(&reg);
         let status = if res.reliable && res.text == *value {
@@ -125,7 +298,10 @@ fn main() {
             rejected += 1;
             "rejected"
         };
-        println!("  {ftag} {slot}  truth={value:>8}  read={:>8}  [{status}]", res.text);
+        println!(
+            "  {ftag} {slot}  truth={value:>8}  read={:>8}  [{status}]",
+            res.text
+        );
     }
     println!("\n{ok} OK, {rejected} rejected, {wrong} WRONG (confident-but-incorrect)");
 }

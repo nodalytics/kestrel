@@ -19,6 +19,7 @@
 //!      and last digit: exactly one that genuinely sits with 2 digits to its right (and ≥1 to its
 //!      left) → split there; zero → integer, but a 4+ digit integer is a missed point → reject; a
 //!      dot in any other position (misplaced, a thousands comma, noise) or more than one → reject.
+//!
 //! verify-after-act on money fields remains the backstop for whatever slips through.
 
 use std::collections::BTreeMap;
@@ -45,7 +46,10 @@ impl Default for DigitConfig {
         // margin rejects genuinely confusable digits (e.g. 0/8, 5/6) GIVEN a complete template
         // set; it is NOT a substitute for completeness — a missing digit still reads as its
         // nearest neighbour however wide the margin. Tuned so money-safe rejects beat wrong reads.
-        DigitConfig { threshold: 0.70, margin: 0.08 }
+        DigitConfig {
+            threshold: 0.70,
+            margin: 0.08,
+        }
     }
 }
 
@@ -84,7 +88,11 @@ impl DigitReader {
 
     /// which digit chars have at least one template (for completeness checks).
     pub fn coverage(&self) -> std::collections::BTreeSet<char> {
-        self.templates.iter().map(|t| t.0).filter(|c| c.is_ascii_digit()).collect()
+        self.templates
+            .iter()
+            .map(|t| t.0)
+            .filter(|c| c.is_ascii_digit())
+            .collect()
     }
 
     /// read one number region (grayscale, tightly cropped around the amount text).
@@ -100,7 +108,10 @@ impl DigitReader {
             // require the best match to clear the floor AND beat the runner-up by `margin`;
             // with a COMPLETE template set a thin margin means two digits are genuinely
             // confusable, so rejecting (unreliable) is the money-safe call.
-            if ch.is_ascii_digit() && best >= self.cfg.threshold && (best - second) >= self.cfg.margin {
+            if ch.is_ascii_digit()
+                && best >= self.cfg.threshold
+                && (best - second) >= self.cfg.margin
+            {
                 hits.push((c.xc, ch));
             } else {
                 reliable = false; // a tall glyph we cannot confidently call a digit
@@ -109,7 +120,11 @@ impl DigitReader {
         hits.sort_by_key(|h| h.0);
         let chars: String = hits.iter().map(|h| h.1).collect();
         if chars.is_empty() {
-            return NumberReading { value: None, text: String::new(), reliable: false };
+            return NumberReading {
+                value: None,
+                text: String::new(),
+                reliable: false,
+            };
         }
         // decimal: ACR amounts have 0 or exactly 2 decimal places. Consider only dots sitting
         // strictly BETWEEN the first and last digit (drops edge artifacts left of the `$`).
@@ -150,7 +165,11 @@ impl DigitReader {
             }
         };
         let value = if reliable { text.parse().ok() } else { None };
-        NumberReading { value, text, reliable }
+        NumberReading {
+            value,
+            text,
+            reliable,
+        }
     }
 }
 
@@ -223,7 +242,12 @@ fn segment(region: &GrayImage) -> Vec<Comp> {
                 }
             }
         }
-        comps.push(Comp { xc: minx + cw / 2, is_tall, is_dot, glyph: fit_to_canvas(&mask) });
+        comps.push(Comp {
+            xc: minx + cw / 2,
+            is_tall,
+            is_dot,
+            glyph: fit_to_canvas(&mask),
+        });
     }
     comps.sort_by_key(|c| c.xc);
     comps
@@ -397,16 +421,48 @@ mod tests {
         };
         // harvest set (frame, region, value) and read set
         let train = [
-            ("6max_flop_8c9h3h_1280x800.png", (224, 242, 314, 264), "243.80"),
-            ("6max_flop_8c9h3h_1280x800.png", (596, 181, 686, 203), "334.50"),
-            ("6max_flop_8c9h3h_1280x800.png", (963, 242, 1053, 264), "185"),
-            ("6max_flop_8c9h3h_1280x800.png", (642, 653, 714, 676), "296.29"),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (224, 242, 314, 264),
+                "243.80",
+            ),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (596, 181, 686, 203),
+                "334.50",
+            ),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (963, 242, 1053, 264),
+                "185",
+            ),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (642, 653, 714, 676),
+                "296.29",
+            ),
         ];
         let test = [
-            ("6max_flop_Tc8d8s_1280x800.png", (224, 242, 314, 264), "242.80"),
-            ("6max_flop_Tc8d8s_1280x800.png", (596, 181, 686, 203), "329.90"),
-            ("6max_flop_Tc8d8s_1280x800.png", (963, 242, 1053, 264), "192.21"),
-            ("6max_flop_Tc8d8s_1280x800.png", (642, 653, 714, 676), "362.29"),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (224, 242, 314, 264),
+                "242.80",
+            ),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (596, 181, 686, 203),
+                "329.90",
+            ),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (963, 242, 1053, 264),
+                "192.21",
+            ),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (642, 653, 714, 676),
+                "362.29",
+            ),
         ];
         let mut tmpl = Vec::new();
         for (f, r, v) in &train {
@@ -423,11 +479,17 @@ mod tests {
         for (f, r, v) in &test {
             let reg = load(f, *r).unwrap();
             let out = reader.read(&reg);
-            eprintln!("truth={v:>8} read={:>8} val={:?} reliable={}", out.text, out.value, out.reliable);
+            eprintln!(
+                "truth={v:>8} read={:>8} val={:?} reliable={}",
+                out.text, out.value, out.reliable
+            );
             if out.reliable && out.text != *v {
                 wrong += 1;
             }
         }
-        assert_eq!(wrong, 0, "a confident-but-incorrect number read is a money-safety failure");
+        assert_eq!(
+            wrong, 0,
+            "a confident-but-incorrect number read is a money-safety failure"
+        );
     }
 }
