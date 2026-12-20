@@ -691,6 +691,7 @@ impl Lin {
 
     /// one output's four lanes to its value: the inputs past the last four into lane 0, then the lanes in order
     #[inline(always)]
+    #[cfg(target_arch = "x86_64")]
     fn finish(&self, mut l: [f32; 4], o: usize, xr: &[f32]) -> f32 {
         let (inp, q) = (self.inp, self.inp / 4 * 4);
         let w = &self.w[o * inp..(o + 1) * inp];
@@ -705,6 +706,7 @@ impl Lin {
     }
 
     /// the outputs past the last four, one by one
+    #[cfg(target_arch = "x86_64")]
     fn rows_rest(&self, x: &[f32], y: &mut [f32], rows: usize) {
         let (inp, out) = (self.inp, self.out);
         for o in out / 4 * 4..out {
