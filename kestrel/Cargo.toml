@@ -37,6 +37,10 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 yaml-rust2 = { version = "0.13.2", default-features = false }
 # Desktop scraping: screen capture, template matching, mouse and keyboard control
 rustautogui = "2.5.0"
+# Pure-Rust image ops for card/number recognition (decode, resize, crop) and the glyph
+# pipeline (Otsu, gaussian, connected components) — no OpenCV, no OCR
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+imageproc = { version = "0.27.0", default-features = false }
 
 # Windows: the access token's file and folder get an owner-only access list (no mode bits there)
 [target.'cfg(windows)'.dependencies]

@@ -17,10 +17,18 @@
 //!     hole_cards: [700, 800, 200, 100]
 //!   actions:
 //!     fold: {template: fold_button, button: left}
+//!   cards:
+//!     ranks_dir: "templates/ranks"   # 64x64 grayscale rank glyph templates
+//!     suits_dir: "templates/suits"   # 64x64 grayscale suit symbol templates
+//!     rank_floor: 0.80               # optional threshold overrides
+//!     slots:
+//!       board1: [428, 314, 86, 116]  # [x, y, w, h] of each card on screen
+//!       hole1:  [700, 800, 86, 116]
 //! ```
 //!
 //! Routes use an `op` field:
-//! - `{op: state}` — capture the table state from screen (regions + templates)
+//! - `{op: state}` — capture the table state from screen (regions + templates + recognised
+//!   `cards`, each `{rank, suit, code, rank_confidence, suit_confidence}`)
 //! - `{op: find, template: name}` — find a template on screen
 //! - `{op: click, template: name}` — click the best match of a template
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
@@ -29,8 +37,10 @@
 
 use std::collections::HashMap;
 
+use image::{imageops, GrayImage};
 use serde_json::{json, Value};
 
+use super::card_vision::{CardConfig, CardRecognizer};
 use super::connector::{ConnectorSpec, Transport, Vars, CallError};
 use super::json_util::{get_int, value_str};
 
@@ -83,6 +93,9 @@ pub struct DesktopTransport {
     templates: HashMap<String, TemplateInfo>,
     regions: HashMap<String, RegionInfo>,
     actions: HashMap<String, ActionInfo>,
+    /// optional card recognizer (rank + suit) and the named card slots it reads
+    card_recognizer: Option<CardRecognizer>,
+    card_slots: Vec<(String, RegionInfo)>,
 }
 
 impl DesktopTransport {
@@ -204,12 +217,81 @@ impl DesktopTransport {
             }
         }
 
+        // optional card recognition: template dirs + named card slots on screen
+        let mut card_recognizer = None;
+        let mut card_slots = Vec::new();
+        if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
+            let ranks_dir = cards
+                .get("ranks_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}: cards.ranks_dir missing", spec.name))?;
+            let suits_dir = cards
+                .get("suits_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}: cards.suits_dir missing", spec.name))?;
+            let mut cfg = CardConfig::default();
+            if let Some(v) = cards.get("rank_floor").and_then(Value::as_f64) {
+                cfg.rank_floor = v;
+            }
+            if let Some(v) = cards.get("rank_threshold").and_then(Value::as_f64) {
+                cfg.rank_threshold = v;
+            }
+            if let Some(v) = cards.get("suit_threshold").and_then(Value::as_f64) {
+                cfg.suit_threshold = v;
+            }
+            let rec = CardRecognizer::load(
+                std::path::Path::new(ranks_dir),
+                std::path::Path::new(suits_dir),
+                cfg,
+            )
+            .map_err(|e| format!("{}: {e}", spec.name))?;
+            card_recognizer = Some(rec);
+
+            if let Some(slots) = cards.get("slots").and_then(Value::as_object) {
+                for (name, r) in slots.iter() {
+                    let a = r.as_array().ok_or_else(|| {
+                        format!("{}: card slot {name} must be [x, y, w, h]", spec.name)
+                    })?;
+                    if a.len() != 4 {
+                        return Err(format!("{}: card slot {name} must have 4 values", spec.name));
+                    }
+                    card_slots.push((
+                        name.clone(),
+                        RegionInfo {
+                            x: get_int(&a[0])? as u32,
+                            y: get_int(&a[1])? as u32,
+                            w: get_int(&a[2])? as u32,
+                            h: get_int(&a[3])? as u32,
+                        },
+                    ));
+                }
+                // deterministic output order (HashMap/object iteration is unordered)
+                card_slots.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+
         Ok(DesktopTransport {
             gui: SendGui(raw_gui),
             templates,
             regions,
             actions,
+            card_recognizer,
+            card_slots,
         })
+    }
+
+    /// capture the whole screen and return it as a grayscale frame.
+    fn capture_gray(&mut self) -> Result<GrayImage, String> {
+        let mut path = std::env::temp_dir();
+        path.push("kestrel_desktop_capture.png");
+        let path_str = path.to_string_lossy().to_string();
+        self.gui
+            .0
+            .save_screenshot(&path_str)
+            .map_err(|e| format!("screen capture failed: {e}"))?;
+        let img = image::open(&path)
+            .map_err(|e| format!("cannot load capture {}: {e}", path.display()))?;
+        Ok(img.to_luma8())
     }
 
     /// find a stored template on screen, return the best match location
@@ -287,6 +369,27 @@ impl DesktopTransport {
                 None => {
                     doc["templates"][name] = json!({"found": false});
                 }
+            }
+        }
+        // recognise cards in the configured slots, if a recognizer is loaded
+        if self.card_recognizer.is_some() && !self.card_slots.is_empty() {
+            let frame = self.capture_gray()?;
+            let rec = self.card_recognizer.as_ref().unwrap();
+            for (name, slot) in &self.card_slots {
+                // skip a slot that falls outside the captured frame
+                if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                    doc["cards"][name] = json!({"error": "slot out of frame bounds"});
+                    continue;
+                }
+                let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                let card = rec.recognize(&crop);
+                doc["cards"][name] = json!({
+                    "rank": card.rank,
+                    "suit": card.suit,
+                    "code": card.code(),
+                    "rank_confidence": card.rank_confidence,
+                    "suit_confidence": card.suit_confidence,
+                });
             }
         }
         Ok(doc)
