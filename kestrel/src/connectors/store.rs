@@ -329,6 +329,13 @@ impl Store {
         Ok(())
     }
 
+    /// how many intents have been logged (for tests / telemetry)
+    pub fn game_intent_count(&self) -> Result<i64, String> {
+        self.conn()
+            .query_row("SELECT COUNT(*) FROM game_intents", [], |r| r.get(0))
+            .map_err(db)
+    }
+
     /// realized edges for a format, oldest first (empty until Phase 1b writes results)
     pub fn game_result_edges(&self, format: &str) -> Result<Vec<f64>, String> {
         let c = self.conn();
