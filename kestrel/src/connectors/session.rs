@@ -911,6 +911,18 @@ fn split_last(p: &str) -> (String, String) {
     }
 }
 
+/// Tag a decision event for observe (paper-trading) mode. No-op when not observing, so a
+/// normal (non-observe) stream is byte-identical. `key` is the decision's join key
+/// (`<hand>/<actions.len()>`), `searched` whether the advice was re-solved.
+fn tag_observe_decision(ev: &mut Value, observe: bool, key: &str, searched: bool) {
+    if !observe {
+        return;
+    }
+    ev["observe"] = json!(true);
+    ev["key"] = json!(key);
+    ev["searched"] = json!(searched);
+}
+
 /// a 2-9 handed table (codec structured) played by a 9-max tournament network
 pub fn run_ninemax_session(
     spec: &ConnectorSpec,
@@ -1768,6 +1780,7 @@ pub fn run_ninemax_session(
             ev["field_players"] = json!(adv.field_players);
         }
         ev["places"] = json!(places);
+        tag_observe_decision(&mut ev, plan.observe, &acted_at, adv.searched);
         st.emit(ev);
     }
     sum.outages = outages.load(Ordering::Relaxed);
@@ -1807,5 +1820,23 @@ mod observe_tests {
         assert!(is_simulated(&json!({"simulated": true})));
         assert!(!is_simulated(&json!({"simulated": false})));
         assert!(!is_simulated(&json!({"ok": true})));
+    }
+
+    #[test]
+    fn observe_decision_event_is_tagged() {
+        // not observing: the event is untouched (additive — a non-observe stream is unchanged)
+        let mut ev = json!({"type": "decision", "chose": "call"});
+        tag_observe_decision(&mut ev, false, "3/2", true);
+        assert!(ev.get("observe").is_none());
+        assert!(ev.get("key").is_none());
+        assert!(ev.get("searched").is_none());
+
+        // observing: observe/key/searched are added, existing fields preserved
+        let mut ev = json!({"type": "decision", "chose": "call"});
+        tag_observe_decision(&mut ev, true, "3/2", true);
+        assert_eq!(ev["observe"], json!(true));
+        assert_eq!(ev["key"], json!("3/2"));
+        assert_eq!(ev["searched"], json!(true));
+        assert_eq!(ev["chose"], json!("call"));
     }
 }
