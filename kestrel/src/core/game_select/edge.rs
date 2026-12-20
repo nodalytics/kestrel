@@ -56,7 +56,7 @@ impl EdgeModel for SpinEv {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connectors::game_select::candidate::{Format, GameCandidate};
+    use crate::core::game_select::candidate::{Format, GameCandidate};
 
     #[test]
     fn spin_ev_is_multiplier_dist_times_equity_minus_rake() {
