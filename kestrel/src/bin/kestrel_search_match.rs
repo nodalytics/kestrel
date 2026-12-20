@@ -3,7 +3,8 @@
 //! other seats the network (optionally tilted towards folding, calling or raising). A research check, not shipped.
 //!   kestrel_search_match --model DIR --pack DIR [--deals 2000] [--samples 1024] [--robust] [--opp-bias net|fold|call|raise]
 //!                        [--depths 10,25] [--short 0.5] [--seed 1] [--no-crn] [--min-ess 0.02] [--oversample 1]
-//!                        [--per-deal FILE]
+//!                        [--per-deal FILE] [--gate-unsure CUT]
+//! --gate-unsure: search only where 1 - the network's largest probability is at least CUT, else play its policy
 
 use std::io::Write;
 use std::path::Path;
@@ -111,6 +112,8 @@ struct Played {
     fallen: i32,
     ms: f64,
     ess: f64,
+    /// hero decisions where search could run (before the gate)
+    reached: i32,
 }
 
 /// the first legal slot whose running sum reaches x, else the last legal one
@@ -138,6 +141,7 @@ fn play(
     sc: &SearchConfig,
     opp_kind: i32,
     seed: u64,
+    gate: f64,
 ) -> Result<Played, String> {
     let info = net.info();
     let p_n = g.stacks.len();
@@ -186,7 +190,14 @@ fn play(
         let mut act: Option<usize> = None;
         if i == hero && search {
             let live = (0..p_n).filter(|&s| t.seated[s] && !t.folded[s]).count();
+            let top = (0..p.len())
+                .filter(|&a| l[a])
+                .fold(0.0f32, |m, a| m.max(p[a]));
+            let unsure = 1.0 - top as f64;
             if st == 0 || live <= 3 {
+                out.reached += 1;
+            }
+            if (st == 0 || live <= 3) && unsure >= gate {
                 let board = &deck[d..d + nb[st as usize]];
                 let c = SearchConfig {
                     seed: seed.wrapping_mul(31).wrapping_add(out.searched as u64),
@@ -266,6 +277,7 @@ fn run() -> Result<i32, String> {
     let (mut deals, mut opp) = (2000usize, 0i32);
     let (mut lo, mut hi, mut short_share) = (10.0f64, 25.0f64, 0.5f64);
     let mut seed = 1u64;
+    let mut gate = 0.0f64;
     let mut sc = SearchConfig::default();
     let num = |v: &str| v.trim().parse::<f64>().map_err(|_| "stod".to_string());
     let int = |v: &str| v.trim().parse::<i64>().map_err(|_| "stoi".to_string());
@@ -292,6 +304,7 @@ fn run() -> Result<i32, String> {
             "--samples" => sc.samples = int(&v)? as i32,
             "--oversample" => sc.oversample = int(&v)? as i32,
             "--per-deal" => per_deal = v,
+            "--gate-unsure" => gate = num(&v)?,
             "--min-ess" => sc.min_ess = num(&v)?,
             "--seed" => seed = v.trim().parse().map_err(|_| "stoull".to_string())?,
             "--short" => short_share = num(&v)?,
@@ -323,7 +336,7 @@ fn run() -> Result<i32, String> {
     let p_n = net.info().players;
     let t0 = Instant::now();
     let done = AtomicUsize::new(0);
-    type Deal = (f64, f64, f64, f64, i32, i32);
+    type Deal = (f64, f64, f64, f64, i32, i32, i32);
     let rows: Vec<Deal> = (0..deals)
         .into_par_iter()
         .map(|n| -> Result<Deal, String> {
@@ -336,14 +349,16 @@ fn run() -> Result<i32, String> {
             let (mut plain, mut with, mut ms, mut ess, mut searched, mut fallen) =
                 (0.0, 0.0, 0.0, 0.0, 0, 0);
             let mut seats = 0;
+            let mut reached = 0;
             for hero in 0..p_n {
                 if g.stacks[hero] == 0 {
                     continue;
                 }
                 seats += 1;
                 let sd = s.wrapping_add(hero as u64);
-                plain += play(&net, &g, &deck, hero, false, &sc, opp, sd)?.result;
-                let r = play(&net, &g, &deck, hero, true, &sc, opp, sd)?;
+                plain += play(&net, &g, &deck, hero, false, &sc, opp, sd, gate)?.result;
+                let r = play(&net, &g, &deck, hero, true, &sc, opp, sd, gate)?;
+                reached += r.reached;
                 with += r.result;
                 searched += r.searched;
                 ms += r.ms;
@@ -361,6 +376,7 @@ fn run() -> Result<i32, String> {
                 ess,
                 searched,
                 fallen,
+                reached,
             ))
         })
         .collect::<Result<_, _>>()?;
@@ -383,6 +399,7 @@ fn run() -> Result<i32, String> {
         }
     }
     let s: i32 = rows.iter().map(|r| r.4).sum();
+    let reached: i32 = rows.iter().map(|r| r.6).sum();
     let fb: i32 = rows.iter().map(|r| r.5).sum();
     let ms_total = rows.iter().fold(0.0, |a, r| a + r.2);
     let es_total = rows.iter().fold(0.0, |a, r| a + r.3);
@@ -393,7 +410,8 @@ fn run() -> Result<i32, String> {
         "{{\"model\": \"{model}\", \"deals\": {deals}, \"samples\": {}, \"robust\": {}, \"opp_bias\": \"{}\", \
          \"plain_bb100\": [{:.2}, {:.2}, {:.2}], \"search_bb100\": [{:.2}, {:.2}, {:.2}], \
          \"gain_bb100\": [{:.2}, {:.2}, {:.2}], \"searched\": {s}, \"ms_per_search\": {:.1}, \"ess_mean\": {:.1}, \
-         \"crn\": {}, \"min_ess\": {}, \"ess_fallback\": {fb}, \"threads\": {}}}",
+         \"crn\": {}, \"min_ess\": {}, \"ess_fallback\": {fb}, \"threads\": {}, \"reached\": {reached}, \
+         \"gate_unsure\": {gate}, \"search_ms_total\": {:.1}}}",
         sc.samples,
         sc.robust,
         kinds[opp as usize],
@@ -410,7 +428,8 @@ fn run() -> Result<i32, String> {
         per(es_total),
         sc.crn,
         cfmt("%g", sc.min_ess),
-        rayon::current_num_threads()
+        rayon::current_num_threads(),
+        ms_total
     );
     Ok(0)
 }

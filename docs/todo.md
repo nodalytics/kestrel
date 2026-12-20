@@ -211,8 +211,15 @@ fingerprint of the outputs before and after (as `field_icm` was, PR #48):
 5. **`forward` for one spot.** Plain play's forward is a scalar loop, 1.6 ms against 0.34 ms through the batched
    path. Routing it through the tile changes its last bits (its sums are in another order), so only with item 1's
    decision; 1.6 ms is not felt at a table.
-6. **Not measured yet:** the heads-up river re-solve in Rust (0.31 s a decision on the C++ build; its vectors are not
-   on the lab), and the time from a connector's message to Kestrel's answer.
+6. **Measured 2026-12-20 (busy lab, load about 53):**
+   - The heads-up river re-solve in Rust matches research's `libresolve` on 159 logged river decisions (vectors
+     regenerated with `kestrel_hu_vectors.py --resolve` from 400 Slumbot hands; worst gap 3.3e-3 against a 5e-3
+     limit): 1.38 s a decision on one thread, 0.62 s on four (its root subtrees run on four), 0.81 s on eight. The
+     C++ build measured 0.31 s on a quieter lab; profiling the re-solve as the search was is the next step.
+   - From a connector's message to Kestrel's answer (`think_ms` on each decision, and `act_ms` for the platform's
+     round trip, now in every 9-max hand's `decisions` and decision event): on the local test platform, plain nm51
+     2.0 ms median (5.4 ms p90, 68 decisions); with search 331 ms median (781 ms p90, 19 decisions). The platform's
+     own round trip was 3–4 ms, locally; a real site adds its network time.
 
 7. **A NEON kernel for Apple Silicon (and other ARM).** Macs on Apple Silicon get steps 2 and 3 but still multiply
    with the portable scalar tile. NEON's registers are four lanes wide, exactly the tile's lane, so a kernel that
