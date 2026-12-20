@@ -46,6 +46,9 @@ pub struct Config {
     pub listen: String,
     /// peers to start from: host:port
     pub peers: Vec<String>,
+    /// a file of more peers, one host:port a line (# starts a comment); read again while running, so a peer added
+    /// to it is dialled within an interval. Empty: none
+    pub peers_file: String,
     /// this Kestrel's address as the others reach it; empty: the listen address unless it is 0.0.0.0 or [::]
     pub advertise: String,
     pub db: String,
@@ -71,6 +74,9 @@ pub struct Gossip {
     fleet: hmac::Key,
     advertise: Mutex<String>,
     seeds: Vec<String>,
+    peers_file: Option<PathBuf>,
+    /// the peers file as last read; kept when a later read fails
+    file_peers: Mutex<Vec<String>>,
     interval: Duration,
     models: PathBuf,
     store: Mutex<Store>,
@@ -228,6 +234,13 @@ impl Gossip {
         if !body::addr_ok(&advertise) {
             return Err(format!("gossip: advertise {advertise}: host:port"));
         }
+        let peers_file = (!cfg.peers_file.is_empty()).then(|| PathBuf::from(&cfg.peers_file));
+        let file_peers = match &peers_file {
+            Some(f) => {
+                read_peers(f).map_err(|e| format!("gossip: peers file {}: {e}", f.display()))?
+            }
+            None => vec![],
+        };
         Ok(Arc::new(Gossip {
             node,
             signer,
@@ -240,6 +253,8 @@ impl Gossip {
                 .map(|p| p.trim().to_string())
                 .filter(|p| !p.is_empty())
                 .collect(),
+            peers_file,
+            file_peers: Mutex::new(file_peers),
             interval: cfg.interval,
             models: PathBuf::from(cfg.models),
             store: Mutex::new(Store {
@@ -250,6 +265,19 @@ impl Gossip {
             sink: Mutex::new(None),
             seen_live: Mutex::new(HashMap::new()),
         }))
+    }
+
+    /// the peers to dial besides those learnt: the flag's, then the peers file's as it is now
+    pub(crate) fn seeds(&self) -> Vec<String> {
+        let mut out = self.seeds.clone();
+        if let Some(f) = &self.peers_file {
+            let mut last = lock(&self.file_peers);
+            if let Ok(now) = read_peers(f) {
+                *last = now;
+            }
+            out.extend(last.iter().cloned());
+        }
+        out
     }
 
     pub fn node_hex(&self) -> String {
@@ -726,3 +754,17 @@ pub fn installed_models(models: &Path) -> Vec<Value> {
 
 #[cfg(test)]
 mod tests;
+
+/// a peers file: one host:port a line (commas also separate), blank lines and anything after # ignored
+pub(crate) fn read_peers(f: &Path) -> std::io::Result<Vec<String>> {
+    Ok(parse_peers(&std::fs::read_to_string(f)?))
+}
+
+pub(crate) fn parse_peers(text: &str) -> Vec<String> {
+    text.lines()
+        .flat_map(|l| l.split('#').next().unwrap_or("").split([',', ' ', '\t']))
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect()
+}

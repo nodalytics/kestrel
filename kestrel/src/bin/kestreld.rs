@@ -64,6 +64,7 @@ fn usage() -> i32 {
                       [--connector-edits local|token]  who may add and remove connectors from the app
                       (local: this computer only, the default; token: any device with the access token)
                       [--gossip-key FILE [--gossip-listen HOST:PORT] [--gossip-peers HOST:PORT[,HOST:PORT]]
+                      [--gossip-peers-file FILE]
                       [--gossip-advertise HOST:PORT] [--gossip-db FILE]]
                       talk to other Kestrels holding the same key, over QUIC (docs/gossip.md)
        kestreld gossip key FILE          make a fleet key (owner-only); copy the file to every Kestrel in the fleet
@@ -653,6 +654,7 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
                     .filter(|s| !s.is_empty())
                     .map(String::from),
             ),
+            "--gossip-peers-file" => o.gossip_peers_file = v,
             "--gossip-advertise" => o.gossip_advertise = v,
             "--gossip-db" => o.gossip_db = v,
             _ => return Ok(usage()),
