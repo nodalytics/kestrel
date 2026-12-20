@@ -194,6 +194,10 @@ fn scoreboard(ui: &mut egui::Ui, p: &Palette, s: &Value) {
         f1(&rz["bb"]),
         int(rz, "concordant_hands", 0),
     ));
+    ui.label(muted(
+        p,
+        format!("{} fully size-verified (rest matched on action type only)", int(rz, "exact_hands", 0)),
+    ));
 
     let sd = &s["solver_delta"];
     ui.label(format!(

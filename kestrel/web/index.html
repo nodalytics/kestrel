@@ -452,7 +452,7 @@ function scoreboardPanel(s) {
     </div>
     <div class="engine mono" style="margin-top:6px">agree ${ag.agree || 0} · disagree ${ag.disagree || 0} · unknown ${ag.unknown || 0} · type-only ${ag.type_only || 0}</div>
     <div class="stats" style="margin-top:8px">
-      <div class="stat"><div class="v mono">${f1(rz.bb)} bb</div><div class="l">Realized · ${rz.concordant_hands || 0} concordant hands</div></div>
+      <div class="stat"><div class="v mono">${f1(rz.bb)} bb</div><div class="l">Realized · ${rz.concordant_hands || 0} concordant (${rz.exact_hands || 0} size-verified)</div></div>
       <div class="stat"><div class="v mono">${pct(sd.resolved_rate)}</div><div class="l">Re-solved</div></div>
     </div>
     <div class="engine mono" style="margin-top:6px">re-solve vs blueprint: per-spot EV Δ ${f1(sd.per_spot_mean_bb)} bb (n=${sd.per_spot_n || 0}) · population EV ${f1(sd.population_ev_bb)} bb</div>
