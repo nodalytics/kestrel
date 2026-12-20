@@ -4,8 +4,6 @@
 // the loops index several arrays by hand and action, as the C++ does, so the two read line for line
 #![allow(clippy::needless_range_loop)]
 
-use std::collections::HashMap;
-
 use rayon::prelude::*;
 
 use super::buckets::river_buckets;
@@ -27,6 +25,9 @@ fn take(len: usize) -> Vec<f32> {
     v
 }
 
+/// Resolver::at for a node outside the subgame
+const NONE: usize = usize::MAX;
+
 fn give(v: Vec<f32>) {
     POOL.with(|p| p.borrow_mut().push(v));
 }
@@ -37,69 +38,83 @@ struct RBoard {
     bucket: Vec<i32>,
     rank: Vec<u32>,
     order: Vec<usize>,
+    /// each hand's two cards, by hand and by place in order
+    cards: Vec<[usize; 2]>,
+    ocards: Vec<[usize; 2]>,
+    /// the runs of equal rank in order: [start, end)
+    ties: Vec<(usize, usize)>,
+}
+
+impl RBoard {
+    /// the lookups the payoffs reuse on every call, once the hands are sorted
+    fn index(&mut self) {
+        let c = combos();
+        self.cards = self
+            .hand
+            .iter()
+            .map(|&h| [c[h][0] as usize, c[h][1] as usize])
+            .collect();
+        self.ocards = self.order.iter().map(|&h| self.cards[h]).collect();
+        self.ties.clear();
+        let mut i = 0;
+        while i < self.n {
+            let mut j = i;
+            while j < self.n && self.rank[self.order[j]] == self.rank[self.order[i]] {
+                j += 1;
+            }
+            self.ties.push((i, j));
+            i = j;
+        }
+    }
 }
 
 fn compatible(b: &RBoard, opp: &[f32], out: &mut [f32]) {
-    let c = combos();
     let mut total = 0.0f64;
     let mut per = [0.0f64; 52];
-    for i in 0..b.n {
-        total += opp[i] as f64;
-        per[c[b.hand[i]][0] as usize] += opp[i] as f64;
-        per[c[b.hand[i]][1] as usize] += opp[i] as f64;
+    for (&[x, y], &o) in b.cards.iter().zip(&opp[..b.n]) {
+        total += o as f64;
+        per[x] += o as f64;
+        per[y] += o as f64;
     }
-    for i in 0..b.n {
-        let h = c[b.hand[i]];
-        out[i] = (total - per[h[0] as usize] - per[h[1] as usize] + opp[i] as f64) as f32;
+    for ((&[x, y], &o), v) in b.cards.iter().zip(&opp[..b.n]).zip(&mut out[..b.n]) {
+        *v = (total - per[x] - per[y] + o as f64) as f32;
     }
 }
 
+/// each hand's showdown value: what it beats less what beats it, among the opponent's compatible hands, times
+/// paid. Two passes over the hands by rank, ties together, the sums in the C++'s order
 fn showdown(b: &RBoard, opp: &[f32], paid: f32, out: &mut [f32]) {
-    let c = combos();
     let mut acc = 0.0f64;
     let mut per = [0.0f64; 52];
-    let mut i = b.n as isize - 1;
-    while i >= 0 {
-        let mut j = i;
-        while j >= 0 && b.rank[b.order[j as usize]] == b.rank[b.order[i as usize]] {
-            j -= 1;
+    for &(lo, hi) in b.ties.iter().rev() {
+        for k in (lo..hi).rev() {
+            let [x, y] = b.ocards[k];
+            out[b.order[k]] = (acc - per[x] - per[y]) as f32;
         }
-        for k in (j + 1..=i).rev() {
-            let h = b.order[k as usize];
-            let cc = c[b.hand[h]];
-            out[h] = (acc - per[cc[0] as usize] - per[cc[1] as usize]) as f32;
+        for k in (lo..hi).rev() {
+            let [x, y] = b.ocards[k];
+            let o = opp[b.order[k]] as f64;
+            acc += o;
+            per[x] += o;
+            per[y] += o;
         }
-        for k in (j + 1..=i).rev() {
-            let h = b.order[k as usize];
-            let cc = c[b.hand[h]];
-            acc += opp[h] as f64;
-            per[cc[0] as usize] += opp[h] as f64;
-            per[cc[1] as usize] += opp[h] as f64;
-        }
-        i = j;
     }
     acc = 0.0;
     per = [0.0; 52];
-    let mut i = 0usize;
-    while i < b.n {
-        let mut j = i;
-        while j < b.n && b.rank[b.order[j]] == b.rank[b.order[i]] {
-            j += 1;
-        }
-        for k in i..j {
+    for &(lo, hi) in &b.ties {
+        for k in lo..hi {
+            let [x, y] = b.ocards[k];
             let h = b.order[k];
-            let cc = c[b.hand[h]];
-            out[h] -= (acc - per[cc[0] as usize] - per[cc[1] as usize]) as f32;
+            out[h] -= (acc - per[x] - per[y]) as f32;
             out[h] *= paid;
         }
-        for k in i..j {
-            let h = b.order[k];
-            let cc = c[b.hand[h]];
-            acc += opp[h] as f64;
-            per[cc[0] as usize] += opp[h] as f64;
-            per[cc[1] as usize] += opp[h] as f64;
+        for k in lo..hi {
+            let [x, y] = b.ocards[k];
+            let o = opp[b.order[k]] as f64;
+            acc += o;
+            per[x] += o;
+            per[y] += o;
         }
-        i = j;
     }
 }
 
@@ -108,7 +123,8 @@ struct Resolver<'a> {
     t: &'a [Node],
     b: RBoard,
     purify: f64,
-    at: HashMap<i32, usize>,
+    /// each decision node's region in r and s, by node id (NONE: not in the subgame)
+    at: Vec<usize>,
     // regrets and strategy sums, every node's in its own region (at); see Table
     r: Table,
     s: Table,
@@ -160,6 +176,9 @@ impl<'a> Resolver<'a> {
             bucket: vec![],
             rank: vec![],
             order: vec![],
+            cards: vec![],
+            ocards: vec![],
+            ties: vec![],
         };
         for (h, cc) in c.iter().enumerate() {
             if used[cc[0] as usize] || used[cc[1] as usize] {
@@ -178,12 +197,13 @@ impl<'a> Resolver<'a> {
         b.order = (0..b.n).collect();
         let rank = b.rank.clone();
         std_sort(&mut b.order, |&x, &y| rank[x] < rank[y]);
+        b.index();
         Resolver {
             bp,
             t: &bp.nodes,
             b,
             purify: bp.purify,
-            at: HashMap::new(),
+            at: Vec::new(),
             r: Table::new(0),
             s: Table::new(0),
             us: 0,
@@ -194,20 +214,24 @@ impl<'a> Resolver<'a> {
     fn current(&self, id: i32, sg: &mut [f32]) {
         let na = self.t[id as usize].children.len();
         let n = self.b.n;
-        let x = self.r.get(self.at[&id], na * n);
-        for i in 0..n {
-            let mut tot = 0.0f32;
-            for k in 0..na {
-                tot += x[k * n + i].max(0.0);
-            }
-            for a in 0..na {
-                sg[a * n + i] = if tot > 0.0 {
-                    x[a * n + i].max(0.0) / tot
-                } else {
-                    1.0 / na as f32
-                };
+        let x = self.r.get(self.at[id as usize], na * n);
+        // by action, then by hand, so the loops run over contiguous hands; each hand's total still adds the actions
+        // in order from 0.0
+        let mut tot = take(n);
+        tot[..n].fill(0.0);
+        for k in 0..na {
+            for (t, &r) in tot[..n].iter_mut().zip(&x[k * n..(k + 1) * n]) {
+                *t += r.max(0.0);
             }
         }
+        let even = 1.0 / na as f32;
+        for a in 0..na {
+            let (row, out) = (&x[a * n..(a + 1) * n], &mut sg[a * n..(a + 1) * n]);
+            for ((o, &r), &t) in out.iter_mut().zip(row).zip(&tot[..n]) {
+                *o = if t > 0.0 { r.max(0.0) / t } else { even };
+            }
+        }
+        give(tot);
     }
 
     /// the blueprint's strategy at a river node for hand i, normalised and purified
@@ -242,7 +266,7 @@ impl<'a> Resolver<'a> {
         }
         let na = self.t[id as usize].children.len();
         let n = self.b.n;
-        let x = (if avg { &self.s } else { &self.r }).get(self.at[&id], na * n);
+        let x = (if avg { &self.s } else { &self.r }).get(self.at[id as usize], na * n);
         let mut tot = 0.0f32;
         for k in 0..na {
             tot += x[k * n + i].max(0.0);
@@ -259,13 +283,14 @@ impl<'a> Resolver<'a> {
 
     fn build(&mut self, root: i32) {
         let mut total = 0usize;
+        self.at = vec![NONE; self.t.len()];
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             let nd = &self.t[id as usize];
             if nd.kind != 0 {
                 continue;
             }
-            self.at.insert(id, total);
+            self.at[id as usize] = total;
             total += nd.children.len() * self.b.n;
             stack.extend_from_slice(&nd.children);
         }
@@ -342,7 +367,7 @@ impl<'a> Resolver<'a> {
         }
         out[..n].fill(0.0);
         if mine {
-            let off = self.at[&id];
+            let off = self.at[id as usize];
             for a in 0..na {
                 for i in 0..n {
                     out[i] += sg[a * n + i] * vals[a * n + i];
@@ -494,7 +519,7 @@ impl HUBlueprint {
             self.resolve_iters,
             self.min_reach as f32,
         );
-        if !rs.at.contains_key(&target) {
+        if rs.at.get(target as usize).is_none_or(|&o| o == NONE) {
             return None;
         }
         let mut out = vec![0.0f32; 1326 * 6];

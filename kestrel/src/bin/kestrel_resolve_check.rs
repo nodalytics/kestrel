@@ -74,6 +74,8 @@ fn run() -> Result<i32, String> {
     let g = Game::default();
     let (mut cases, mut resolved, mut bad, mut skipped) = (0, 0, 0, 0);
     let mut worst = 0.0f64;
+    // every re-solved strategy's exact bits, hashed: a change that should not move the solve must keep this
+    let mut fp = 0xcbf2_9ce4_8422_2325u64;
     for c in v["cases"].as_array().into_iter().flatten() {
         if c["resolve"].is_null() || cases >= limit {
             continue;
@@ -94,6 +96,9 @@ fn run() -> Result<i32, String> {
             continue;
         }
         resolved += 1;
+        for x in &ans.strategy {
+            fp = (fp ^ x.to_bits()).wrapping_mul(0x100_0000_01b3);
+        }
         let mut e = 0.0f64;
         if let Some(m) = c["resolve"].as_object() {
             // TexasSolver: probabilities by action name
@@ -128,6 +133,7 @@ fn run() -> Result<i32, String> {
         cfmt("%.2e", worst),
         if skipped > 0 { " (some skipped)" } else { "" }
     );
+    println!("fingerprint {fp:016x}");
     println!(
         "mean {:.2} s per decision",
         if cases > 0 { secs / cases as f64 } else { 0.0 }

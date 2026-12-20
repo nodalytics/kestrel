@@ -216,7 +216,14 @@ fingerprint of the outputs before and after (as `field_icm` was, PR #48):
    - The heads-up river re-solve in Rust matches research's `libresolve` on 159 logged river decisions (vectors
      regenerated with `kestrel_hu_vectors.py --resolve` from 400 Slumbot hands; worst gap 3.3e-3 against a 5e-3
      limit): 1.38 s a decision on one thread, 0.62 s on four (its root subtrees run on four), 0.81 s on eight. The
-     C++ build measured 0.31 s on a quieter lab; profiling the re-solve as the search was is the next step.
+     C++ build measured 0.31 s on a quieter lab. Profiled the same day (one thread, 159 decisions): showdown payoffs
+     32% of the solve, regret matching 23%, regret and average updates 15%, fold payoffs 15%. Precomputing each
+     board's cards and ties, regret matching by action over contiguous hands, and nodes indexed by array instead of a
+     hash map cut its CPU time 17% (81 s to 68 s on 60 decisions, three alternating rounds), bit for bit
+     (`kestrel_resolve_check` now prints a fingerprint of every re-solved strategy). What is left is mostly the
+     showdown's running f64 sums, serial in the C++'s order; going further means another order, past bit parity
+     (the 5e-3 check against Python would still hold), a decision of its own. On the busy lab one thread beat four:
+     the root's split across threads costs more than it saves when the machine is oversubscribed.
    - From a connector's message to Kestrel's answer (`think_ms` on each decision, and `act_ms` for the platform's
      round trip, now in every 9-max hand's `decisions` and decision event): on the local test platform, plain nm51
      2.0 ms median (5.4 ms p90, 68 decisions); with search 331 ms median (781 ms p90, 19 decisions). The platform's
