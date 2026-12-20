@@ -1,0 +1,893 @@
+//! kestreld (`tools/kestreld.cpp`): the app's server and the command line. Every subcommand, its options, output and
+//! exit status read as the C++'s; tools/compare_kestreld.py checks them against each other.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use rayon::prelude::*;
+use serde_json::Value;
+
+use kestrel::connectors::behaviour::soft_play;
+use kestrel::connectors::connector::{
+    install_connector, load_connector, load_connectors, remove_connector,
+};
+use kestrel::connectors::json_util::dump_indent1;
+use kestrel::connectors::opponents::OpponentBook;
+use kestrel::connectors::server::{serve, ServeOptions};
+use kestrel::connectors::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
+use kestrel::connectors::store::Store;
+use kestrel::core::buckets::buckets_init;
+use kestrel::core::headsup::HUBlueprint;
+use kestrel::core::luck::{luck_estimate, luck_hand, LuckHand};
+use kestrel::core::models::{default_models_dir, install_model, list_models, verify_model};
+use kestrel::core::net::Net;
+use kestrel::core::texassolver::TexasSolverConfig;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: i32) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+extern "C" {
+    fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+}
+
+fn usage() -> i32 {
+    eprint!(
+        "usage: kestreld list [DIR]
+       kestreld luck DIR... [--big 100 --stack 20000]   luck-adjusted results of session logs
+       kestreld models list|install PACKAGE.tar.gz|verify NAME [--dir DIR]
+       kestreld check CONNECTOR
+       kestreld connectors list | add FILE [--replace] | remove NAME   the connectors (yours are kept in
+                     ~/.config/kestrel/connectors; add checks a file before copying it there)
+       kestreld db [--db FILE] stats|sessions|import DIR...|collusion [CONNECTOR]   the database (default
+                     ~/.local/share/kestrel/kestrel.db); import: session folders' hands.jsonl
+       kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]
+                     [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]
+                     (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)
+                     [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]
+                     table connectors (codec structured): --model <9-max model folder> [--tournaments N]
+                     [--solver none|search|search-robust|search-exploit] [--search-samples 1024]
+                     [--db FILE|off]   (every hand also goes into kestrel.db)
+       kestreld                         (no arguments: start the app and open it, as a double-click does)
+       kestreld start                   the same without opening the browser (the desktop app runs it)
+       kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...
+                      [--web DIR] [--assets DIR] [--default-model nm51]
+                      [--out DIR] [--resolve-iters N] [--resolve-floor on|off] [--search-samples N]
+                      [--db FILE|off] [--salt S]
+                      [--texassolver BIN --texassolver-resources DIR]
+                      [--public-host NAME]... (served under that domain: token only) [--config DIR]
+                      [--connector-edits local|token]  who may add and remove connectors from the app
+                      (local: this computer only, the default; token: any device with the access token)
+                      [--gossip-key FILE [--gossip-listen HOST:PORT] [--gossip-peers HOST:PORT[,HOST:PORT]]
+                      [--gossip-advertise HOST:PORT] [--gossip-db FILE]]
+                      talk to other Kestrels holding the same key, over QUIC (docs/gossip.md)
+       kestreld gossip key FILE          make a fleet key (owner-only); copy the file to every Kestrel in the fleet
+"
+    );
+    2
+}
+
+/// strtoll/strtoull as std::stoi, stoll and stoull read a number: leading spaces, a sign, digits, the rest ignored.
+/// Err(name) when there are no digits or it is out of [lo, hi]; a negative wraps for stoull
+fn cpp_int(v: &str, name: &str, lo: i128, hi: i128, wraps: bool) -> Result<i128, String> {
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b" \t\n\x0b\x0c\r".contains(&b[i]) {
+        i += 1;
+    }
+    let neg = i < b.len() && b[i] == b'-';
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    let start = i;
+    let mut n: i128 = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        n = (n * 10 + (b[i] - b'0') as i128).min(1 << 100);
+        i += 1;
+    }
+    if i == start {
+        return Err(name.into());
+    }
+    if wraps {
+        if n > u64::MAX as i128 {
+            return Err(name.into());
+        }
+        return Ok(if neg {
+            (n as u64).wrapping_neg() as i128
+        } else {
+            n
+        });
+    }
+    let n = if neg { -n } else { n };
+    if n < lo || n > hi {
+        return Err(name.into());
+    }
+    Ok(n)
+}
+
+fn stoi(v: &str) -> Result<i32, String> {
+    cpp_int(v, "stoi", i32::MIN as i128, i32::MAX as i128, false).map(|x| x as i32)
+}
+
+fn stoll(v: &str) -> Result<i64, String> {
+    cpp_int(v, "stoll", i64::MIN as i128, i64::MAX as i128, false).map(|x| x as i64)
+}
+
+fn stoull(v: &str) -> Result<u64, String> {
+    cpp_int(v, "stoull", 0, 0, true).map(|x| x as u64)
+}
+
+/// an environment variable that is unset or empty (the XDG spec treats both alike)
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn home() -> String {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".into())
+}
+
+fn config_dir() -> String {
+    env("XDG_CONFIG_HOME").map_or_else(
+        || format!("{}/.config/kestrel", home()),
+        |x| format!("{x}/kestrel"),
+    )
+}
+
+fn default_dir() -> String {
+    format!("{}/connectors", config_dir())
+}
+
+/// the user's data folder ($XDG_DATA_HOME/kestrel, else ~/.local/share/kestrel): sessions and kestrel.db
+fn data_dir() -> PathBuf {
+    env("XDG_DATA_HOME").map_or_else(
+        || PathBuf::from(home()).join(".local/share/kestrel"),
+        |x| PathBuf::from(x).join("kestrel"),
+    )
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default()
+}
+
+fn share_dir() -> PathBuf {
+    exe_dir()
+        .parent()
+        .unwrap_or(Path::new(""))
+        .join("share")
+        .join("kestrel")
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn luck_command(args: &[String]) -> Result<i32, String> {
+    let (mut big, mut stack) = (100i64, 20000i64);
+    let mut dirs: Vec<String> = vec![];
+    let mut k = 2;
+    while k < args.len() {
+        let a = args[k].as_str();
+        if a == "--big" && k + 1 < args.len() {
+            k += 1;
+            big = stoll(&args[k])?;
+        } else if a == "--stack" && k + 1 < args.len() {
+            k += 1;
+            stack = stoll(&args[k])?;
+        } else {
+            dirs.push(a.to_string());
+        }
+        k += 1;
+    }
+    if dirs.is_empty() {
+        return Ok(usage());
+    }
+    let mut all: Vec<LuckHand> = vec![];
+    for d in &dirs {
+        let mut lines: Vec<Value> = vec![];
+        for e in std::fs::read_dir(d).map_err(|e| {
+            format!("filesystem error: directory iterator cannot open directory: {e} [{d}]")
+        })? {
+            let p = e.map_err(|e| e.to_string())?.path();
+            let f = p
+                .file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !f.starts_with("hands") || p.extension().is_none_or(|x| x != "jsonl") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            for l in text.split('\n') {
+                if !l.is_empty() {
+                    lines.push(
+                        serde_json::from_str(l)
+                            .map_err(|e| format!("[json.exception.parse_error.101] {e}"))?,
+                    );
+                }
+            }
+        }
+        let hs: Vec<Option<LuckHand>> = lines
+            .par_iter()
+            .map(|l| luck_hand(l, big, stack))
+            .collect::<Result<_, _>>()?;
+        let got: Vec<LuckHand> = hs.into_iter().flatten().collect();
+        println!("{d}: {}", luck_estimate(&got, 1).to_json());
+        all.extend(got);
+    }
+    if dirs.len() > 1 {
+        println!("pooled: {}", luck_estimate(&all, 1).to_json());
+    }
+    Ok(0)
+}
+
+fn models_command(args: &[String]) -> Result<i32, String> {
+    let sub = args.get(2).map_or("list", String::as_str);
+    let (mut dir, mut arg) = (default_models_dir(), String::new());
+    let mut k = 3;
+    while k < args.len() {
+        if args[k] == "--dir" && k + 1 < args.len() {
+            k += 1;
+            dir = args[k].clone();
+        } else {
+            arg = args[k].clone();
+        }
+        k += 1;
+    }
+    let r = (|| -> Result<Option<i32>, String> {
+        if sub == "list" {
+            let all = list_models(Path::new(&dir));
+            println!("{} models in {dir}", all.len());
+            for m in all {
+                println!(
+                    "  {:<12} {:<6} {:<10} {}{}",
+                    m.name,
+                    m.version,
+                    m.game,
+                    if m.verified {
+                        "verified"
+                    } else {
+                        "NOT VERIFIED: "
+                    },
+                    if m.verified { "" } else { m.problem.as_str() }
+                );
+            }
+            return Ok(Some(0));
+        }
+        if sub == "install" && !arg.is_empty() {
+            let m = install_model(Path::new(&arg), Path::new(&dir))?;
+            println!(
+                "installed {} {} ({}) in {}; every file matches model.json",
+                m.name, m.version, m.game, m.dir
+            );
+            return Ok(Some(0));
+        }
+        if sub == "verify" && !arg.is_empty() {
+            let m = verify_model(Path::new(&format!("{dir}/{arg}")));
+            println!(
+                "{arg}: {}",
+                if m.verified {
+                    "verified"
+                } else {
+                    m.problem.as_str()
+                }
+            );
+            return Ok(Some(if m.verified { 0 } else { 1 }));
+        }
+        Ok(None)
+    })();
+    match r {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Ok(usage()),
+        Err(e) => {
+            eprintln!("kestreld: {e}");
+            Ok(1)
+        }
+    }
+}
+
+/// kestreld connectors list | add FILE [--replace] | remove NAME: Kestrel's own come with it (share/kestrel/connectors,
+/// read-only); yours are kept in the connectors folder, where add copies a file after checking it and remove deletes it
+fn connectors_command(args: &[String]) -> Result<i32, String> {
+    let shipped = s(&share_dir().join("connectors"));
+    let mine = default_dir();
+    let cmd = args.get(2).map_or("list", String::as_str);
+    let r = (|| -> Result<Option<i32>, String> {
+        if cmd == "list" && args.len() <= 3 {
+            let mut bad = 0;
+            for (dir, label) in [(&shipped, "with Kestrel"), (&mine, "added by you")] {
+                let mut errors = vec![];
+                let all = load_connectors(dir, Some(&mut errors));
+                println!("{label} ({dir}): {}", all.len());
+                for c in &all {
+                    println!(
+                        "  {:<24} {:<10} {} players  {}",
+                        c.name,
+                        c.codec,
+                        c.players,
+                        c.hosts.first().map_or("", String::as_str)
+                    );
+                }
+                for e in &errors {
+                    println!("  not loaded: {e}");
+                }
+                bad += errors.len();
+            }
+            return Ok(Some(if bad > 0 { 1 } else { 0 }));
+        }
+        if cmd == "add" && args.len() >= 4 {
+            let mut replace = false;
+            for a in &args[4..] {
+                if a == "--replace" {
+                    replace = true;
+                } else {
+                    return Ok(None);
+                }
+            }
+            let bytes = std::fs::read(&args[3]).map_err(|_| format!("cannot read {}", args[3]))?;
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let taken: Vec<String> = load_connectors(&shipped, None)
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            let c = install_connector(&text, &mine, &taken, replace)?;
+            println!(
+                "added {} (codec {}, {} players) as {}",
+                c.name, c.codec, c.players, c.path
+            );
+            for h in &c.hosts {
+                println!("  talks to   {h}");
+            }
+            for e in &c.env {
+                println!(
+                    "  reads env  {e}{}",
+                    if std::env::var_os(e).is_some() {
+                        ""
+                    } else {
+                        "  (not set)"
+                    }
+                );
+            }
+            return Ok(Some(0));
+        }
+        if cmd == "remove" && args.len() == 4 {
+            if remove_connector(&args[3], &mine) {
+                println!("removed {}", args[3]);
+                return Ok(Some(0));
+            }
+            if load_connectors(&shipped, None)
+                .iter()
+                .any(|c| c.name == args[3])
+            {
+                return Err(format!(
+                    "{} comes with Kestrel and cannot be removed",
+                    args[3]
+                ));
+            }
+            return Err(format!("no connector named {} in {mine}", args[3]));
+        }
+        Ok(None)
+    })();
+    match r {
+        Ok(Some(c)) => Ok(c),
+        Ok(None) => Ok(usage()),
+        Err(e) => {
+            eprintln!("kestreld: {e}");
+            Ok(1)
+        }
+    }
+}
+
+/// a double-click: serve with everything found beside the program (the release layout: bin/ and share/kestrel/) and
+/// in the user's folders, with settings.json (written by the desktop app's Settings page) over the defaults
+fn defaults() -> Result<ServeOptions, String> {
+    let share = share_dir();
+    let data = data_dir();
+    let mut o = ServeOptions {
+        web: s(&share.join("web")),
+        assets: s(&share.join("assets")),
+        connectors: vec![s(&share.join("connectors")), default_dir()],
+        connectors_mine: default_dir(),
+        models: default_models_dir(),
+        extra_models: vec![
+            s(&share.join("models")),
+            s(&share.join("models").join("ninemax")),
+        ],
+        out: s(&data.join("sessions")),
+        db: s(&data.join("kestrel.db")),
+        pack: match std::env::var("KESTREL_PACK") {
+            Ok(p) => p,
+            Err(_) if share.join("pack").join("tree.tsv").exists() => s(&share.join("pack")),
+            Err(_) => s(&data.join("pack")),
+        },
+        token_file: format!("{}/token", config_dir()),
+        lan: true,
+        ..Default::default()
+    };
+    if let Ok(b) = std::env::var("TEXASSOLVER_BIN") {
+        o.ts_bin = b;
+    }
+    if let Ok(r) = std::env::var("TEXASSOLVER_RESOURCES") {
+        o.ts_resources = r;
+    }
+    let st: Value = std::fs::read(format!("{}/settings.json", config_dir()))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Value::Null);
+    if let Some(m) = st.as_object() {
+        let str_ = |k: &str, v: &mut String| {
+            if let Some(Value::String(x)) = m.get(k) {
+                if !x.is_empty() {
+                    *v = x.clone();
+                }
+            }
+        };
+        // is_number_integer, then get<int>: a wider integer wraps
+        let num = |k: &str, v: &mut i32| match m.get(k) {
+            Some(x) if x.is_i64() => *v = x.as_i64().unwrap_or(0) as i32,
+            Some(x) if x.is_u64() => *v = x.as_u64().unwrap_or(0) as i32,
+            _ => {}
+        };
+        o.lan = kestrel::connectors::json_util::value_bool(&st, "lan", true)?;
+        let (mut port, mut ws) = (o.port as i32, o.ws_port as i32);
+        num("port", &mut port);
+        num("ws_port", &mut ws);
+        (o.port, o.ws_port) = (port as u16, ws as u16);
+        num("resolve_iters", &mut o.resolve_iters);
+        num("search_samples", &mut o.search_samples);
+        num("texassolver_threads", &mut o.ts_threads);
+        o.search_samples = o.search_samples.clamp(1024, 4096); // fewer deals lose to the plain network
+        str_("default_model", &mut o.nine_max_default);
+        str_("texassolver_bin", &mut o.ts_bin);
+        str_("texassolver_resources", &mut o.ts_resources);
+        str_("sessions_dir", &mut o.out);
+        str_("pack", &mut o.pack);
+        str_("db", &mut o.db);
+        if m.get("db") == Some(&Value::Bool(false)) {
+            o.db.clear();
+        }
+        if let Some(Value::Bool(b)) = m.get("resolve_floor") {
+            o.resolve_floor = *b;
+        }
+    }
+    Ok(o)
+}
+
+fn serve_or_report(o: &ServeOptions) -> i32 {
+    match serve(o) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("kestreld: {e}");
+            1
+        }
+    }
+}
+
+fn launch() -> Result<i32, String> {
+    let mut o = defaults()?;
+    o.open_browser = true;
+    if !Path::new(&o.web).join("index.html").exists() {
+        eprintln!(
+            "kestreld: the web app is not beside the program ({})",
+            o.web
+        );
+        return Ok(1);
+    }
+    Ok(serve_or_report(&o))
+}
+
+/// kestreld db: the database's size, its sessions, the soft-play read, or importing session folders recorded before it
+/// existed (each folder once; a folder of folders imports every one with a hands.jsonl)
+fn db_command(args: &[String]) -> Result<i32, String> {
+    let mut path = s(&data_dir().join("kestrel.db"));
+    let mut cmd = String::new();
+    let mut dirs: Vec<String> = vec![];
+    let mut k = 2;
+    while k < args.len() {
+        let a = &args[k];
+        if a == "--db" && k + 1 < args.len() {
+            k += 1;
+            path = args[k].clone();
+        } else if cmd.is_empty() {
+            cmd = a.clone();
+        } else {
+            dirs.push(a.clone());
+        }
+        k += 1;
+    }
+    let r = (|| -> Result<i32, String> {
+        let st = Store::open(&path)?;
+        match cmd.as_str() {
+            "stats" => {
+                let mut out = std::io::stdout();
+                let _ = out.write_all(&dump_indent1(&st.stats()?));
+                println!();
+            }
+            "sessions" => {
+                for x in st.sessions(1000, 0)?.as_array().into_iter().flatten() {
+                    let txt = |k: &str| x[k].as_str().unwrap_or("").to_string();
+                    let bb = match x["bb100"].as_f64() {
+                        Some(b) => format!("{b:.6} bb/100"),
+                        None => String::new(),
+                    };
+                    println!(
+                        "{:>5}  {:<8} {:<18} {:<8} {:<14} {:>6} hands  {bb}",
+                        x["id"].as_i64().unwrap_or(0),
+                        txt("kind"),
+                        txt("connector"),
+                        txt("model"),
+                        txt("solver"),
+                        x["hands"].as_i64().unwrap_or(0)
+                    );
+                }
+            }
+            "collusion" => {
+                let (t, me) = st.tables(dirs.first().map_or("", String::as_str))?;
+                let pairs = soft_play(&t, &me);
+                println!(
+                    "{} hands with the whole table recorded; Kestrel is {me}",
+                    t.len()
+                );
+                for r in pairs.iter().take(10) {
+                    println!(
+                        "  {:<28} aggression {:.2} (expected {:.2}, z {:+.2}) | folds to partner {:.2} (expected {:.2}, \
+                         z {:+.2}, {} spots)  Holm p {:.4}{}",
+                        format!("{} + {}", r.a, r.b),
+                        r.aggression,
+                        r.aggression_expected,
+                        r.z_aggression,
+                        r.fold,
+                        r.fold_expected,
+                        r.z_fold,
+                        r.nf,
+                        r.holm,
+                        if r.holm < 0.05 { "  COLLUSION?" } else { "" }
+                    );
+                }
+            }
+            "import" if !dirs.is_empty() => {
+                let (mut total, mut folders) = (0usize, 0);
+                let mut one = |d: &Path| -> Result<(), String> {
+                    let n = st.import_dir(&s(d))?;
+                    if n > 0 {
+                        folders += 1;
+                        total += n;
+                        println!("{}: {n} hands", d.display());
+                    }
+                    Ok(())
+                };
+                for d in &dirs {
+                    let p = Path::new(d);
+                    if p.join("hands.jsonl").exists() {
+                        one(p)?;
+                    } else if p.is_dir() {
+                        for e in std::fs::read_dir(p).map_err(|e| e.to_string())?.flatten() {
+                            if e.path().is_dir() && e.path().join("hands.jsonl").exists() {
+                                one(&e.path())?;
+                            }
+                        }
+                    }
+                }
+                println!("imported {total} hands from {folders} folders into {path}");
+            }
+            _ => return Ok(usage()),
+        }
+        Ok(0)
+    })();
+    r.or_else(|e| {
+        eprintln!("kestreld: {e}");
+        Ok(1)
+    })
+}
+
+fn list_command(args: &[String]) -> i32 {
+    let dir = args.get(2).cloned().unwrap_or_else(default_dir);
+    let mut errors = vec![];
+    let all = load_connectors(&dir, Some(&mut errors));
+    println!("{} connectors in {dir}", all.len());
+    for c in &all {
+        println!(
+            "  {:<20} codec {:<8} {} players  {}",
+            c.name, c.codec, c.players, c.path
+        );
+    }
+    for e in &errors {
+        println!("  not loaded: {e}");
+    }
+    if errors.is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+fn serve_command(args: &[String]) -> Result<i32, String> {
+    let mut o = ServeOptions {
+        pack: "blueprint/pack".into(),
+        lan: true,
+        ..Default::default()
+    };
+    let mut k = 2;
+    while k + 1 < args.len() {
+        let (a, v) = (args[k].as_str(), args[k + 1].clone());
+        let on = v == "on" || v == "1" || v == "true";
+        match a {
+            "--port" => o.port = stoi(&v)? as u16,
+            "--pack" => o.pack = v,
+            "--connectors" => o.connectors.push(v),
+            "--web" => o.web = v,
+            "--assets" => o.assets = v,
+            "--out" => o.out = v,
+            "--models" => o.extra_models.push(v),
+            "--resolve-iters" => o.resolve_iters = stoi(&v)?,
+            "--resolve-floor" => o.resolve_floor = on,
+            "--search-samples" => o.search_samples = stoi(&v)?.clamp(1024, 4096),
+            "--texassolver" => o.ts_bin = v,
+            "--texassolver-resources" => o.ts_resources = v,
+            "--lan" => o.lan = on,
+            "--ws-port" => o.ws_port = stoi(&v)? as u16,
+            "--default-model" => o.nine_max_default = v,
+            "--salt" => o.salt = Some(stoull(&v)?),
+            "--db" => o.db = if v == "off" { String::new() } else { v },
+            "--public-host" => o.public_hosts.push(v),
+            "--connector-edits" => {
+                if v != "local" && v != "token" {
+                    return Ok(usage());
+                }
+                o.remote_connector_edits = v == "token";
+            }
+            "--config" => o.token_file = format!("{v}/token"),
+            "--gossip-key" => o.gossip_key = v,
+            "--gossip-listen" => o.gossip_listen = v,
+            "--gossip-peers" => o.gossip_peers.extend(
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            ),
+            "--gossip-advertise" => o.gossip_advertise = v,
+            "--gossip-db" => o.gossip_db = v,
+            _ => return Ok(usage()),
+        }
+        k += 2;
+    }
+    o.connectors.push(default_dir());
+    o.connectors_mine = default_dir();
+    if o.token_file.is_empty() {
+        o.token_file = format!("{}/token", config_dir());
+    }
+    if let Ok(ph) = std::env::var("KESTREL_PUBLIC_HOSTS") {
+        // comma-separated, as --public-host (compose sets it)
+        o.public_hosts
+            .extend(ph.split(',').filter(|s| !s.is_empty()).map(String::from));
+    }
+    Ok(serve_or_report(&o))
+}
+
+/// kestreld check CONNECTOR, and kestreld play CONNECTOR ...: a session against a platform
+fn connector_command(args: &[String]) -> Result<i32, String> {
+    if args.len() < 3 {
+        return Ok(usage());
+    }
+    let (cmd, file) = (args[1].as_str(), args[2].as_str());
+    let r = (|| -> Result<i32, String> {
+        let spec = load_connector(file)?;
+        if cmd == "check" {
+            println!(
+                "{}: ok (codec {}, {} players, blinds {}, stack {})",
+                spec.name, spec.codec, spec.players, spec.big, spec.stack
+            );
+            for h in &spec.hosts {
+                println!("  talks to   {h}");
+            }
+            for e in &spec.env {
+                println!("  reads env  {e}");
+            }
+            return Ok(0);
+        }
+        if cmd != "play" {
+            return Ok(usage());
+        }
+        let mut plan = SessionPlan::default();
+        let mut pack = "blueprint/pack".to_string();
+        let (mut iters, mut samples) = (500, 1024);
+        let mut db_path = s(&data_dir().join("kestrel.db"));
+        let mut ts = TexasSolverConfig::default();
+        let mut resolve_floor = true;
+        let mut salt: Option<u64> = None; // the off-tree mappings' salt: random unless fixed (to reproduce a session)
+        let mut k = 3;
+        while k + 1 < args.len() {
+            let (a, v) = (args[k].as_str(), args[k + 1].clone());
+            match a {
+                "--hands" => plan.hands = stoi(&v)?,
+                "--out" => plan.out_dir = v,
+                "--pack" => pack = v,
+                "--seed" => plan.seed = stoull(&v)?,
+                "--salt" => salt = Some(stoull(&v)?),
+                "--max-errors" => plan.max_errors = stoi(&v)?,
+                "--model" => plan.model = v,
+                "--tournaments" => plan.tournaments = stoi(&v)?,
+                "--solver" => plan.solver = v,
+                "--resolve-iters" => iters = stoi(&v)?,
+                "--resolve-floor" => resolve_floor = v == "on" || v == "1" || v == "true",
+                "--search-samples" => samples = stoi(&v)?.clamp(1024, 4096),
+                "--db" => db_path = if v == "off" { String::new() } else { v },
+                "--texassolver" => ts.bin = v,
+                "--texassolver-resources" => ts.resources = v,
+                _ => return Ok(usage()),
+            }
+            k += 2;
+        }
+        if plan.out_dir.is_empty() {
+            return Ok(usage());
+        }
+        let opponents = OpponentBook::new(&format!("{}/opponents.json", plan.out_dir));
+        if !db_path.is_empty() {
+            match Store::open(&db_path) {
+                Ok(st) => {
+                    let st = Arc::new(st);
+                    opponents.set_store(Some(st.clone()));
+                    plan.store = Some(st);
+                }
+                Err(e) => eprintln!("kestreld: {e}; continuing with files only"),
+            }
+        }
+        let mut plan = SessionPlan {
+            opponents: Some(&opponents),
+            ..plan
+        };
+        // SAFETY: the handler only stores to an atomic
+        unsafe {
+            signal(2, on_signal);
+            signal(15, on_signal);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let stop = stop.clone();
+            std::thread::spawn(move || loop {
+                if STOP.load(Ordering::Relaxed) {
+                    stop.store(true, Ordering::Relaxed);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            });
+        }
+        let (mut n, mut total) = (0, 0.0);
+        let mut progress = |h: &Value| {
+            total += h["result_bb"].as_f64().unwrap_or(0.0);
+            n += 1;
+            if n % 50 == 0 {
+                println!("{n} hands, {:+.1} bb/100 so far", total / n as f64 * 100.0);
+                let _ = std::io::stdout().flush();
+            }
+        };
+        if spec.codec == "structured" {
+            // a 2-9 handed table: --model is a 9-max model folder (net.json, net.bin)
+            if plan.model == "hu-blueprint" {
+                return Err("this connector needs --model <9-max model folder>".into());
+            }
+            if !["none", "search", "search-robust", "search-exploit"]
+                .contains(&plan.solver.as_str())
+            {
+                return Err(
+                    "9-max tables take --solver none, search, search-robust or search-exploit"
+                        .into(),
+                );
+            }
+            if plan.solver != "none" {
+                plan.search_samples = samples;
+                plan.search_robust = plan.solver == "search-robust";
+                plan.search_exploit = plan.solver == "search-exploit";
+            }
+            buckets_init(Path::new(&pack))?;
+            let net = Net::load(&plan.model)?;
+            let on_event: OnEvent = Arc::new(|e: Value| {
+                if e["type"] == "replay_error" {
+                    eprintln!(
+                        "hand {}: could not replay: {}",
+                        e["hand"],
+                        e["error"].as_str().unwrap_or("")
+                    );
+                }
+                if e["type"] == "tournament" {
+                    println!("tournament {}: place {}", e["tournaments"], e["place"]);
+                    let _ = std::io::stdout().flush();
+                }
+            });
+            let sum = run_ninemax_session(
+                &spec,
+                &plan,
+                &net,
+                Some(&mut progress),
+                Some(stop),
+                Some(on_event),
+            )?;
+            opponents.flush();
+            println!("{}", sum.to_json());
+            return Ok(0);
+        }
+        if plan.model != "hu-blueprint" {
+            return Err(format!("model {} cannot play this connector", plan.model));
+        }
+        if plan.solver == "texassolver" {
+            ts.usable()?;
+        }
+        if !["none", "kestrel-river", "texassolver"].contains(&plan.solver.as_str()) {
+            return Err(format!("solver {} is not available", plan.solver));
+        }
+        let mut engine = HUBlueprint::new(Path::new(&pack), 0.05, 0.9, None)?;
+        if let Some(x) = salt {
+            engine.set_salt(x);
+        }
+        if plan.solver == "kestrel-river" {
+            engine.set_resolve(iters, 0.02);
+            engine.set_resolve_floor(resolve_floor);
+        }
+        if plan.solver == "texassolver" {
+            engine.set_texassolver(ts);
+        }
+        let engine = std::sync::Mutex::new(engine);
+        let sum = run_session(&spec, &plan, &engine, Some(&mut progress), Some(stop), None)?;
+        opponents.flush();
+        println!("{}", sum.to_json());
+        Ok(0)
+    })();
+    r.or_else(|e| {
+        eprintln!("kestreld: {e}");
+        Ok(1)
+    })
+}
+
+fn run(args: &[String]) -> Result<i32, String> {
+    if args.len() == 1 {
+        return launch();
+    }
+    match args[1].as_str() {
+        "start" => {
+            // the desktop app's server: as a double-click, without opening the browser
+            let o = defaults()?;
+            Ok(serve_or_report(&o))
+        }
+        "luck" => luck_command(args),
+        "models" => models_command(args),
+        "connectors" => connectors_command(args),
+        "list" => Ok(list_command(args)),
+        "db" => db_command(args),
+        "serve" => serve_command(args),
+        "gossip" => gossip_command(args),
+        _ => connector_command(args),
+    }
+}
+
+/// kestreld gossip key FILE: the fleet key, made once and copied to every Kestrel in the fleet
+fn gossip_command(args: &[String]) -> Result<i32, String> {
+    if args.len() != 4 || args[2] != "key" {
+        return Ok(usage());
+    }
+    let file = &args[3];
+    let existed = Path::new(file).exists();
+    kestrel::connectors::server::secret_file(file)?;
+    println!(
+        "{} {file} (readable by you only): copy it to every Kestrel in the fleet, and start each with --gossip-key",
+        if existed { "kept" } else { "made" }
+    );
+    Ok(0)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let code = run(&args).unwrap_or_else(|e| {
+        eprintln!("kestreld: {e}");
+        1
+    });
+    let _ = std::io::stdout().flush();
+    std::process::exit(code);
+}

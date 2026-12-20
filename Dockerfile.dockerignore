@@ -1,9 +1,8 @@
-# what the image does not need: build folders, the downloaded pack, git and the desktop app
-build/
-build-*/
+# the build context is the repo root; leave out what the image does not build from
+target/
 pack/
 .git/
 .github/
 .claude/
-app/
 testplatform/
+docs/

@@ -1,0 +1,11 @@
+# Kestrel: the library and kestreld (kestrel/), and the desktop app (kestrel/app/), its own crate so kestreld and the
+# library never pull in a GUI toolkit
+[workspace]
+members = ["kestrel", "kestrel/app"]
+resolver = "2"
+
+[profile.release]
+# the C++ is built at -O2/-O3 for the baseline CPU; no target-cpu here either, so the comparison is like for like
+opt-level = 3
+lto = true
+codegen-units = 1
