@@ -22,11 +22,23 @@ mod tests {
 
     #[test]
     fn balance_of_requires_reliable_and_value() {
-        let good = NumberReading { value: Some(5.0), text: "5".into(), reliable: true };
+        let good = NumberReading {
+            value: Some(5.0),
+            text: "5".into(),
+            reliable: true,
+        };
         assert_eq!(balance_of(&good), Balance::Known(5.0));
-        let unreliable = NumberReading { value: Some(5.0), text: "5".into(), reliable: false };
+        let unreliable = NumberReading {
+            value: Some(5.0),
+            text: "5".into(),
+            reliable: false,
+        };
         assert_eq!(balance_of(&unreliable), Balance::Unreadable);
-        let novalue = NumberReading { value: None, text: "".into(), reliable: true };
+        let novalue = NumberReading {
+            value: None,
+            text: "".into(),
+            reliable: true,
+        };
         assert_eq!(balance_of(&novalue), Balance::Unreadable);
     }
 }

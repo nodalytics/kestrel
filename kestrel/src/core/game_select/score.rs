@@ -28,21 +28,46 @@ mod tests {
 
     #[test]
     fn higher_ev_scores_higher_same_shape() {
-        let lo = Eval { ev_per_entry: 0.02, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
-        let hi = Eval { ev_per_entry: 0.10, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
+        let lo = Eval {
+            ev_per_entry: 0.02,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
+        let hi = Eval {
+            ev_per_entry: 0.10,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
         assert!(growth_score(&hi, 1000.0) > growth_score(&lo, 1000.0));
     }
 
     #[test]
     fn faster_game_scores_higher_same_edge() {
-        let slow = Eval { ev_per_entry: 0.05, variance: 1.0, buyin: 5.0, duration_secs: 600.0 };
-        let fast = Eval { ev_per_entry: 0.05, variance: 1.0, buyin: 5.0, duration_secs: 120.0 };
+        let slow = Eval {
+            ev_per_entry: 0.05,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 600.0,
+        };
+        let fast = Eval {
+            ev_per_entry: 0.05,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 120.0,
+        };
         assert!(growth_score(&fast, 1000.0) > growth_score(&slow, 1000.0));
     }
 
     #[test]
     fn negative_ev_scores_below_zero() {
-        let neg = Eval { ev_per_entry: -0.05, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
+        let neg = Eval {
+            ev_per_entry: -0.05,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
         assert!(growth_score(&neg, 1000.0) < 0.0);
     }
 }
