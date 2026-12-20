@@ -95,6 +95,16 @@ impl CardRecognizer {
         Ok(CardRecognizer { ranks, suits, cfg })
     }
 
+    /// build a recognizer from in-memory (label, 64×64 glyph) templates (for the harvest tool
+    /// and tests). Templates must already be 64×64 black-on-white.
+    pub fn from_templates(
+        ranks: Vec<(String, GrayImage)>,
+        suits: Vec<(String, GrayImage)>,
+        cfg: CardConfig,
+    ) -> Self {
+        CardRecognizer { ranks, suits, cfg }
+    }
+
     /// recognise one card crop (grayscale, the whole card). Rejected halves come back `None`.
     pub fn recognize(&self, card: &GrayImage) -> RecognizedCard {
         let mut out = RecognizedCard::default();
@@ -519,6 +529,33 @@ fn read_suit(card: &GrayImage, templates: &[(String, GrayImage)]) -> Vec<(String
     rank_scores(best)
 }
 
+// ---- harvest (produce templates that match this recognizer's normalization) ----
+
+/// Harvest a normalized 64×64 rank glyph from a full card crop. Uses the recognizer's own
+/// normalization so the template matches queries; prefers the `rank_pad` region.
+pub fn harvest_rank(card: &GrayImage) -> Option<GrayImage> {
+    let regions = rank_glyph_regions(card);
+    for &i in &[1usize, 0, 2, 3] {
+        if let Some(r) = regions.get(i) {
+            if let Some(g) = normalize_rank_glyph(r) {
+                return Some(g);
+            }
+        }
+    }
+    None
+}
+
+/// Harvest a normalized 64×64 suit symbol from a full card crop (first region that isolates a
+/// symbol). Produces clean templates even where glance's mis-harvested ones failed.
+pub fn harvest_suit(card: &GrayImage) -> Option<GrayImage> {
+    for crop in suit_candidate_crops(card) {
+        if let Some(s) = normalize_suit_symbol(&crop) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 // ---- template loading -----------------------------------------------------
 
 /// load every `.png` in a directory as a 64×64 binary glyph template; label = file name up
@@ -638,9 +675,14 @@ mod tests {
         };
         let cards_dir = base.join("glance/packages/acr/mappings/cards");
         let frames = base.join(".secrets/vm_captures");
+        let rank_sub = std::env::var("KESTREL_RANKS").unwrap_or_else(|_| "ranks_vm".into());
+        let suit_sub = std::env::var("KESTREL_SUITS").unwrap_or_else(|_| "suits_vm".into());
+        // only assert exact reads for the default (vm) set; other sets are exploratory prints.
+        let strict = rank_sub == "ranks_vm" && suit_sub == "suits_vm";
+        eprintln!("templates: {rank_sub} / {suit_sub} (strict={strict})");
         let rec = CardRecognizer::load(
-            &cards_dir.join("ranks_vm"),
-            &cards_dir.join("suits_vm"),
+            &cards_dir.join(&rank_sub),
+            &cards_dir.join(&suit_sub),
             CardConfig { rank_floor: 0.80, ..Default::default() },
         )
         .expect("load templates");
@@ -676,11 +718,13 @@ mod tests {
                 card.suit_confidence,
                 card.code()
             );
-            if let Some(r) = exp_rank {
-                assert_eq!(card.rank.as_deref(), Some(*r), "rank for {frame} @ {x},{y}");
-            }
-            if let Some(s) = exp_suit {
-                assert_eq!(card.suit.as_deref(), Some(*s), "suit for {frame} @ {x},{y}");
+            if strict {
+                if let Some(r) = exp_rank {
+                    assert_eq!(card.rank.as_deref(), Some(*r), "rank for {frame} @ {x},{y}");
+                }
+                if let Some(s) = exp_suit {
+                    assert_eq!(card.suit.as_deref(), Some(*s), "suit for {frame} @ {x},{y}");
+                }
             }
         }
     }
