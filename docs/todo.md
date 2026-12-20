@@ -12,7 +12,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits. Item 
 | 4 | Adapting to opponents, safely | to do |
 | 5 | A finer game for the blueprint: potential-aware buckets on true earth-mover's distance, and a richer bet menu | to do |
 | 6 | Full AIVAT for every gate | waits |
-| 7 | Speed: the 9-max search, the river buckets, the network's multiply | to do (profiled 2026-12-20) |
+| 7 | Speed: the 9-max search, the river buckets, the network's multiply | 1–3 done 2026-12-20 (a search 4.6× faster, the same bits); 4–6 to do |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
 ## 1. Re-solving before the river
@@ -181,6 +181,12 @@ Pieces, one core:
 | `bucket_of`, 7 cards (river) | **36 µs**: it scores all 990 opponent holdings |
 | `bucket_of`, 2 / 5 / 6 cards | 39 / 285 / 330 ns |
 | `evaluate_7cards` | 59 ns |
+
+**Done, 2026-12-20 (items 1–3):** a search on 8 threads went from 4.8–5.5 s to 0.9–1.2 s on the busy lab (1.2–1.5 s
+on the AVX path, as most laptops would run), and a 2,048-row batch from 533 ms to 23 ms. Every path (AVX-512, AVX,
+SSE; `KESTREL_SIMD=avx` or `sse` forces one) gives the network's outputs bit for bit as before on nm51 and nm17, a
+seeded 30-deal search match gives every deal's result unchanged, and `tests/search.rs` checks the river lookup
+against `bucket_of`. Apple Silicon keeps the portable multiply: a NEON kernel would be the next step there.
 
 What to do, largest gain first. Each keeps the search's results bit for bit unless it says otherwise, checked by a
 fingerprint of the outputs before and after (as `field_icm` was, PR #48):

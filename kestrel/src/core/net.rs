@@ -432,6 +432,8 @@ struct Lin {
     inp: usize,
     w: Vec<f32>,
     b: Vec<f32>,
+    /// the first out / 4 * 4 outputs over the first inp / 4 * 4 inputs, [o / 4][k / 4][o % 4][k % 4] (Lin::pack)
+    wp: Vec<f32>,
 }
 
 impl Lin {
@@ -572,11 +574,21 @@ fn lane_dot_scalar(r: &[f32], x: &[f32]) -> f32 {
 }
 
 impl Lin {
-    /// Y = X W' + b for a batch of rows, each sum as lane_dot takes it (the C++ linear_batch)
-    fn apply_batch(&self, x: &[f32], y: &mut [f32], rows: usize) {
-        use rayon::prelude::*;
-        // groups of four rows go to threads; within one, four outputs at a time from sixteen running sums of four
-        // lanes each (the C++ tile), the outputs past the last four one by one. Every sum is lane_dot's order.
+    /// Y = X W' + b for a batch of rows, on this thread, each sum as lane_dot takes it (the C++ linear_batch): the
+    /// widest kernel the CPU has; every kernel keeps lane_dot's order, so all give the same bits
+    fn apply_rows(&self, x: &[f32], y: &mut [f32], rows: usize) {
+        #[cfg(target_arch = "x86_64")]
+        match simd() {
+            Simd::Avx512 => return self.rows_avx512(x, y, rows),
+            Simd::Avx => return self.rows_avx(x, y, rows),
+            Simd::Sse => {}
+        }
+        self.rows_sse(x, y, rows)
+    }
+
+    /// four outputs at a time from sixteen running sums of four lanes each (the C++ tile), the outputs past the last
+    /// four one by one
+    fn rows_sse(&self, x: &[f32], y: &mut [f32], rows: usize) {
         const TILE: usize = 4;
         let (inp, out) = (self.inp, self.out);
         let (o4, q) = (out / 4 * 4, inp / 4 * 4);
@@ -655,13 +667,221 @@ impl Lin {
                 }
             }
         };
-        let y = &mut y[..rows * out];
-        if rows * out * inp > 1 << 18 {
-            y.par_chunks_mut(TILE * out).enumerate().for_each(work);
-        } else {
-            y.chunks_mut(TILE * out).enumerate().for_each(work);
+        y[..rows * out]
+            .chunks_mut(TILE * out)
+            .enumerate()
+            .for_each(work);
+    }
+
+    fn pack(&mut self) {
+        let (o4, q) = (self.out / 4 * 4, self.inp / 4 * 4);
+        let g_n = q / 4;
+        self.wp = vec![0.0f32; o4 * q];
+        for ob in 0..o4 / 4 {
+            for g in 0..g_n {
+                for a in 0..4 {
+                    for j in 0..4 {
+                        self.wp[((ob * g_n + g) * 4 + a) * 4 + j] =
+                            self.w[(ob * 4 + a) * self.inp + g * 4 + j];
+                    }
+                }
+            }
         }
     }
+
+    /// one output's four lanes to its value: the inputs past the last four into lane 0, then the lanes in order
+    #[inline(always)]
+    fn finish(&self, mut l: [f32; 4], o: usize, xr: &[f32]) -> f32 {
+        let (inp, q) = (self.inp, self.inp / 4 * 4);
+        let w = &self.w[o * inp..(o + 1) * inp];
+        for k in q..inp {
+            l[0] += w[k] * xr[k];
+        }
+        let mut s = 0.0f32;
+        for v in l {
+            s += v;
+        }
+        s + self.b[o]
+    }
+
+    /// the outputs past the last four, one by one
+    fn rows_rest(&self, x: &[f32], y: &mut [f32], rows: usize) {
+        let (inp, out) = (self.inp, self.out);
+        for o in out / 4 * 4..out {
+            let w = &self.w[o * inp..(o + 1) * inp];
+            for r in 0..rows {
+                y[r * out + o] = lane_dot(w, &x[r * inp..(r + 1) * inp]) + self.b[o];
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn rows_avx512(&self, x: &[f32], y: &mut [f32], rows: usize) {
+        const R: usize = 8;
+        let (inp, out) = (self.inp, self.out);
+        let (ob_n, g_n) = (out / 4, inp / 4);
+        assert!(x.len() >= rows * inp && y.len() >= rows * out && self.wp.len() == ob_n * g_n * 16);
+        let mut ob = 0;
+        while ob < ob_n {
+            let nb = (ob_n - ob).min(2);
+            for r0 in (0..rows).step_by(R) {
+                let rn = (rows - r0).min(R);
+                // rows past the batch repeat its last row; their sums are dropped
+                let xp: [*const f32; R] =
+                    std::array::from_fn(|k| x[(r0 + k.min(rn - 1)) * inp..].as_ptr());
+                let wp = self.wp[ob * g_n * 16..].as_ptr();
+                // SAFETY: simd() saw AVX-512F; wp holds nb blocks of g_n * 16 floats from ob, each xp row inp >= 4 g_n
+                let acc = unsafe {
+                    if nb == 2 {
+                        tile_avx512::<2, R>(wp, g_n, xp)
+                    } else {
+                        let one = tile_avx512::<1, R>(wp, g_n, xp);
+                        [one[0], [[0.0; 16]; R]]
+                    }
+                };
+                for (b, blk) in acc.iter().enumerate().take(nb) {
+                    for (r, lanes) in blk.iter().enumerate().take(rn) {
+                        let xr = &x[(r0 + r) * inp..(r0 + r + 1) * inp];
+                        for a in 0..4 {
+                            let o = (ob + b) * 4 + a;
+                            let l = [
+                                lanes[a * 4],
+                                lanes[a * 4 + 1],
+                                lanes[a * 4 + 2],
+                                lanes[a * 4 + 3],
+                            ];
+                            y[(r0 + r) * out + o] = self.finish(l, o, xr);
+                        }
+                    }
+                }
+            }
+            ob += nb;
+        }
+        self.rows_rest(x, y, rows);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn rows_avx(&self, x: &[f32], y: &mut [f32], rows: usize) {
+        const R: usize = 6;
+        let (inp, out) = (self.inp, self.out);
+        let (ob_n, g_n) = (out / 4, inp / 4);
+        assert!(x.len() >= rows * inp && y.len() >= rows * out && self.wp.len() == ob_n * g_n * 16);
+        for ob in 0..ob_n {
+            for r0 in (0..rows).step_by(R) {
+                let rn = (rows - r0).min(R);
+                let xp: [*const f32; R] =
+                    std::array::from_fn(|k| x[(r0 + k.min(rn - 1)) * inp..].as_ptr());
+                // SAFETY: simd() saw AVX; wp holds g_n * 16 floats from block ob, each xp row inp >= 4 g_n
+                let acc = unsafe { tile_avx::<R>(self.wp[ob * g_n * 16..].as_ptr(), g_n, xp) };
+                for (r, halves) in acc.iter().enumerate().take(rn) {
+                    let xr = &x[(r0 + r) * inp..(r0 + r + 1) * inp];
+                    for a in 0..4 {
+                        let (h, at) = (a / 2, (a % 2) * 4);
+                        let l = [
+                            halves[h][at],
+                            halves[h][at + 1],
+                            halves[h][at + 2],
+                            halves[h][at + 3],
+                        ];
+                        y[(r0 + r) * out + ob * 4 + a] = self.finish(l, ob * 4 + a, xr);
+                    }
+                }
+            }
+        }
+        self.rows_rest(x, y, rows);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, PartialEq)]
+enum Simd {
+    Sse,
+    Avx,
+    Avx512,
+}
+
+/// the widest vectors this CPU has, looked up once
+#[cfg(target_arch = "x86_64")]
+fn simd() -> Simd {
+    use std::sync::OnceLock;
+    static S: OnceLock<Simd> = OnceLock::new();
+    *S.get_or_init(|| {
+        // KESTREL_SIMD=sse or avx: a narrower kernel, to check that each gives the same bits
+        let cap = std::env::var("KESTREL_SIMD").unwrap_or_default();
+        if cap == "sse" {
+            Simd::Sse
+        } else if cap != "avx" && is_x86_feature_detected!("avx512f") {
+            Simd::Avx512
+        } else if is_x86_feature_detected!("avx") {
+            Simd::Avx
+        } else {
+            Simd::Sse
+        }
+    })
+}
+
+/// NB blocks of four outputs against R rows: one register holds a block's four outputs' four lanes, the row's four
+/// inputs broadcast to all four; a multiply then an add, as the SSE tile, so each lane's sum is the same
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn tile_avx512<const NB: usize, const R: usize>(
+    wp: *const f32,
+    g_n: usize,
+    x: [*const f32; R],
+) -> [[[f32; 16]; R]; NB] {
+    use std::arch::x86_64::*;
+    let mut acc = [[_mm512_setzero_ps(); R]; NB];
+    for g in 0..g_n {
+        let mut w = [_mm512_setzero_ps(); NB];
+        for (b, wb) in w.iter_mut().enumerate() {
+            *wb = _mm512_loadu_ps(wp.add((b * g_n + g) * 16));
+        }
+        for r in 0..R {
+            let v = _mm512_broadcast_f32x4(_mm_loadu_ps(x[r].add(g * 4)));
+            for b in 0..NB {
+                acc[b][r] = _mm512_add_ps(acc[b][r], _mm512_mul_ps(w[b], v));
+            }
+        }
+    }
+    let mut out = [[[0.0f32; 16]; R]; NB];
+    for b in 0..NB {
+        for r in 0..R {
+            _mm512_storeu_ps(out[b][r].as_mut_ptr(), acc[b][r]);
+        }
+    }
+    out
+}
+
+/// one block of four outputs against R rows, two outputs' four lanes to a register
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn tile_avx<const R: usize>(
+    wp: *const f32,
+    g_n: usize,
+    x: [*const f32; R],
+) -> [[[f32; 8]; 2]; R] {
+    use std::arch::x86_64::*;
+    let mut acc = [[_mm256_setzero_ps(); 2]; R];
+    for g in 0..g_n {
+        let w = [
+            _mm256_loadu_ps(wp.add(g * 16)),
+            _mm256_loadu_ps(wp.add(g * 16 + 8)),
+        ];
+        for r in 0..R {
+            let v4 = _mm_loadu_ps(x[r].add(g * 4));
+            let v = _mm256_set_m128(v4, v4);
+            for h in 0..2 {
+                acc[r][h] = _mm256_add_ps(acc[r][h], _mm256_mul_ps(w[h], v));
+            }
+        }
+    }
+    let mut out = [[[0.0f32; 8]; 2]; R];
+    for r in 0..R {
+        for h in 0..2 {
+            _mm256_storeu_ps(out[r][h].as_mut_ptr(), acc[r][h]);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
@@ -886,6 +1106,13 @@ impl Net {
         if net.inp.inp != net.info.nfeat + 4 * net.emb_dim + 1 {
             return Err("net.json: input size mismatch".into());
         }
+        for l in [&mut net.inp, &mut net.pi, &mut net.v]
+            .into_iter()
+            .chain(net.b1.iter_mut())
+            .chain(net.b2.iter_mut())
+        {
+            l.pack();
+        }
         Ok(net)
     }
 
@@ -950,6 +1177,55 @@ impl Net {
         logits: &mut Vec<f32>,
         values: Option<&mut Vec<f32>>,
     ) {
+        use rayon::prelude::*;
+        let (rows, nf, a_n) = (street.len(), self.info.nfeat, self.pi.out);
+        // each thread takes a run of rows through the whole network: no waiting between layers
+        let per = rows.div_ceil(rayon::current_num_threads().max(1));
+        let ch = (per.div_ceil(8) * 8).clamp(8, 64);
+        let want_v = values.is_some();
+        let run = |c: usize| {
+            let (r0, r1) = (c * ch, ((c + 1) * ch).min(rows));
+            let mut lg = vec![0.0f32; (r1 - r0) * a_n];
+            let mut v = vec![0.0f32; if want_v { r1 - r0 } else { 0 }];
+            self.forward_rows(
+                &feat[r0 * nf..r1 * nf],
+                &bk[r0..r1],
+                &street[r0..r1],
+                &st[r0..r1],
+                &mut lg,
+                want_v.then_some(&mut v[..]),
+            );
+            (lg, v)
+        };
+        let c_n = rows.div_ceil(ch);
+        let parts: Vec<(Vec<f32>, Vec<f32>)> = if c_n <= 1 {
+            (0..c_n).map(run).collect()
+        } else {
+            (0..c_n).into_par_iter().map(run).collect()
+        };
+        logits.clear();
+        logits.reserve(rows * a_n);
+        for (lg, _) in &parts {
+            logits.extend_from_slice(lg);
+        }
+        if let Some(v) = values {
+            v.clear();
+            for (_, vv) in &parts {
+                v.extend_from_slice(vv);
+            }
+        }
+    }
+
+    /// forward_batch's rows on this thread
+    fn forward_rows(
+        &self,
+        feat: &[f32],
+        bk: &[[i32; 4]],
+        street: &[i32],
+        st: &[f32],
+        logits: &mut [f32],
+        values: Option<&mut [f32]>,
+    ) {
         let (rows, nf, nin, h_n) = (street.len(), self.info.nfeat, self.inp.inp, self.hidden);
         let mut x = vec![0.0f32; rows * nin];
         for i in 0..rows {
@@ -971,29 +1247,26 @@ impl Net {
             vec![0.0f32; rows * h_n],
             vec![0.0f32; rows * h_n],
         );
-        self.inp.apply_batch(&x, &mut h, rows);
-        use rayon::prelude::*;
+        self.inp.apply_rows(&x, &mut h, rows);
         for k in 0..self.b1.len() {
-            a.par_chunks_mut(h_n)
-                .zip(h.par_chunks(h_n))
-                .for_each(|(ai, hi)| self.bln[k].apply(hi, ai));
-            self.b1[k].apply_batch(&a, &mut b, rows);
-            b.par_iter_mut().for_each(|z| *z = gelu(*z));
-            self.b2[k].apply_batch(&b, &mut a, rows);
+            for (ai, hi) in a.chunks_mut(h_n).zip(h.chunks(h_n)) {
+                self.bln[k].apply(hi, ai);
+            }
+            self.b1[k].apply_rows(&a, &mut b, rows);
+            for z in b.iter_mut() {
+                *z = gelu(*z);
+            }
+            self.b2[k].apply_rows(&b, &mut a, rows);
             for (q, &d) in h.iter_mut().zip(a.iter()) {
                 *q += d;
             }
         }
-        a.par_chunks_mut(h_n)
-            .zip(h.par_chunks(h_n))
-            .for_each(|(ai, hi)| self.norm.apply(hi, ai));
-        logits.clear();
-        logits.resize(rows * self.pi.out, 0.0);
-        self.pi.apply_batch(&a, logits, rows);
+        for (ai, hi) in a.chunks_mut(h_n).zip(h.chunks(h_n)) {
+            self.norm.apply(hi, ai);
+        }
+        self.pi.apply_rows(&a, logits, rows);
         if let Some(v) = values {
-            v.clear();
-            v.resize(rows, 0.0);
-            self.v.apply_batch(&a, v, rows);
+            self.v.apply_rows(&a, v, rows);
         }
     }
 

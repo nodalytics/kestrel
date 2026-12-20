@@ -118,6 +118,81 @@ impl Buckets {
         out
     }
 
+    /// a river board's holdings ranked once, so each seat's bucket is a lookup (river_from_hs ranks all 990
+    /// opponent holdings again for every seat); None when the pack has river buckets or the board is not five cards
+    pub fn river_board(&self, board: &[i32; 5]) -> Option<RiverBoard> {
+        let mut on = [false; 52];
+        for &x in board {
+            if !(0..52).contains(&x) || on[x as usize] || !self.rb.is_empty() {
+                return None;
+            }
+            on[x as usize] = true;
+        }
+        let b = board.map(|x| x as u8);
+        let free: Vec<u8> = (0..52u8).filter(|&c| !on[c as usize]).collect();
+        let mut rank = vec![u32::MAX; 52 * 52];
+        let mut sorted = Vec::with_capacity(free.len() * (free.len() - 1) / 2);
+        for (i, &a) in free.iter().enumerate() {
+            for &c in &free[i + 1..] {
+                let r = evaluate_7cards(a, c, b[0], b[1], b[2], b[3], b[4]);
+                rank[a as usize * 52 + c as usize] = r;
+                rank[c as usize * 52 + a as usize] = r;
+                sorted.push(r);
+            }
+        }
+        sorted.sort_unstable();
+        Some(RiverBoard {
+            on,
+            free,
+            rank,
+            sorted,
+        })
+    }
+
+    /// as bucket_of on the hole cards and the board: the same count of wins and ties, so the same bits
+    pub fn river_bucket(&self, rb: &RiverBoard, hole: [i32; 2]) -> i32 {
+        let [h1, h2] = hole;
+        if !(0..52).contains(&h1)
+            || !(0..52).contains(&h2)
+            || h1 == h2
+            || rb.on[h1 as usize]
+            || rb.on[h2 as usize]
+        {
+            return -1;
+        }
+        let (h1, h2) = (h1 as usize, h2 as usize);
+        let me = rb.rank[h1 * 52 + h2];
+        let lo = rb.sorted.partition_point(|&r| r < me);
+        let hi = rb.sorted.partition_point(|&r| r <= me);
+        let (mut gt, mut eq, mut n) = (rb.sorted.len() - hi, hi - lo, rb.sorted.len());
+        // the holdings that share a card with ours are not opponents: (h1, c) for every c, then (h2, c) but h1
+        let shared = rb
+            .free
+            .iter()
+            .map(|&c| (h1, c as usize))
+            .filter(|&(_, c)| c != h1);
+        let shared = shared.chain(
+            rb.free
+                .iter()
+                .map(|&c| (h2, c as usize))
+                .filter(|&(_, c)| c != h1 && c != h2),
+        );
+        for (h, c) in shared {
+            let r = rb.rank[h * 52 + c];
+            n -= 1;
+            if r > me {
+                gt -= 1;
+            } else if r == me {
+                eq -= 1;
+            }
+        }
+        // halves and whole numbers: exact in f64, the sum river_from_hs reaches in any order
+        let win = gt as f64 + 0.5 * eq as f64;
+        let hs = (win / n as f64) as f32;
+        let bk = self.rcut.partition_point(|&x| x < hs);
+        bk.min(self.rcut.len() - 1) as i32
+    }
+
     fn river_from_hs(&self, c: &[u8; 7]) -> i32 {
         let mut used = [false; 52];
         for &x in c {
@@ -175,6 +250,14 @@ impl Buckets {
     }
 }
 
+/// Buckets::river_board's table
+pub struct RiverBoard {
+    on: [bool; 52],
+    free: Vec<u8>,
+    rank: Vec<u32>,
+    sorted: Vec<u32>,
+}
+
 static GLOBAL: OnceLock<Buckets> = OnceLock::new();
 
 /// load the pack's buckets once for the process, as the C++ buckets_init (later calls keep the first pack)
@@ -192,6 +275,16 @@ pub fn river_buckets(board: &[i32; 5]) -> Vec<i32> {
     GLOBAL
         .get()
         .map_or_else(|| vec![-1; 1326], |b| b.river_buckets(board))
+}
+
+/// the process's Buckets::river_board; None before buckets_init
+pub fn river_board(board: &[i32; 5]) -> Option<RiverBoard> {
+    GLOBAL.get().and_then(|b| b.river_board(board))
+}
+
+/// the process's Buckets::river_bucket: as bucket_of on the two cards and the table's board
+pub fn river_bucket(rb: &RiverBoard, hole: [i32; 2]) -> i32 {
+    GLOBAL.get().map_or(-1, |b| b.river_bucket(rb, hole))
 }
 
 /// the process's buckets, as the C++ bucket_of: -1 before buckets_init

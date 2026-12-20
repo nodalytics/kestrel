@@ -4,7 +4,7 @@
 mod common;
 
 use common::{data, pack, s, Checks};
-use kestrel::core::buckets::{bucket_of, buckets_init};
+use kestrel::core::buckets::{bucket_of, buckets_init, river_board, river_bucket};
 use kestrel::core::icm::{end_stacks, icm};
 use kestrel::core::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
 use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
@@ -318,4 +318,37 @@ fn search_ess_and_crn() {
     let mut c = Checks::new();
     part_ess_crn(&mut c, &data, 2, 4).expect("search");
     c.finish();
+}
+
+/// the search ranks a river board's holdings once and looks each seat up: the same bucket as bucket_of, every time
+#[test]
+fn river_buckets_by_board_are_bucket_of() {
+    setup();
+    let mut rng = Mt64::new(20261220);
+    let mut deck: Vec<i32> = (0..52).collect();
+    let mut checked = 0;
+    for _ in 0..60 {
+        rng.shuffle(&mut deck);
+        let board = [deck[0], deck[1], deck[2], deck[3], deck[4]];
+        let Some(rb) = river_board(&board) else {
+            return; // a pack with river buckets: bucket_of is a lookup already
+        };
+        for k in 0..20 {
+            let (a, b) = (deck[5 + 2 * k], deck[6 + 2 * k]);
+            let cards = [a, b, board[0], board[1], board[2], board[3], board[4]];
+            assert_eq!(river_bucket(&rb, [a, b]), bucket_of(&cards), "{cards:?}");
+            checked += 1;
+        }
+        assert_eq!(
+            river_bucket(&rb, [board[0], deck[5]]),
+            -1,
+            "a card on the board"
+        );
+        assert_eq!(
+            river_bucket(&rb, [deck[5], deck[5]]),
+            -1,
+            "the same card twice"
+        );
+    }
+    assert_eq!(checked, 1200);
 }
