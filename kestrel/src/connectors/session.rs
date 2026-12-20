@@ -51,8 +51,8 @@ pub struct SessionPlan<'a> {
     pub search_samples: i32,
     pub search_robust: bool,
     pub search_exploit: bool,
-    /// observe-only / paper-trading: advise moves and log them, never execute them (the desktop
-    /// transport performs no mutating op). See docs/superpowers/specs/2026-12-20-observe-mode-design.md.
+    /// observe-only / paper-trading: advise moves and log them to observe.jsonl, never execute them
+    /// (the desktop transport performs no mutating op; structured/live-table connectors only).
     pub observe: bool,
 }
 

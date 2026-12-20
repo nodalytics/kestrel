@@ -41,6 +41,12 @@
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
 //! - `{op: type, text: "..."}` — type text
 //! - `{op: capture, region: name}` — save a screenshot to /tmp/glance_capture.png
+//!
+//! Observe mode (set when the transport is built with `observe = true`, e.g. `kestreld play …
+//! --observe on`): the MUTATING ops (`click`, `type`, and future navigation ops) are NOT
+//! performed — each returns `{simulated: true, would: {op, route}}` so nothing touches the real
+//! mouse/keyboard. This covers poker moves AND navigation. Read ops (`state`, `find`, `capture`)
+//! are unchanged.
 
 use std::collections::HashMap;
 
