@@ -14,6 +14,7 @@ pub use crate::core::json_util;
 pub mod observe_score;
 pub mod opponents;
 pub mod profile;
+pub mod read_eval;
 pub mod server;
 pub mod session;
 pub mod store;

@@ -278,28 +278,6 @@ impl DesktopTransport {
             }
         }
 
-        let mut regions = HashMap::new();
-        if let Some(regs) = tr.get("regions").and_then(Value::as_object) {
-            for (name, r) in regs.iter() {
-                let name = name.clone();
-                let a = r
-                    .as_array()
-                    .ok_or_else(|| format!("{}: region {name} must be [x, y, w, h]", spec.name))?;
-                if a.len() != 4 {
-                    return Err(format!("{}: region {name} must have 4 values", spec.name));
-                }
-                regions.insert(
-                    name,
-                    RegionInfo {
-                        x: get_int(&a[0])? as u32,
-                        y: get_int(&a[1])? as u32,
-                        w: get_int(&a[2])? as u32,
-                        h: get_int(&a[3])? as u32,
-                    },
-                );
-            }
-        }
-
         let mut actions = HashMap::new();
         if let Some(acts) = tr.get("actions").and_then(Value::as_object) {
             for (name, a) in acts.iter() {
@@ -327,100 +305,6 @@ impl DesktopTransport {
                 } else {
                     return Err(format!("{}: action {name} needs a template or type", spec.name));
                 }
-            }
-        }
-
-        // optional card recognition: template dirs + named card slots on screen
-        let mut card_recognizer = None;
-        let mut card_slots = Vec::new();
-        if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
-            let ranks_dir = cards
-                .get("ranks_dir")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{}: cards.ranks_dir missing", spec.name))?;
-            let suits_dir = cards
-                .get("suits_dir")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{}: cards.suits_dir missing", spec.name))?;
-            let mut cfg = CardConfig::default();
-            if let Some(v) = cards.get("rank_floor").and_then(Value::as_f64) {
-                cfg.rank_floor = v;
-            }
-            if let Some(v) = cards.get("rank_threshold").and_then(Value::as_f64) {
-                cfg.rank_threshold = v;
-            }
-            if let Some(v) = cards.get("suit_threshold").and_then(Value::as_f64) {
-                cfg.suit_threshold = v;
-            }
-            let rec = CardRecognizer::load(
-                std::path::Path::new(ranks_dir),
-                std::path::Path::new(suits_dir),
-                cfg,
-            )
-            .map_err(|e| format!("{}: {e}", spec.name))?;
-            card_recognizer = Some(rec);
-
-            if let Some(slots) = cards.get("slots").and_then(Value::as_object) {
-                for (name, r) in slots.iter() {
-                    let a = r.as_array().ok_or_else(|| {
-                        format!("{}: card slot {name} must be [x, y, w, h]", spec.name)
-                    })?;
-                    if a.len() != 4 {
-                        return Err(format!("{}: card slot {name} must have 4 values", spec.name));
-                    }
-                    card_slots.push((
-                        name.clone(),
-                        RegionInfo {
-                            x: get_int(&a[0])? as u32,
-                            y: get_int(&a[1])? as u32,
-                            w: get_int(&a[2])? as u32,
-                            h: get_int(&a[3])? as u32,
-                        },
-                    ));
-                }
-                // deterministic output order (HashMap/object iteration is unordered)
-                card_slots.sort_by(|a, b| a.0.cmp(&b.0));
-            }
-        }
-
-        // optional number recognition: a digit template dir + named number slots (stacks/pot/bets)
-        let mut number_reader = None;
-        let mut number_slots = Vec::new();
-        if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
-            let digits_dir = nums
-                .get("digits_dir")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{}: numbers.digits_dir missing", spec.name))?;
-            let mut cfg = DigitConfig::default();
-            if let Some(v) = nums.get("threshold").and_then(Value::as_f64) {
-                cfg.threshold = v;
-            }
-            if let Some(v) = nums.get("margin").and_then(Value::as_f64) {
-                cfg.margin = v;
-            }
-            let reader = DigitReader::load(std::path::Path::new(digits_dir), cfg)
-                .map_err(|e| format!("{}: {e}", spec.name))?;
-            number_reader = Some(reader);
-
-            if let Some(slots) = nums.get("slots").and_then(Value::as_object) {
-                for (name, r) in slots.iter() {
-                    let a = r.as_array().ok_or_else(|| {
-                        format!("{}: number slot {name} must be [x, y, w, h]", spec.name)
-                    })?;
-                    if a.len() != 4 {
-                        return Err(format!("{}: number slot {name} must have 4 values", spec.name));
-                    }
-                    number_slots.push((
-                        name.clone(),
-                        RegionInfo {
-                            x: get_int(&a[0])? as u32,
-                            y: get_int(&a[1])? as u32,
-                            w: get_int(&a[2])? as u32,
-                            h: get_int(&a[3])? as u32,
-                        },
-                    ));
-                }
-                number_slots.sort_by(|a, b| a.0.cmp(&b.0));
             }
         }
 
@@ -469,36 +353,11 @@ impl DesktopTransport {
             }
         }
 
-        // optional semantic-shaping config: per-seat number slots -> players[], card-slot groups
-        // -> hole/board code arrays, and a dealer-puck template -> button seat.
-        let mut seats = Vec::new();
-        if let Some(arr) = tr.get("seats").and_then(Value::as_array) {
-            for (i, s) in arr.iter().enumerate() {
-                let o = s
-                    .as_object()
-                    .ok_or_else(|| format!("{}: seats[{i}] must be an object", spec.name))?;
-                let id = o
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{}: seats[{i}].id missing", spec.name))?
-                    .to_string();
-                let stack_slot = o
-                    .get("stack")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| format!("{}: seats[{i}].stack missing", spec.name))?
-                    .to_string();
-                let bet_slot = o.get("bet").and_then(Value::as_str).map(str::to_string);
-                seats.push(SeatCfg { id, stack_slot, bet_slot });
-            }
-        }
-        let str_list = |key: &str| -> Vec<String> {
-            tr.get(key)
-                .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
-                .unwrap_or_default()
-        };
-        let hole_slots = str_list("hole");
-        let board_slots = str_list("board");
+        // the gui-free reader (regions + recognizers + seats/hole/board groups)
+        let reader = StateReader::from_transport(tr, &spec.name)?;
+
+        // optional dealer-puck template -> button seat (matched against the live screen, so it
+        // stays on the transport rather than the gui-free reader).
         let button_puck = tr.get("button_puck").and_then(Value::as_str).map(str::to_string);
         let mut seat_anchors: Vec<(String, (i64, i64))> = Vec::new();
         if let Some(o) = tr.get("seat_anchors").and_then(Value::as_object) {
@@ -513,17 +372,6 @@ impl DesktopTransport {
             }
         }
         let button_max_dist = tr.get("button_max_dist").and_then(Value::as_i64).unwrap_or(120);
-
-        let reader = StateReader {
-            regions,
-            card_recognizer,
-            card_slots,
-            number_reader,
-            number_slots,
-            seats,
-            hole_slots,
-            board_slots,
-        };
 
         // private owner-only (0700) dir for transient captures; removed when the transport drops
         let capture_dir = tempfile::Builder::new()
@@ -802,6 +650,169 @@ impl Transport for DesktopTransport {
 }
 
 impl StateReader {
+    /// Parse the gui-free reader from a desktop `transport` object: regions, the card/number
+    /// recognizers + their screen slots, and the semantic-shaping config (seats, hole/board
+    /// groups). Owns no screen handle, so the offline accuracy gate builds one headless.
+    pub fn from_transport(
+        tr: &serde_json::Map<String, Value>,
+        name: &str,
+    ) -> Result<StateReader, String> {
+        let mut regions = HashMap::new();
+        if let Some(regs) = tr.get("regions").and_then(Value::as_object) {
+            for (rname, r) in regs.iter() {
+                let rname = rname.clone();
+                let a = r
+                    .as_array()
+                    .ok_or_else(|| format!("{name}: region {rname} must be [x, y, w, h]"))?;
+                if a.len() != 4 {
+                    return Err(format!("{name}: region {rname} must have 4 values"));
+                }
+                regions.insert(
+                    rname,
+                    RegionInfo {
+                        x: get_int(&a[0])? as u32,
+                        y: get_int(&a[1])? as u32,
+                        w: get_int(&a[2])? as u32,
+                        h: get_int(&a[3])? as u32,
+                    },
+                );
+            }
+        }
+
+        // optional card recognition: template dirs + named card slots on screen
+        let mut card_recognizer = None;
+        let mut card_slots = Vec::new();
+        if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
+            let ranks_dir = cards
+                .get("ranks_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name}: cards.ranks_dir missing"))?;
+            let suits_dir = cards
+                .get("suits_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name}: cards.suits_dir missing"))?;
+            let mut cfg = CardConfig::default();
+            if let Some(v) = cards.get("rank_floor").and_then(Value::as_f64) {
+                cfg.rank_floor = v;
+            }
+            if let Some(v) = cards.get("rank_threshold").and_then(Value::as_f64) {
+                cfg.rank_threshold = v;
+            }
+            if let Some(v) = cards.get("suit_threshold").and_then(Value::as_f64) {
+                cfg.suit_threshold = v;
+            }
+            let rec = CardRecognizer::load(
+                std::path::Path::new(ranks_dir),
+                std::path::Path::new(suits_dir),
+                cfg,
+            )
+            .map_err(|e| format!("{name}: {e}"))?;
+            card_recognizer = Some(rec);
+            if let Some(slots) = cards.get("slots").and_then(Value::as_object) {
+                for (sname, r) in slots.iter() {
+                    let a = r
+                        .as_array()
+                        .ok_or_else(|| format!("{name}: card slot {sname} must be [x, y, w, h]"))?;
+                    if a.len() != 4 {
+                        return Err(format!("{name}: card slot {sname} must have 4 values"));
+                    }
+                    card_slots.push((
+                        sname.clone(),
+                        RegionInfo {
+                            x: get_int(&a[0])? as u32,
+                            y: get_int(&a[1])? as u32,
+                            w: get_int(&a[2])? as u32,
+                            h: get_int(&a[3])? as u32,
+                        },
+                    ));
+                }
+                card_slots.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+
+        // optional number recognition: a digit template dir + named number slots (stacks/pot/bets)
+        let mut number_reader = None;
+        let mut number_slots = Vec::new();
+        if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
+            let digits_dir = nums
+                .get("digits_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name}: numbers.digits_dir missing"))?;
+            let mut cfg = DigitConfig::default();
+            if let Some(v) = nums.get("threshold").and_then(Value::as_f64) {
+                cfg.threshold = v;
+            }
+            if let Some(v) = nums.get("margin").and_then(Value::as_f64) {
+                cfg.margin = v;
+            }
+            let reader = DigitReader::load(std::path::Path::new(digits_dir), cfg)
+                .map_err(|e| format!("{name}: {e}"))?;
+            number_reader = Some(reader);
+            if let Some(slots) = nums.get("slots").and_then(Value::as_object) {
+                for (sname, r) in slots.iter() {
+                    let a = r.as_array().ok_or_else(|| {
+                        format!("{name}: number slot {sname} must be [x, y, w, h]")
+                    })?;
+                    if a.len() != 4 {
+                        return Err(format!("{name}: number slot {sname} must have 4 values"));
+                    }
+                    number_slots.push((
+                        sname.clone(),
+                        RegionInfo {
+                            x: get_int(&a[0])? as u32,
+                            y: get_int(&a[1])? as u32,
+                            w: get_int(&a[2])? as u32,
+                            h: get_int(&a[3])? as u32,
+                        },
+                    ));
+                }
+                number_slots.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+
+        // optional semantic-shaping config: per-seat number slots -> players[], card-slot groups
+        // -> hole/board code arrays.
+        let mut seats = Vec::new();
+        if let Some(arr) = tr.get("seats").and_then(Value::as_array) {
+            for (i, s) in arr.iter().enumerate() {
+                let o = s
+                    .as_object()
+                    .ok_or_else(|| format!("{name}: seats[{i}] must be an object"))?;
+                let id = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{name}: seats[{i}].id missing"))?
+                    .to_string();
+                let stack_slot = o
+                    .get("stack")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{name}: seats[{i}].stack missing"))?
+                    .to_string();
+                let bet_slot = o.get("bet").and_then(Value::as_str).map(str::to_string);
+                seats.push(SeatCfg { id, stack_slot, bet_slot });
+            }
+        }
+        let str_list = |key: &str| -> Vec<String> {
+            tr.get(key)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        let hole_slots = str_list("hole");
+        let board_slots = str_list("board");
+
+        Ok(StateReader {
+            regions,
+            card_recognizer,
+            card_slots,
+            number_reader,
+            number_slots,
+            seats,
+            hole_slots,
+            board_slots,
+        })
+    }
+
     /// true when a captured frame is needed (there are card or number slots to read).
     fn needs_frame(&self) -> bool {
         (self.card_recognizer.is_some() && !self.card_slots.is_empty())
