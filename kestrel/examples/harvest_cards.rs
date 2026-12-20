@@ -24,6 +24,14 @@ const BOARD4: Slot = (683, 314, 84, 116);
 const MY1: Slot = (594, 550, 66, 70);
 const MY2: Slot = (656, 548, 72, 72);
 
+// Maximized 9-max observe layout (bigger cards than the 6-max frames above).
+// Board cards from observing a full Hold'em table; same client skin, so the
+// normalized glyphs match the 6-max set. Fills the 5/6/7 gap.
+const CB1: Slot = (420, 322, 78, 118);
+const CB2: Slot = (500, 322, 78, 118);
+const CB3: Slot = (580, 322, 78, 118);
+const CB4: Slot = (660, 322, 78, 118);
+
 // (frame, frame-tag, slot-name, rect, rank, suit)
 const ENTRIES: &[(&str, &str, &str, Slot, &str, &str)] = &[
     ("6max_flop_8c9h3h_1280x800.png", "f1", "board1", BOARD1, "8", "clubs"),
@@ -44,6 +52,13 @@ const ENTRIES: &[(&str, &str, &str, Slot, &str, &str)] = &[
     ("maximized_flop_board_1280x800.png", "f5", "board3", BOARD3, "Q", "clubs"),
     ("ov_hero.png", "f6", "my1", MY1, "4", "hearts"),
     ("ov_hero.png", "f6", "my2", MY2, "A", "diamonds"),
+    // Calhan 9-max observe frames (big cards) — fill the 5/6/7 gap only. The other
+    // ranks on these boards already have 6-max templates; adding big-card copies of
+    // them caused 8<->9 cross-size confusion, so only 5/6/7 are taken here.
+    ("calhan_5s6dkd8d.png", "c2", "board1", CB1, "5", ""),
+    ("calhan_5s6dkd8d.png", "c2", "board2", CB2, "6", ""),
+    ("calhan_8h7d10h9h.png", "c1", "board2", CB2, "7", ""),
+    ("calhan_4c7cjsjc.png", "c3", "board2", CB2, "7", ""),
 ];
 
 fn load_card(frames_dir: &Path, frame: &str, rect: Slot) -> Option<GrayImage> {
@@ -84,12 +99,15 @@ fn main() {
             }
             None => eprintln!("rank harvest FAILED: {frame} {slot} {rank}"),
         }
-        match harvest_suit(&card) {
-            Some(s) => {
-                s.save(out.join("suits").join(format!("{suit}_{tag}_{slot}.png"))).unwrap();
-                suits.push((suit.to_string(), tag.to_string(), s));
+        // suit == "" marks a rank-only entry (suit set already complete; skip it)
+        if !suit.is_empty() {
+            match harvest_suit(&card) {
+                Some(s) => {
+                    s.save(out.join("suits").join(format!("{suit}_{tag}_{slot}.png"))).unwrap();
+                    suits.push((suit.to_string(), tag.to_string(), s));
+                }
+                None => eprintln!("suit harvest FAILED: {frame} {slot} {suit}"),
             }
-            None => eprintln!("suit harvest FAILED: {frame} {slot} {suit}"),
         }
     }
 
@@ -133,9 +151,9 @@ fn main() {
             }
         }
         let rflag = if have_rank { "" } else { " (only-sample)" };
+        let st = if suit.is_empty() { "-" } else { &suit[..1] };
         println!(
-            "  {tag} {slot:<6} truth={rank:>2}{}  ->  rank={:?} suit={:?}{rflag}",
-            &suit[..1],
+            "  {tag} {slot:<6} truth={rank:>2}{st}  ->  rank={:?} suit={:?}{rflag}",
             res.rank,
             res.suit
         );
