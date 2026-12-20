@@ -3,7 +3,9 @@
 //! other seats the network (optionally tilted towards folding, calling or raising). A research check, not shipped.
 //!   kestrel_search_match --model DIR --pack DIR [--deals 2000] [--samples 1024] [--robust] [--opp-bias net|fold|call|raise]
 //!                        [--depths 10,25] [--short 0.5] [--seed 1] [--no-crn] [--min-ess 0.02] [--oversample 1]
-//!                        [--per-deal FILE]
+//!                        [--per-deal FILE] [--decisions FILE]
+//! --decisions writes one JSON line per searched decision (the network's value and policy, the search's values and
+//! policy), the data for deciding when search is worth its time (docs/todo.md, item 3).
 
 use std::io::Write;
 use std::path::Path;
@@ -11,6 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
+use serde_json::json;
 
 use kestrel::cards::eval::evaluate_7cards;
 use kestrel::core::buckets::{bucket_of, buckets_init};
@@ -111,6 +114,8 @@ struct Played {
     fallen: i32,
     ms: f64,
     ess: f64,
+    /// one JSON object per searched decision, when asked for
+    decisions: Vec<serde_json::Value>,
 }
 
 /// the first legal slot whose running sum reaches x, else the last legal one
@@ -138,6 +143,7 @@ fn play(
     sc: &SearchConfig,
     opp_kind: i32,
     seed: u64,
+    log: bool,
 ) -> Result<Played, String> {
     let info = net.info();
     let p_n = g.stacks.len();
@@ -173,7 +179,7 @@ fn play(
         let (l, _) = t.legal();
         let f = features(&t, info, Some(&g.ctx))?;
         let mut lg = vec![];
-        net.forward(
+        let value = net.forward(
             &f,
             &bk[i],
             st,
@@ -203,7 +209,18 @@ fn play(
                     board,
                     &c,
                 )?;
-                out.ms += t0.elapsed().as_secs_f64() * 1000.0;
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                out.ms += ms;
+                if log {
+                    let q: Vec<Option<f64>> =
+                        r.q.iter().map(|&v| v.is_finite().then_some(v)).collect();
+                    out.decisions.push(json!({
+                        "street": st, "live": live, "stack_bb": g.stacks[hero] as f64 / BB as f64,
+                        "legal": l.iter().filter(|&&x| x).count(), "net_value": value,
+                        "net_policy": p, "search_policy": r.policy, "q": q, "ess": r.ess,
+                        "fell_back": r.fell_back, "ms": ms,
+                    }));
+                }
                 out.ess += r.ess;
                 out.searched += 1;
                 if r.fell_back {
@@ -263,6 +280,7 @@ fn main() {
 fn run() -> Result<i32, String> {
     let args: Vec<String> = std::env::args().collect();
     let (mut model, mut pack, mut per_deal) = (String::new(), String::new(), String::new());
+    let mut decisions = String::new();
     let (mut deals, mut opp) = (2000usize, 0i32);
     let (mut lo, mut hi, mut short_share) = (10.0f64, 25.0f64, 0.5f64);
     let mut seed = 1u64;
@@ -292,6 +310,7 @@ fn run() -> Result<i32, String> {
             "--samples" => sc.samples = int(&v)? as i32,
             "--oversample" => sc.oversample = int(&v)? as i32,
             "--per-deal" => per_deal = v,
+            "--decisions" => decisions = v,
             "--min-ess" => sc.min_ess = num(&v)?,
             "--seed" => seed = v.trim().parse().map_err(|_| "stoull".to_string())?,
             "--short" => short_share = num(&v)?,
@@ -323,7 +342,8 @@ fn run() -> Result<i32, String> {
     let p_n = net.info().players;
     let t0 = Instant::now();
     let done = AtomicUsize::new(0);
-    type Deal = (f64, f64, f64, f64, i32, i32);
+    type Deal = (f64, f64, f64, f64, i32, i32, Vec<serde_json::Value>);
+    let log = !decisions.is_empty();
     let rows: Vec<Deal> = (0..deals)
         .into_par_iter()
         .map(|n| -> Result<Deal, String> {
@@ -335,6 +355,7 @@ fn run() -> Result<i32, String> {
             let s = rng.next_u64();
             let (mut plain, mut with, mut ms, mut ess, mut searched, mut fallen) =
                 (0.0, 0.0, 0.0, 0.0, 0, 0);
+            let mut logged = vec![];
             let mut seats = 0;
             for hero in 0..p_n {
                 if g.stacks[hero] == 0 {
@@ -342,8 +363,13 @@ fn run() -> Result<i32, String> {
                 }
                 seats += 1;
                 let sd = s.wrapping_add(hero as u64);
-                plain += play(&net, &g, &deck, hero, false, &sc, opp, sd)?.result;
-                let r = play(&net, &g, &deck, hero, true, &sc, opp, sd)?;
+                plain += play(&net, &g, &deck, hero, false, &sc, opp, sd, false)?.result;
+                let r = play(&net, &g, &deck, hero, true, &sc, opp, sd, log)?;
+                for mut x in r.decisions {
+                    x["deal"] = json!(n);
+                    x["hero"] = json!(hero);
+                    logged.push(x);
+                }
                 with += r.result;
                 searched += r.searched;
                 ms += r.ms;
@@ -361,6 +387,7 @@ fn run() -> Result<i32, String> {
                 ess,
                 searched,
                 fallen,
+                logged,
             ))
         })
         .collect::<Result<_, _>>()?;
@@ -379,6 +406,15 @@ fn run() -> Result<i32, String> {
         if let Ok(mut f) = std::fs::File::create(&per_deal) {
             for r in &rows {
                 let _ = writeln!(f, "{:.6} {:.6}", r.0, r.1);
+            }
+        }
+    }
+    if log {
+        // in deal order, whatever order the threads finished in
+        let mut f = std::fs::File::create(&decisions).map_err(|e| format!("{decisions}: {e}"))?;
+        for r in &rows {
+            for x in &r.6 {
+                writeln!(f, "{x}").map_err(|e| e.to_string())?;
             }
         }
     }
