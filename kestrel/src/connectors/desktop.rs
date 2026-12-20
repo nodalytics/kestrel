@@ -114,14 +114,15 @@ unsafe impl Send for SendGui {}
 pub struct DesktopTransport {
     gui: SendGui,
     templates: HashMap<String, TemplateInfo>,
-    regions: HashMap<String, RegionInfo>,
     actions: HashMap<String, ActionInfo>,
-    /// optional card recognizer (rank + suit) and the named card slots it reads
-    card_recognizer: Option<CardRecognizer>,
-    card_slots: Vec<(String, RegionInfo)>,
-    /// optional number reader (digits + `$`) and the named number slots it reads (stacks/pot/bets)
-    number_reader: Option<DigitReader>,
-    number_slots: Vec<(String, RegionInfo)>,
+    /// the gui-free frame reader: regions + card/number recognition + semantic shaping
+    reader: StateReader,
+    /// optional dealer-puck template name whose position picks the button seat
+    button_puck: Option<String>,
+    /// seat anchors (seat id -> (x,y)) the button puck is matched against
+    seat_anchors: Vec<(String, (i64, i64))>,
+    /// how close (pixels) the puck must be to an anchor to pick that seat
+    button_max_dist: i64,
     /// how this transport runs: Live performs every op; DryRun allows reads + scroll but suppresses
     /// commits; Observe allows reads only. A suppressed op returns a `{simulated:…}` marker so
     /// nothing touches the real desktop.
@@ -130,6 +131,26 @@ pub struct DesktopTransport {
     lobby_rows: Vec<LobbyRowCfg>,
     /// private, owner-only directory for transient screen captures (0700, auto-removed)
     capture_dir: tempfile::TempDir,
+}
+
+/// The gui-free part of the desktop transport. It holds the recognizers, the named screen
+/// slots and the semantic-shaping config, and turns a captured frame into the state doc
+/// (regions + cards + numbers + players/hole/board). It owns no screen handle, so it runs
+/// against a frame loaded from disk (the offline accuracy gate) and can be built headless in
+/// tests. Template matching and the button-seat puck stay on `DesktopTransport` because they
+/// are matched against the live screen, not a frame.
+pub struct StateReader {
+    regions: HashMap<String, RegionInfo>,
+    card_recognizer: Option<CardRecognizer>,
+    card_slots: Vec<(String, RegionInfo)>,
+    number_reader: Option<DigitReader>,
+    number_slots: Vec<(String, RegionInfo)>,
+    /// per-seat number slots assembled into the `players` array (empty ⇒ no `players` key)
+    seats: Vec<SeatCfg>,
+    /// card slots emitted as the `hole` code array (empty ⇒ no `hole` key)
+    hole_slots: Vec<String>,
+    /// card slots emitted as the `board` code array (empty ⇒ no `board` key)
+    board_slots: Vec<String>,
 }
 
 /// How a transport runs, and which op tiers it may perform:
@@ -448,6 +469,62 @@ impl DesktopTransport {
             }
         }
 
+        // optional semantic-shaping config: per-seat number slots -> players[], card-slot groups
+        // -> hole/board code arrays, and a dealer-puck template -> button seat.
+        let mut seats = Vec::new();
+        if let Some(arr) = tr.get("seats").and_then(Value::as_array) {
+            for (i, s) in arr.iter().enumerate() {
+                let o = s
+                    .as_object()
+                    .ok_or_else(|| format!("{}: seats[{i}] must be an object", spec.name))?;
+                let id = o
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{}: seats[{i}].id missing", spec.name))?
+                    .to_string();
+                let stack_slot = o
+                    .get("stack")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("{}: seats[{i}].stack missing", spec.name))?
+                    .to_string();
+                let bet_slot = o.get("bet").and_then(Value::as_str).map(str::to_string);
+                seats.push(SeatCfg { id, stack_slot, bet_slot });
+            }
+        }
+        let str_list = |key: &str| -> Vec<String> {
+            tr.get(key)
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        let hole_slots = str_list("hole");
+        let board_slots = str_list("board");
+        let button_puck = tr.get("button_puck").and_then(Value::as_str).map(str::to_string);
+        let mut seat_anchors: Vec<(String, (i64, i64))> = Vec::new();
+        if let Some(o) = tr.get("seat_anchors").and_then(Value::as_object) {
+            for (id, v) in o {
+                let a = v
+                    .as_array()
+                    .ok_or_else(|| format!("{}: seat_anchors.{id} must be [x,y]", spec.name))?;
+                if a.len() != 2 {
+                    return Err(format!("{}: seat_anchors.{id} must have 2 values", spec.name));
+                }
+                seat_anchors.push((id.clone(), (get_int(&a[0])? as i64, get_int(&a[1])? as i64)));
+            }
+        }
+        let button_max_dist = tr.get("button_max_dist").and_then(Value::as_i64).unwrap_or(120);
+
+        let reader = StateReader {
+            regions,
+            card_recognizer,
+            card_slots,
+            number_reader,
+            number_slots,
+            seats,
+            hole_slots,
+            board_slots,
+        };
+
         // private owner-only (0700) dir for transient captures; removed when the transport drops
         let capture_dir = tempfile::Builder::new()
             .prefix("kestrel-desktop-")
@@ -457,12 +534,11 @@ impl DesktopTransport {
         Ok(DesktopTransport {
             gui: SendGui(raw_gui),
             templates,
-            regions,
             actions,
-            card_recognizer,
-            card_slots,
-            number_reader,
-            number_slots,
+            reader,
+            button_puck,
+            seat_anchors,
+            button_max_dist,
             mode,
             lobby_rows,
             capture_dir,
@@ -536,15 +612,17 @@ impl DesktopTransport {
 
     /// read all configured regions and templates, build a JSON document for the session
     fn read_state(&mut self) -> Result<Value, String> {
-        let mut doc = json!({});
-        for (name, region) in &self.regions {
-            doc["regions"][name] = json!({
-                "x": region.x,
-                "y": region.y,
-                "w": region.w,
-                "h": region.h,
-            });
-        }
+        // frame-driven part (regions + cards + numbers + shaping) via the gui-free reader; one
+        // capture serves it. A spec with no card/number slots needs no frame (templates only).
+        let mut doc = if self.reader.needs_frame() {
+            let frame = self.capture_gray()?;
+            self.reader.read_from(&frame)
+        } else {
+            let mut d = json!({});
+            self.reader.read_regions_into(&mut d);
+            d
+        };
+        // template matching runs against the live screen (rustautogui), so it stays here.
         // clone template names so we can borrow self mutably for find_template
         let names: Vec<String> = self.templates.keys().cloned().collect();
         for name in &names {
@@ -562,45 +640,12 @@ impl DesktopTransport {
                 }
             }
         }
-        // recognise cards and numbers in the configured slots, if a recognizer/reader is loaded.
-        // one screen capture serves both (capturing is the expensive part).
-        let need_cards = self.card_recognizer.is_some() && !self.card_slots.is_empty();
-        let need_numbers = self.number_reader.is_some() && !self.number_slots.is_empty();
-        if need_cards || need_numbers {
-            let frame = self.capture_gray()?;
-            if let Some(rec) = self.card_recognizer.as_ref() {
-                for (name, slot) in &self.card_slots {
-                    // skip a slot that falls outside the captured frame
-                    if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
-                        doc["cards"][name] = json!({"error": "slot out of frame bounds"});
-                        continue;
-                    }
-                    let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
-                    let card = rec.recognize(&crop);
-                    doc["cards"][name] = json!({
-                        "rank": card.rank,
-                        "suit": card.suit,
-                        "code": card.code(),
-                        "rank_confidence": card.rank_confidence,
-                        "suit_confidence": card.suit_confidence,
-                    });
-                }
-            }
-            if let Some(reader) = self.number_reader.as_ref() {
-                for (name, slot) in &self.number_slots {
-                    if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
-                        doc["numbers"][name] = json!({"error": "slot out of frame bounds"});
-                        continue;
-                    }
-                    let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
-                    let r = reader.read(&crop);
-                    // `value` is null when the read is unreliable — a wrong number is never emitted.
-                    doc["numbers"][name] = json!({
-                        "value": r.value,
-                        "text": r.text,
-                        "reliable": r.reliable,
-                    });
-                }
+        // button seat from the dealer-puck template position (needs templates → transport-side)
+        if let Some(puck) = &self.button_puck {
+            if let Some(seat) =
+                button_seat(&doc["templates"], puck, &self.seat_anchors, self.button_max_dist)
+            {
+                doc["button"] = json!(seat);
             }
         }
         Ok(doc)
@@ -614,11 +659,11 @@ impl DesktopTransport {
         if self.lobby_rows.is_empty() {
             return Ok(json!({"rows": []}));
         }
-        if self.number_reader.is_none() {
+        if self.reader.number_reader.is_none() {
             return Err("lobby list needs a number reader".into());
         }
         let frame = self.capture_gray()?;
-        let reader = self.number_reader.as_ref().unwrap();
+        let reader = self.reader.number_reader.as_ref().unwrap();
         let read_cell = |slot: &Option<RegionInfo>| -> Value {
             match slot {
                 None => Value::Null,
@@ -714,6 +759,7 @@ impl Transport for DesktopTransport {
                     .and_then(Value::as_str)
                     .ok_or_else(|| CallError::Other("route.capture needs a region".into()))?;
                 let _region = self
+                    .reader
                     .regions
                     .get(region_name)
                     .ok_or_else(|| CallError::Other(format!("no region {region_name}")))?;
@@ -755,6 +801,83 @@ impl Transport for DesktopTransport {
     }
 }
 
+impl StateReader {
+    /// true when a captured frame is needed (there are card or number slots to read).
+    fn needs_frame(&self) -> bool {
+        (self.card_recognizer.is_some() && !self.card_slots.is_empty())
+            || (self.number_reader.is_some() && !self.number_slots.is_empty())
+    }
+
+    /// emit the geometry-only `regions` (no frame content needed).
+    fn read_regions_into(&self, doc: &mut Value) {
+        for (name, region) in &self.regions {
+            doc["regions"][name] = json!({
+                "x": region.x,
+                "y": region.y,
+                "w": region.w,
+                "h": region.h,
+            });
+        }
+    }
+
+    /// turn a captured frame into the state doc: regions + recognised cards/numbers in the
+    /// configured slots + the shaped `players`/`hole`/`board`. A slot outside the frame reads
+    /// `{error}` and a number that reads unreliably stays `null` — a wrong value is never
+    /// emitted. Gui-free, so the offline accuracy gate calls it on a frame loaded from disk.
+    pub fn read_from(&self, frame: &GrayImage) -> Value {
+        let mut doc = json!({});
+        self.read_regions_into(&mut doc);
+        if let Some(rec) = self.card_recognizer.as_ref() {
+            for (name, slot) in &self.card_slots {
+                if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                    doc["cards"][name] = json!({"error": "slot out of frame bounds"});
+                    continue;
+                }
+                let crop = imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                let card = rec.recognize(&crop);
+                doc["cards"][name] = json!({
+                    "rank": card.rank,
+                    "suit": card.suit,
+                    "code": card.code(),
+                    "rank_confidence": card.rank_confidence,
+                    "suit_confidence": card.suit_confidence,
+                });
+            }
+        }
+        if let Some(reader) = self.number_reader.as_ref() {
+            for (name, slot) in &self.number_slots {
+                if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                    doc["numbers"][name] = json!({"error": "slot out of frame bounds"});
+                    continue;
+                }
+                let crop = imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                let r = reader.read(&crop);
+                doc["numbers"][name] = json!({
+                    "value": r.value,
+                    "text": r.text,
+                    "reliable": r.reliable,
+                });
+            }
+        }
+        // semantic shaping: each key is omitted when its config is empty (keeps non-poker specs
+        // unchanged), so a key is present only when the spec asked for it.
+        let null = Value::Null;
+        if !self.seats.is_empty() {
+            let players = shape_players(doc.get("numbers").unwrap_or(&null), &self.seats);
+            doc["players"] = players;
+        }
+        if !self.hole_slots.is_empty() {
+            let hole = shape_card_group(doc.get("cards").unwrap_or(&null), &self.hole_slots);
+            doc["hole"] = hole;
+        }
+        if !self.board_slots.is_empty() {
+            let board = shape_card_group(doc.get("cards").unwrap_or(&null), &self.board_slots);
+            doc["board"] = board;
+        }
+        doc
+    }
+}
+
 // ---- semantic shaping of the raw state doc (Phase 1b-ii, M1) --------------
 // The structured session wants a `players` array, `hole`/`board` code arrays
 // and a scalar `button` seat; the raw `state` doc has only flat `numbers`/
@@ -769,7 +892,6 @@ pub struct SeatCfg {
     pub bet_slot: Option<String>,
 }
 
-#[allow(dead_code)] // wired into read_state_from in Task 2
 /// a number slot's `value` (`numbers.<slot>.value`), or Null when missing/unreliable.
 fn slot_value(numbers: &Value, slot: &str) -> Value {
     numbers
@@ -779,7 +901,6 @@ fn slot_value(numbers: &Value, slot: &str) -> Value {
         .unwrap_or(Value::Null)
 }
 
-#[allow(dead_code)] // wired in Task 2
 /// assemble the `players` array from flat per-seat number slots. A missing /
 /// unreliable stack maps to `null` (the session drops `stack > 0`), never a
 /// fabricated value.
@@ -802,7 +923,6 @@ fn shape_players(numbers: &Value, seats: &[SeatCfg]) -> Value {
     Value::Array(arr)
 }
 
-#[allow(dead_code)] // wired in Task 2
 /// assemble an array of card codes from the named card slots, taking a slot's
 /// `code` ONLY when both rank and suit were read (skip `{error}`/partial — a
 /// code is never emitted for an unread slot).
@@ -823,7 +943,6 @@ fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
     Value::Array(arr)
 }
 
-#[allow(dead_code)] // wired in Task 2
 /// the seat whose anchor is nearest the dealer puck, or `None` when the puck is
 /// absent, too far from any anchor, or ambiguous (two anchors nearly tied).
 fn button_seat(
@@ -923,6 +1042,37 @@ mod shape_tests {
         let t = json!({"dealer": {"found": false}});
         let anchors = vec![("1".into(), (100, 90))];
         assert_eq!(button_seat(&t, "dealer", &anchors, 1000), None);
+    }
+
+    #[test]
+    fn read_from_adds_shaped_keys_without_recognizers() {
+        // a gui-free reader built headless: seats + hole group configured, no recognizers.
+        let reader = StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![],
+            seats: vec![
+                SeatCfg { id: "1".into(), stack_slot: "p1_stack".into(), bet_slot: None },
+                SeatCfg { id: "2".into(), stack_slot: "p2_stack".into(), bet_slot: None },
+            ],
+            hole_slots: vec!["hole1".into(), "hole2".into()],
+            board_slots: vec![],
+        };
+        let doc = reader.read_from(&GrayImage::new(1, 1));
+        // players assembled from (absent) numbers -> null stacks, never fabricated
+        assert_eq!(
+            doc["players"],
+            json!([
+                {"id": "1", "stack": null, "bet": null},
+                {"id": "2", "stack": null, "bet": null}
+            ])
+        );
+        // hole group over (absent) cards -> empty, never a bogus code
+        assert_eq!(doc["hole"], json!([]));
+        // board not configured -> key omitted
+        assert!(doc.get("board").is_none());
     }
 }
 
