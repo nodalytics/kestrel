@@ -5,13 +5,20 @@
 //! sets are comparable), classifies each by Dice vs harvested `0-9` (+ `$`) templates, and
 //! reassembles the number with decimal-point detection. No OCR.
 //!
-//! Money-safety: a number is only returned when EVERY tall glyph was confidently a digit (or
-//! the leading `$`). Any ambiguous/unrecognized glyph makes the whole read unreliable and the
-//! value `None` — no read beats a wrong read. A margin check does NOT make digits safe (measured:
-//! a correct-but-confusable digit can win by as little as 0.037 while a digit whose template is
-//! MISSING reads as its nearest neighbour by ~0.09 — the wrong read looks *more* confident). The
-//! only safe configuration is a COMPLETE, validated `0-9` template set plus verify-after-act on
-//! money fields; `margin` is kept near zero as a mild tie-breaker.
+//! Money-safety: a number is only returned (`reliable`, `value: Some`) when every tall glyph was
+//! confidently a digit (or the leading `$`) AND the decimal point could be placed unambiguously.
+//! Anything else makes the whole read unreliable with `value: None` — no read beats a wrong read.
+//! Three layers keep it honest:
+//!   1. COMPLETENESS. A missing digit reads as its nearest neighbour however wide the margin
+//!      (measured: a missing template wins by ~0.09 while a correct-but-confusable digit can win
+//!      by as little as 0.037 — the wrong read looks *more* confident), so a complete, validated
+//!      `0-9` set is mandatory; `margin` cannot substitute for it.
+//!   2. MARGIN. GIVEN a complete set, a thin best-minus-runner-up means two digits are genuinely
+//!      confusable (0/8, 5/6); rejecting is then the safe call (see `DigitConfig::margin`).
+//!   3. DECIMAL. ACR amounts have 0 or exactly 2 decimals. The point is placed from the count of
+//!      dot components between the first and last digit: one → 2 from the right; zero → integer,
+//!      but a 4+ digit integer is treated as a missed point and rejected; more than one → reject.
+//! verify-after-act on money fields remains the backstop for whatever slips through.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -34,7 +41,10 @@ pub struct DigitConfig {
 
 impl Default for DigitConfig {
     fn default() -> Self {
-        DigitConfig { threshold: 0.70, margin: 0.0 }
+        // margin rejects genuinely confusable digits (e.g. 0/8, 5/6) GIVEN a complete template
+        // set; it is NOT a substitute for completeness — a missing digit still reads as its
+        // nearest neighbour however wide the margin. Tuned so money-safe rejects beat wrong reads.
+        DigitConfig { threshold: 0.70, margin: 0.08 }
     }
 }
 
@@ -86,6 +96,9 @@ impl DigitReader {
             if ch == '$' && best >= self.cfg.threshold {
                 continue; // a confident dollar sign — drop it
             }
+            // require the best match to clear the floor AND beat the runner-up by `margin`;
+            // with a COMPLETE template set a thin margin means two digits are genuinely
+            // confusable, so rejecting (unreliable) is the money-safe call.
             if ch.is_ascii_digit() && best >= self.cfg.threshold && (best - second) >= self.cfg.margin {
                 hits.push((c.xc, ch));
             } else {
@@ -97,18 +110,31 @@ impl DigitReader {
         if chars.is_empty() {
             return NumberReading { value: None, text: String::new(), reliable: false };
         }
-        // decimal: the RIGHTMOST dot component with digits to its right marks the point.
-        let dots: Vec<&Comp> = comps.iter().filter(|c| c.is_dot).collect();
-        let text = if let Some(dot) = dots.last() {
-            let n_after = hits.iter().filter(|h| h.0 > dot.xc).count();
-            if n_after > 0 && n_after < chars.len() {
-                let split = chars.len() - n_after;
-                format!("{}.{}", &chars[..split], &chars[split..])
-            } else {
+        // decimal: ACR amounts have 0 or exactly 2 decimal places. Count decimal dots sitting
+        // strictly BETWEEN the first and last digit (this drops edge artifacts left of the `$`).
+        // Exactly one → cents: split 2 from the right (robust to the dot's exact x, which is
+        // noisy). Zero → integer. More than one → ambiguous → reject (money-safe).
+        let (lo, hi) = (hits.first().unwrap().0, hits.last().unwrap().0);
+        let ndots = comps.iter().filter(|c| c.is_dot && c.xc > lo && c.xc < hi).count();
+        let text = match ndots {
+            // no decimal: a 1-3 digit round amount is plausible; a 4+ digit amount with no dot
+            // is almost certainly a MISSED decimal point (a $43128 stack is absurd at these
+            // stakes) — reject rather than emit a 100x-wrong integer.
+            0 => {
+                if chars.len() >= 4 {
+                    reliable = false;
+                }
                 chars.clone()
             }
-        } else {
-            chars.clone()
+            1 if chars.len() > 2 => {
+                let split = chars.len() - 2;
+                format!("{}.{}", &chars[..split], &chars[split..])
+            }
+            1 => chars.clone(),
+            _ => {
+                reliable = false; // multiple decimal candidates — cannot place the point safely
+                chars.clone()
+            }
         };
         let value = if reliable { text.parse().ok() } else { None };
         NumberReading { value, text, reliable }
@@ -163,9 +189,11 @@ fn segment(region: &GrayImage) -> Vec<Comp> {
     for (label, (minx, miny, maxx, maxy, area)) in acc {
         let (cw, ch) = (maxx - minx + 1, maxy - miny + 1);
         let is_tall = (ch as f64) > 0.5 * h as f64;
-        // a dot/decimal (or thousands comma): short, modest area, not a noise sliver.
+        // a dot/decimal (or thousands comma): short, modest area, not a noise sliver. The height
+        // floor is low because ACR's decimal point is tiny; spurious dots are filtered later in
+        // read() by requiring the dot to sit between the first and last digit.
         let is_dot = !is_tall
-            && (ch as f64) > 0.08 * h as f64
+            && (ch as f64) > 0.04 * h as f64
             && area > 10
             && (cw as f64) < 0.5 * h as f64;
         if !is_tall && !is_dot {

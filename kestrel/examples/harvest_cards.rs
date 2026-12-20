@@ -29,7 +29,10 @@ const MY2: Slot = (656, 548, 72, 72);
 // normalized glyphs match the 6-max set. Fills the 5/6/7 gap.
 const CB1: Slot = (420, 322, 78, 118);
 const CB2: Slot = (500, 322, 78, 118);
+// board slots 3-5 of the 9-max layout — kept as layout reference for future gap-fills
+#[allow(dead_code)]
 const CB3: Slot = (580, 322, 78, 118);
+#[allow(dead_code)]
 const CB4: Slot = (660, 322, 78, 118);
 
 // (frame, frame-tag, slot-name, rect, rank, suit)

@@ -24,11 +24,18 @@
 //!     slots:
 //!       board1: [428, 314, 86, 116]  # [x, y, w, h] of each card on screen
 //!       hole1:  [700, 800, 86, 116]
+//!   numbers:
+//!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
+//!     margin: 0.08                   # optional threshold/margin overrides
+//!     slots:
+//!       pot:     [600, 300, 120, 24] # [x, y, w, h] of each amount on screen
+//!       p1_stack: [188, 436, 94, 23]
 //! ```
 //!
 //! Routes use an `op` field:
 //! - `{op: state}` — capture the table state from screen (regions + templates + recognised
-//!   `cards`, each `{rank, suit, code, rank_confidence, suit_confidence}`)
+//!   `cards`, each `{rank, suit, code, rank_confidence, suit_confidence}`, + read `numbers`,
+//!   each `{value, text, reliable}`; `value` is null when the read is not reliable)
 //! - `{op: find, template: name}` — find a template on screen
 //! - `{op: click, template: name}` — click the best match of a template
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
@@ -41,6 +48,7 @@ use image::{imageops, GrayImage};
 use serde_json::{json, Value};
 
 use super::card_vision::{CardConfig, CardRecognizer};
+use super::digit_vision::{DigitConfig, DigitReader};
 use super::connector::{ConnectorSpec, Transport, Vars, CallError};
 use super::json_util::{get_int, value_str};
 
@@ -96,6 +104,9 @@ pub struct DesktopTransport {
     /// optional card recognizer (rank + suit) and the named card slots it reads
     card_recognizer: Option<CardRecognizer>,
     card_slots: Vec<(String, RegionInfo)>,
+    /// optional number reader (digits + `$`) and the named number slots it reads (stacks/pot/bets)
+    number_reader: Option<DigitReader>,
+    number_slots: Vec<(String, RegionInfo)>,
     /// private, owner-only directory for transient screen captures (0700, auto-removed)
     capture_dir: tempfile::TempDir,
 }
@@ -272,6 +283,47 @@ impl DesktopTransport {
             }
         }
 
+        // optional number recognition: a digit template dir + named number slots (stacks/pot/bets)
+        let mut number_reader = None;
+        let mut number_slots = Vec::new();
+        if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
+            let digits_dir = nums
+                .get("digits_dir")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{}: numbers.digits_dir missing", spec.name))?;
+            let mut cfg = DigitConfig::default();
+            if let Some(v) = nums.get("threshold").and_then(Value::as_f64) {
+                cfg.threshold = v;
+            }
+            if let Some(v) = nums.get("margin").and_then(Value::as_f64) {
+                cfg.margin = v;
+            }
+            let reader = DigitReader::load(std::path::Path::new(digits_dir), cfg)
+                .map_err(|e| format!("{}: {e}", spec.name))?;
+            number_reader = Some(reader);
+
+            if let Some(slots) = nums.get("slots").and_then(Value::as_object) {
+                for (name, r) in slots.iter() {
+                    let a = r.as_array().ok_or_else(|| {
+                        format!("{}: number slot {name} must be [x, y, w, h]", spec.name)
+                    })?;
+                    if a.len() != 4 {
+                        return Err(format!("{}: number slot {name} must have 4 values", spec.name));
+                    }
+                    number_slots.push((
+                        name.clone(),
+                        RegionInfo {
+                            x: get_int(&a[0])? as u32,
+                            y: get_int(&a[1])? as u32,
+                            w: get_int(&a[2])? as u32,
+                            h: get_int(&a[3])? as u32,
+                        },
+                    ));
+                }
+                number_slots.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+        }
+
         // private owner-only (0700) dir for transient captures; removed when the transport drops
         let capture_dir = tempfile::Builder::new()
             .prefix("kestrel-desktop-")
@@ -285,6 +337,8 @@ impl DesktopTransport {
             actions,
             card_recognizer,
             card_slots,
+            number_reader,
+            number_slots,
             capture_dir,
         })
     }
@@ -382,25 +436,45 @@ impl DesktopTransport {
                 }
             }
         }
-        // recognise cards in the configured slots, if a recognizer is loaded
-        if self.card_recognizer.is_some() && !self.card_slots.is_empty() {
+        // recognise cards and numbers in the configured slots, if a recognizer/reader is loaded.
+        // one screen capture serves both (capturing is the expensive part).
+        let need_cards = self.card_recognizer.is_some() && !self.card_slots.is_empty();
+        let need_numbers = self.number_reader.is_some() && !self.number_slots.is_empty();
+        if need_cards || need_numbers {
             let frame = self.capture_gray()?;
-            let rec = self.card_recognizer.as_ref().unwrap();
-            for (name, slot) in &self.card_slots {
-                // skip a slot that falls outside the captured frame
-                if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
-                    doc["cards"][name] = json!({"error": "slot out of frame bounds"});
-                    continue;
+            if let Some(rec) = self.card_recognizer.as_ref() {
+                for (name, slot) in &self.card_slots {
+                    // skip a slot that falls outside the captured frame
+                    if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                        doc["cards"][name] = json!({"error": "slot out of frame bounds"});
+                        continue;
+                    }
+                    let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                    let card = rec.recognize(&crop);
+                    doc["cards"][name] = json!({
+                        "rank": card.rank,
+                        "suit": card.suit,
+                        "code": card.code(),
+                        "rank_confidence": card.rank_confidence,
+                        "suit_confidence": card.suit_confidence,
+                    });
                 }
-                let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
-                let card = rec.recognize(&crop);
-                doc["cards"][name] = json!({
-                    "rank": card.rank,
-                    "suit": card.suit,
-                    "code": card.code(),
-                    "rank_confidence": card.rank_confidence,
-                    "suit_confidence": card.suit_confidence,
-                });
+            }
+            if let Some(reader) = self.number_reader.as_ref() {
+                for (name, slot) in &self.number_slots {
+                    if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                        doc["numbers"][name] = json!({"error": "slot out of frame bounds"});
+                        continue;
+                    }
+                    let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                    let r = reader.read(&crop);
+                    // `value` is null when the read is unreliable — a wrong number is never emitted.
+                    doc["numbers"][name] = json!({
+                        "value": r.value,
+                        "text": r.text,
+                        "reliable": r.reliable,
+                    });
+                }
             }
         }
         Ok(doc)
