@@ -1096,6 +1096,23 @@ pub fn make_transport(spec: &ConnectorSpec, observe: bool) -> Result<Box<dyn Tra
     ))
 }
 
+/// Build a transport in an explicit run mode. Phase 1a's selection dry-run uses this with
+/// `RunMode::DryRun` on a desktop connector; non-desktop transports have no run mode yet.
+pub fn make_transport_mode(
+    spec: &ConnectorSpec,
+    mode: super::desktop::RunMode,
+) -> Result<Box<dyn Transport>, String> {
+    let tr = super::json_util::at(&spec.raw, "transport")?;
+    if value_str(tr, "type", "")? == "desktop" {
+        return super::desktop::DesktopTransport::new_with_mode(spec, mode)
+            .map(|t| Box::new(t) as Box<dyn Transport>);
+    }
+    Err(format!(
+        "{}: run-mode transports are only built for the desktop connector in Phase 1a",
+        spec.name
+    ))
+}
+
 #[cfg(test)]
 mod redirect_tests {
     use super::*;

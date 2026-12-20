@@ -75,6 +75,15 @@ struct RegionInfo {
     h: u32,
 }
 
+/// one configured lobby row for the `list` op: a static game label plus optional
+/// number cells (buy-in / field) read by the number reader.
+#[derive(Clone)]
+struct LobbyRowCfg {
+    name: String,
+    buyin: Option<RegionInfo>,
+    field: Option<RegionInfo>,
+}
+
 /// a named action: click a template or type text
 #[derive(Clone)]
 enum ActionInfo {
@@ -113,19 +122,57 @@ pub struct DesktopTransport {
     /// optional number reader (digits + `$`) and the named number slots it reads (stacks/pot/bets)
     number_reader: Option<DigitReader>,
     number_slots: Vec<(String, RegionInfo)>,
-    /// observe-only / paper-trading: when true, mutating ops (click/type/…) are NOT performed —
-    /// they return a `{simulated:true, would:…}` marker so nothing touches the real desktop.
-    observe: bool,
+    /// how this transport runs: Live performs every op; DryRun allows reads + scroll but suppresses
+    /// commits; Observe allows reads only. A suppressed op returns a `{simulated:…}` marker so
+    /// nothing touches the real desktop.
+    mode: RunMode,
+    /// optional lobby rows (game label + number cells) read by the `list` op
+    lobby_rows: Vec<LobbyRowCfg>,
     /// private, owner-only directory for transient screen captures (0700, auto-removed)
     capture_dir: tempfile::TempDir,
 }
 
-/// ops that change the desktop (move the mouse, press keys). In observe mode these are suppressed.
-/// FAIL-CLOSED: only the known READ ops (`state`, `find`, `capture`) are exempt; everything else —
-/// `click`, `type`, and any op added later (scroll, drag, key combos) — counts as mutating and is
-/// suppressed in observe mode by default, so a new op can never silently execute.
-fn is_mutating_op(op: &str) -> bool {
-    !matches!(op, "state" | "find" | "capture")
+/// How a transport runs, and which op tiers it may perform:
+/// - `Live`: every op.
+/// - `DryRun`: reads + navigation (`scroll`) only — the selection dry-run, which scans the lobby
+///   but commits nothing.
+/// - `Observe`: reads only (navigation and commits suppressed) — paper-trading, unchanged.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RunMode {
+    Live,
+    DryRun,
+    Observe,
+}
+
+/// op tiers, by how much they touch the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OpTier {
+    /// never changes the desktop: `state`, `find`, `capture`, `list`
+    Read,
+    /// moves the view to read more, but commits nothing: `scroll`
+    Navigate,
+    /// commits a real action: `click`, `type`, and anything added later
+    Commit,
+}
+
+/// classify an op. FAIL-CLOSED: only the known read and navigate ops are named; everything else
+/// (click, type, drag, buy-in, and any op added later) is a `Commit`, so a new op can never be
+/// silently performed in a restricted mode.
+fn op_tier(op: &str) -> OpTier {
+    match op {
+        "state" | "find" | "capture" | "list" => OpTier::Read,
+        "scroll" => OpTier::Navigate,
+        _ => OpTier::Commit,
+    }
+}
+
+/// whether an op of `tier` may run in `mode`.
+fn allowed(tier: OpTier, mode: RunMode) -> bool {
+    match mode {
+        RunMode::Live => true,
+        RunMode::DryRun => matches!(tier, OpTier::Read | OpTier::Navigate),
+        RunMode::Observe => matches!(tier, OpTier::Read),
+    }
 }
 
 /// the result a suppressed op returns in observe mode: a marker plus what it would have done.
@@ -134,7 +181,17 @@ fn simulated_response(op: &str, route: &Value) -> Value {
 }
 
 impl DesktopTransport {
+    /// build in the mode derived from `observe` (Observe when true, else Live).
     pub fn new(spec: &ConnectorSpec, observe: bool) -> Result<DesktopTransport, String> {
+        Self::build(spec, if observe { RunMode::Observe } else { RunMode::Live })
+    }
+
+    /// build in an explicit run mode (e.g. `DryRun` for the selection dry-run).
+    pub fn new_with_mode(spec: &ConnectorSpec, mode: RunMode) -> Result<DesktopTransport, String> {
+        Self::build(spec, mode)
+    }
+
+    fn build(spec: &ConnectorSpec, mode: RunMode) -> Result<DesktopTransport, String> {
         let tr = super::json_util::at(&spec.raw, "transport")?;
         let tr = tr
             .as_object()
@@ -346,6 +403,51 @@ impl DesktopTransport {
             }
         }
 
+        // optional lobby rows for the `list` op (selection scan): a static game label plus
+        // number cells (buy-in / field) read by the number reader.
+        let mut lobby_rows = Vec::new();
+        if let Some(lob) = tr.get("lobby").and_then(Value::as_object) {
+            if let Some(rows) = lob.get("rows").and_then(Value::as_array) {
+                for (i, row) in rows.iter().enumerate() {
+                    let o = row
+                        .as_object()
+                        .ok_or_else(|| format!("{}: lobby.rows[{i}] must be an object", spec.name))?;
+                    let name = o
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let reg = |key: &str| -> Result<Option<RegionInfo>, String> {
+                        match o.get(key) {
+                            None => Ok(None),
+                            Some(v) => {
+                                let a = v.as_array().ok_or_else(|| {
+                                    format!("{}: lobby.rows[{i}].{key} must be [x,y,w,h]", spec.name)
+                                })?;
+                                if a.len() != 4 {
+                                    return Err(format!(
+                                        "{}: lobby.rows[{i}].{key} must have 4 values",
+                                        spec.name
+                                    ));
+                                }
+                                Ok(Some(RegionInfo {
+                                    x: get_int(&a[0])? as u32,
+                                    y: get_int(&a[1])? as u32,
+                                    w: get_int(&a[2])? as u32,
+                                    h: get_int(&a[3])? as u32,
+                                }))
+                            }
+                        }
+                    };
+                    lobby_rows.push(LobbyRowCfg {
+                        name,
+                        buyin: reg("buyin")?,
+                        field: reg("field")?,
+                    });
+                }
+            }
+        }
+
         // private owner-only (0700) dir for transient captures; removed when the transport drops
         let capture_dir = tempfile::Builder::new()
             .prefix("kestrel-desktop-")
@@ -361,7 +463,8 @@ impl DesktopTransport {
             card_slots,
             number_reader,
             number_slots,
-            observe,
+            mode,
+            lobby_rows,
             capture_dir,
         })
     }
@@ -502,13 +605,57 @@ impl DesktopTransport {
         }
         Ok(doc)
     }
+
+    /// read the configured lobby rows for the selection scan. Returns
+    /// `{rows:[{name, buyin, field}]}`; a cell reads `null` when the slot is unconfigured, out of
+    /// frame, or an unreliable number (money-safe — a wrong number is never emitted). Rows come
+    /// from the transport's optional `lobby.rows`.
+    fn read_lobby(&mut self) -> Result<Value, String> {
+        if self.lobby_rows.is_empty() {
+            return Ok(json!({"rows": []}));
+        }
+        if self.number_reader.is_none() {
+            return Err("lobby list needs a number reader".into());
+        }
+        let frame = self.capture_gray()?;
+        let reader = self.number_reader.as_ref().unwrap();
+        let read_cell = |slot: &Option<RegionInfo>| -> Value {
+            match slot {
+                None => Value::Null,
+                Some(s) => {
+                    if s.x + s.w > frame.width() || s.y + s.h > frame.height() {
+                        return Value::Null;
+                    }
+                    let crop = imageops::crop_imm(&frame, s.x, s.y, s.w, s.h).to_image();
+                    let r = reader.read(&crop);
+                    if r.reliable {
+                        json!(r.value)
+                    } else {
+                        Value::Null
+                    }
+                }
+            }
+        };
+        let rows: Vec<Value> = self
+            .lobby_rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "name": row.name,
+                    "buyin": read_cell(&row.buyin),
+                    "field": read_cell(&row.field),
+                })
+            })
+            .collect();
+        Ok(json!({"rows": rows}))
+    }
 }
 
 impl Transport for DesktopTransport {
     fn call(&mut self, route: &Value, _vars: &Vars) -> Result<Value, CallError> {
         let op = value_str(route, "op", "state")?;
-        // observe-only: never perform a mutating op; report what it would have done instead.
-        if self.observe && is_mutating_op(&op) {
+        // restricted modes never perform a disallowed op; report what it would have done instead.
+        if !allowed(op_tier(&op), self.mode) {
             return Ok(simulated_response(&op, route));
         }
         match op.as_str() {
@@ -581,6 +728,24 @@ impl Transport for DesktopTransport {
                     })
                     .map_err(|e| CallError::Other(format!("cannot capture screen: {e}")))
             }
+            "scroll" => {
+                let amount = route.get("amount").and_then(Value::as_i64).unwrap_or(3).max(0) as u32;
+                let dir = value_str(route, "dir", "down")?;
+                let r = match dir.as_str() {
+                    "up" => self.gui.0.scroll_up(amount),
+                    "down" => self.gui.0.scroll_down(amount),
+                    "left" => self.gui.0.scroll_left(amount),
+                    "right" => self.gui.0.scroll_right(amount),
+                    other => {
+                        return Err(CallError::Other(format!(
+                            "scroll dir {other} not up/down/left/right"
+                        )))
+                    }
+                };
+                r.map(|_| json!({"ok": true}))
+                    .map_err(|e| CallError::Other(e.to_string()))
+            }
+            "list" => self.read_lobby().map_err(CallError::Other),
             other => Err(CallError::Other(format!("unknown desktop op {other}"))),
         }
     }
@@ -595,16 +760,18 @@ mod observe_tests {
     use super::*;
 
     #[test]
-    fn is_mutating_op_classifies_ops() {
-        assert!(is_mutating_op("click"));
-        assert!(is_mutating_op("type"));
-        assert!(!is_mutating_op("state"));
-        assert!(!is_mutating_op("find"));
-        assert!(!is_mutating_op("capture"));
-        // fail-CLOSED: an unknown / future op (e.g. scroll, drag) must be treated as mutating,
-        // so it is suppressed in observe mode by default rather than silently executed.
-        assert!(is_mutating_op("scroll"));
-        assert!(is_mutating_op("drag"));
+    fn op_tier_is_fail_closed() {
+        assert_eq!(op_tier("click"), OpTier::Commit);
+        assert_eq!(op_tier("type"), OpTier::Commit);
+        assert_eq!(op_tier("state"), OpTier::Read);
+        assert_eq!(op_tier("find"), OpTier::Read);
+        assert_eq!(op_tier("capture"), OpTier::Read);
+        assert_eq!(op_tier("list"), OpTier::Read);
+        assert_eq!(op_tier("scroll"), OpTier::Navigate);
+        // fail-CLOSED: an unknown / future op (e.g. drag, buy_in) is a Commit, so it is
+        // suppressed in restricted modes by default rather than silently executed.
+        assert_eq!(op_tier("drag"), OpTier::Commit);
+        assert_eq!(op_tier("buy_in"), OpTier::Commit);
     }
 
     #[test]
@@ -613,5 +780,15 @@ mod observe_tests {
         assert_eq!(r["simulated"], json!(true));
         assert_eq!(r["would"]["op"], json!("click"));
         assert_eq!(r["would"]["route"]["action"], json!("fold"));
+    }
+
+    #[test]
+    fn op_tiers_gate_by_mode() {
+        assert!(allowed(op_tier("state"), RunMode::Observe));
+        assert!(!allowed(op_tier("scroll"), RunMode::Observe)); // observe suppresses scroll (unchanged)
+        assert!(allowed(op_tier("scroll"), RunMode::DryRun)); // dry-run ALLOWS scroll-to-scan
+        assert!(!allowed(op_tier("click"), RunMode::DryRun)); // dry-run suppresses commits
+        assert!(allowed(op_tier("click"), RunMode::Live));
+        assert!(allowed(op_tier("list"), RunMode::DryRun));
     }
 }
