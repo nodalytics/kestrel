@@ -5,7 +5,7 @@
 //! sin), while a `null`/empty read against a non-null label is a safe REJECT. Reject rate is
 //! reported so the ceiling can be calibrated (a human-legible field must read, not null).
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::session::at;
 
@@ -104,10 +104,23 @@ pub fn summarize(reports: &[FrameReport]) -> EvalSummary {
     }
 }
 
+/// Build a `{"fields": {key: <current read>}}` label template: one entry per field the spec's
+/// `fields:` maps, pre-filled with the current `at()` read for a human to verify/correct. An
+/// unreadable field is `null` but still present, so every field gets hand-checked.
+pub fn label_template(doc: &Value, fields: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(obj) = fields.as_object() {
+        for key in obj.keys() {
+            let got = at(doc, fields, key).unwrap_or(Value::Null);
+            out.insert(key.clone(), got);
+        }
+    }
+    json!({ "fields": Value::Object(out) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn grade_counts_wrong_reject_ok() {
@@ -142,5 +155,17 @@ mod tests {
         let rej =
             grade_frame(&json!({"numbers": {"pot": {"value": null}}}), &fields, &label).unwrap();
         assert_eq!(rej.rejected.len(), 1);
+    }
+
+    #[test]
+    fn label_template_has_entry_per_field() {
+        let doc = json!({"a": 5, "hole": ["4h", "Ad"]});
+        let fields = json!({"a": "/a", "hole": "/hole", "missing": "/nope"});
+        let t = label_template(&doc, &fields);
+        let f = t["fields"].as_object().unwrap();
+        assert_eq!(f.len(), 3); // one entry per mapped field
+        assert_eq!(f["a"], json!(5)); // pre-filled with the current read
+        assert_eq!(f["hole"], json!(["4h", "Ad"]));
+        assert_eq!(f["missing"], json!(null)); // unreadable -> null, still present to hand-fill
     }
 }

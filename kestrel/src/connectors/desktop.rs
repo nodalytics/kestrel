@@ -503,6 +503,17 @@ impl DesktopTransport {
     /// `{rows:[{name, buyin, field}]}`; a cell reads `null` when the slot is unconfigured, out of
     /// frame, or an unreliable number (money-safe — a wrong number is never emitted). Rows come
     /// from the transport's optional `lobby.rows`.
+    /// Capture one screen frame (gray). Public for the capture harness, which saves the frame
+    /// and reads it through [`DesktopTransport::reader`] so the saved PNG and the read doc match.
+    pub fn capture_frame(&mut self) -> Result<GrayImage, String> {
+        self.capture_gray()
+    }
+
+    /// The gui-free reader, so a captured frame can be turned into the state doc off the gui.
+    pub fn reader(&self) -> &StateReader {
+        &self.reader
+    }
+
     fn read_lobby(&mut self) -> Result<Value, String> {
         if self.lobby_rows.is_empty() {
             return Ok(json!({"rows": []}));
