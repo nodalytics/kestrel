@@ -2,7 +2,7 @@
 
 Requested 2026-12-20. Each item names what already exists (in Kestrel or in kestrel-research), what is missing, and
 the test that decides it. Nothing changes how Kestrel plays until its test passes, registered before the run, as for
-every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits.
+every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits. Item 7 (speed) changes no play while each step stays bit for bit.
 
 | # | Item | Status |
 |---|---|---|
@@ -12,6 +12,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits.
 | 4 | Adapting to opponents, safely | to do |
 | 5 | A finer game for the blueprint: potential-aware buckets on true earth-mover's distance, and a richer bet menu | to do |
 | 6 | Full AIVAT for every gate | waits |
+| 7 | Speed: the 9-max search, the river buckets, the network's multiply | to do (profiled 2026-12-20) |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
 ## 1. Re-solving before the river
@@ -155,3 +156,57 @@ sizes than ours. The tree has four post-flop bets (⅓, ⅔, 1 and 2 pots), rais
 
 **Source:** AIVAT (Burch et al. 2018). `aivat_lite.py` adjusts all-in equity and card luck (variance 1.5–1.8×
 lower); full AIVAT uses the bot's own values at every decision and should cut the hands each gate needs several times.
+
+## 7. Speed (profiled 2026-12-20)
+
+Measured on the lab (Threadripper PRO 9975WX, AVX-512 and FMA; busy, load 72–80 on 64 threads, so absolute times
+are high and the shares are what count), release build, nm51. `perf` needs root there, so each stage was timed by
+hand. The 9-max search is the slowest thing Kestrel does (about 2 s a decision on 8 quiet cores, 3–5 s on the busy
+lab); its time, 1,024 deals:
+
+| Stage | Share |
+|---|---|
+| The network on the rollouts (`forward_batch`) | 71% |
+| The network on the opponents' earlier moves (weighting the deals) | 19% |
+| Dealing: buckets and hand ranks for every seat of every deal | 7.5% |
+| Features, table steps, payoffs, table copies | 2.6% |
+
+Pieces, one core:
+
+| Piece | Time |
+|---|---|
+| `forward_batch`, 2,048 rows (4.44 MFLOP a row: input 230, hidden 512, four blocks) | 212 µs a row, 21 GFLOP/s; 46 GFLOP/s on 8 threads, 38 on 32 |
+| `forward_batch`, 1 row; 64 rows | 344 µs; 268 µs a row, and slower on 8 or 32 threads than on one |
+| `forward`, one spot (plain play) | 1.6 ms |
+| `bucket_of`, 7 cards (river) | **36 µs**: it scores all 990 opponent holdings |
+| `bucket_of`, 2 / 5 / 6 cards | 39 / 285 / 330 ns |
+| `evaluate_7cards` | 59 ns |
+
+What to do, largest gain first. Each keeps the search's results bit for bit unless it says otherwise, checked by a
+fingerprint of the outputs before and after (as `field_icm` was, PR #48):
+
+1. **The multiply, wider and blocked.** The layer multiply is the C++'s 4-lane SSE tile, kept for exact parity; one
+   core does 21 GFLOP/s where AVX-512 with FMA can do several times that. Bit for bit: put two (AVX2) or four
+   (AVX-512) of the 4-lane tiles in one register, multiply then add as now (no FMA), and block rows and outputs so a
+   weight block stays in cache (each layer's weights are 1 MB, re-read from L3 for every four rows today). Chosen at
+   run time by CPU feature, the SSE path kept. Expected 2–4×. With FMA and a free summation order, more, but the
+   search's results would change in the last bits (the network's own check is within 2e-3 of Python, so it would
+   pass); that is a decision to take on its own.
+2. **One pass per thread, not per layer.** `forward_batch` splits every layer, layer norm and GELU across threads
+   and waits between them; on small batches threads make it slower, and 32 threads were slower than 8. Give each
+   thread its rows for the whole network. Bit for bit.
+3. **River buckets once per board, not per seat.** A deal scores 990 holdings for each of up to nine seats (36 µs
+   each, about 330 µs a deal, 0.34 s a search on one core). Score the board's opponent holdings once, sort, and read
+   each seat's strength from the sorted list (the win counts are halves and integers, so the sum is exact in any
+   order). On the river every deal shares the board: once per search. Also deal the cards in sequence and compute
+   the buckets on threads. Bit for bit; most of the 7.5%.
+4. **Small batches serial.** Below a few hundred rows, run `forward_batch` on one thread (1 row: 0.34 ms on one,
+   1.2 ms on 8). Bit for bit.
+5. **`forward` for one spot.** Plain play's forward is a scalar loop, 1.6 ms against 0.34 ms through the batched
+   path. Routing it through the tile changes its last bits (its sums are in another order), so only with item 1's
+   decision; 1.6 ms is not felt at a table.
+6. **Not measured yet:** the heads-up river re-solve in Rust (0.31 s a decision on the C++ build; its vectors are not
+   on the lab), and the time from a connector's message to Kestrel's answer.
+
+The test for each: the fingerprint (bit for bit) or the self-test (item 1 with FMA), the full suite, and the search
+timed on the same spots before and after.
