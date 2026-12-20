@@ -20,15 +20,20 @@ So the connector harvests its own set with the Rust pipeline.
 
 ## Coverage
 
-- Ranks **10/13**: `2 3 4 8 9 10 J Q K A`
+- Ranks **13/13** (complete): `2 3 4 5 6 7 8 9 10 J Q K A`
 - Suits **4/4**: `clubs diamonds hearts spades` (re-harvested clean, fixing the
   bad `suits_vm` diamonds/spades)
-- Cross-frame leave-one-frame-out: rank 11/13, suit 12/18, **0 wrong reads**
+- Cross-frame leave-one-frame-out: rank 13/15, suit 12/18, **0 wrong reads**
   (every miss is a safe reject, not a misread)
 
-**Missing: ranks `5 6 7`** — they appear on no available VM frame yet.
-Digit (0–9) templates for the number reader are **not here yet** and also need
-a frame with a `7` in a stack.
+`5 6 7` were harvested from a maximized 9-max observe table (bigger cards; same
+client skin, so the normalized glyphs match the 6-max set). Only `5 6 7` were
+taken from those frames — adding big-card copies of ranks that already had
+6-max templates caused `8`<->`9` cross-size confusion.
+
+Digit (0–9) templates for the number reader are **not here yet** (separate
+work; a `7` in a stack is present in the source frames, ready for when the
+digit reader lands).
 
 ## Regenerating / adding cards
 
@@ -37,6 +42,7 @@ cargo run -p kestrel-poker --example harvest_cards -- <poker-apis-dir> connector
 ```
 
 Frames are read from `<poker-apis-dir>/.secrets/vm_captures` (not committed).
-To add the missing ranks: capture VM frames showing `5`/`6`/`7` on the board,
-add rows to the `ENTRIES` table in `kestrel/examples/harvest_cards.rs`, and
-re-run. The tool prints a cross-frame check so regressions are visible.
+To add cards: capture a VM frame showing them, add rows to the `ENTRIES` table
+in `kestrel/examples/harvest_cards.rs` (give each the card's rect; a `""` suit
+makes the entry rank-only), and re-run. The tool prints a cross-frame check so
+regressions are visible.
