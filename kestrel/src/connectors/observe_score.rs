@@ -11,7 +11,6 @@
 //! A spot whose actual action can't be recovered is counted `unknown`, never as agreement.
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 /// bet-size match tolerance: an aggressive action matches the advice when the size is within
 /// ±SIZE_TOL of the advised size (fraction of the advised `to`).
@@ -56,7 +55,10 @@ struct Hand {
 
 #[derive(Default)]
 pub struct PaperTrade {
-    hands_open: HashMap<i64, Hand>,
+    /// decisions accumulated for the hand in progress; paired and cleared at the hand-close. Keyed
+    /// by event order, not a hand id — the decision and hand-close `hand` fields don't share a type
+    /// (decision = platform String via id_of; hand-close = sequential i32), and order is reliable.
+    pending: Hand,
     // closed-hand / decision accumulators
     hands: i64,
     decisions: i64,
@@ -66,6 +68,7 @@ pub struct PaperTrade {
     type_only: i64,
     self_ev_sum: f64,
     concordant_hands: i64,
+    concordant_exact: i64, // concordant hands with every spot size-verified (no type_only)
     realized_bb: f64,
     searched: i64,
     searched_ev_sum: f64,
@@ -93,7 +96,6 @@ impl PaperTrade {
     }
 
     fn on_decision(&mut self, ev: &Value) {
-        let hand = ev.get("hand").and_then(Value::as_i64).unwrap_or(0);
         self.decisions += 1;
         let value_bb = ev.get("value_bb").and_then(Value::as_f64).unwrap_or(0.0);
         self.self_ev_sum += value_bb;
@@ -114,7 +116,7 @@ impl PaperTrade {
             self.unsearched_ev_sum += value_bb;
         }
 
-        let h = self.hands_open.entry(hand).or_default();
+        let h = &mut self.pending;
         h.advised.push(Advised {
             kind: ev.get("chose").and_then(Value::as_str).map(parse_kind),
             size: ev.get("to").and_then(Value::as_f64),
@@ -132,12 +134,11 @@ impl PaperTrade {
 
     fn on_hand(&mut self, ev: &Value) {
         self.hands += 1;
-        let hand = ev.get("hand").and_then(Value::as_i64).unwrap_or(0);
-        let Some(h) = self.hands_open.remove(&hand) else {
-            return; // a hand with no observed decisions: nothing to pair
-        };
+        // the decisions buffered since the last close belong to this hand (events arrive in order
+        // per table). Take and reset for the next hand — no hand-id join.
+        let h = std::mem::take(&mut self.pending);
         if h.advised.is_empty() {
-            return;
+            return; // a hand with no observed hero decisions: nothing to pair
         }
 
         // actual hero action kinds, complete, in order: table.actions where player == table.me
@@ -162,6 +163,7 @@ impl PaperTrade {
             .collect();
 
         let mut concordant = true;
+        let mut any_type_only = false;
         for (i, adv) in h.advised.iter().enumerate() {
             let Some(actual_kind) = actual_kinds.get(i).copied() else {
                 self.unknown += 1;
@@ -191,9 +193,10 @@ impl PaperTrade {
                         }
                     }
                     _ => {
-                        // no size available: match on type alone, flagged
+                        // no size available: match on type alone, flagged (and not size-verified)
                         self.agree += 1;
                         self.type_only += 1;
+                        any_type_only = true;
                     }
                 }
             } else {
@@ -204,6 +207,9 @@ impl PaperTrade {
         if concordant {
             self.concordant_hands += 1;
             self.realized_bb += ev.get("result_bb").and_then(Value::as_f64).unwrap_or(0.0);
+            if !any_type_only {
+                self.concordant_exact += 1;
+            }
         }
     }
 
@@ -228,8 +234,8 @@ impl PaperTrade {
             "agreement": {"agree": self.agree, "disagree": self.disagree, "unknown": self.unknown,
                           "type_only": self.type_only, "rate": rate},
             "self_ev_bb": {"mean": self_ev_mean, "n": self.decisions},
-            "realized": {"concordant_hands": self.concordant_hands, "bb": self.realized_bb,
-                         "bb_per_100": bb_per_100},
+            "realized": {"concordant_hands": self.concordant_hands, "exact_hands": self.concordant_exact,
+                         "bb": self.realized_bb, "bb_per_100": bb_per_100},
             "solver_delta": {"resolved_rate": resolved_rate, "population_ev_bb": population_ev_bb,
                              "per_spot_mean_bb": per_spot_mean_bb, "per_spot_policy_shift": per_spot_policy_shift,
                              "per_spot_n": self.per_spot_n},
@@ -284,6 +290,21 @@ mod tests {
     }
 
     #[test]
+    fn production_hand_id_shapes() {
+        // the REAL shapes: a decision carries a STRING platform hand id (id_of), the hand-close
+        // carries an integer sequential count. Pairing must still work across that mismatch.
+        let mut pt = PaperTrade::new();
+        pt.observe(&json!({"type": "decision", "observe": true, "hand": "H7", "chose": "call",
+                           "to": 0.0, "value_bb": 1.0, "name": "H", "log": []}));
+        pt.observe(&json!({"type": "hand", "hand": 1, "result_bb": 4.0,
+                           "table": {"me": "H", "actions": [["H", 0, "call"]]}}));
+        let s = pt.snapshot();
+        assert_eq!(s["agreement"]["agree"], 1, "a call advised and a call played must agree");
+        assert_eq!(s["realized"]["concordant_hands"], 1);
+        assert_eq!(s["realized"]["bb"], 4.0);
+    }
+
+    #[test]
     fn self_ev_mean() {
         let mut pt = PaperTrade::new();
         pt.observe(&dec(1, "call", 0.0, 1.0, log(&[])));
@@ -306,6 +327,21 @@ mod tests {
         assert_eq!(s["realized"]["concordant_hands"], 1);
         assert_eq!(s["realized"]["bb"], 4.0);
         assert_eq!(s["realized"]["bb_per_100"], 400.0);
+    }
+
+    #[test]
+    fn realized_exact_vs_type_only() {
+        let mut pt = PaperTrade::new();
+        // exact: a plain call needs no size → exact concordant
+        pt.observe(&dec(1, "call", 0.0, 0.0, log(&[])));
+        pt.observe(&hand_ev(1, json!([["H", 0, "call"]]), 2.0));
+        // type-only: a final raise whose size is never observed → concordant but NOT size-verified
+        pt.observe(&dec(2, "raise", 10.0, 0.0, log(&[])));
+        pt.observe(&hand_ev(2, json!([["H", 0, "raise"]]), 5.0));
+        let s = pt.snapshot();
+        assert_eq!(s["realized"]["concordant_hands"], 2, "both lines matched (one via type-only)");
+        assert_eq!(s["realized"]["exact_hands"], 1, "only the call was fully size-verified");
+        assert_eq!(s["agreement"]["type_only"], 1);
     }
 
     #[test]
