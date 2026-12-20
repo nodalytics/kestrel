@@ -10,7 +10,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits.
 | 2 | A heads-up pack trained with the faster solvers | to do |
 | 3 | Value intervals that decide when to search | to do |
 | 4 | Adapting to opponents, safely | to do |
-| 5 | Potential-aware buckets on true earth-mover's distance | to do |
+| 5 | A finer game for the blueprint: potential-aware buckets on true earth-mover's distance, and a richer bet menu | to do |
 | 6 | Full AIVAT for every gate | waits |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
@@ -115,7 +115,7 @@ in duplicate, with all-in luck adjustment. Pass: better against the exploitable 
 the tight bot, the switcher's later hands and Slumbot. Only for Kestrel's own tables and the test platform; never
 for real-money play.
 
-## 5. Potential-aware buckets on true earth-mover's distance
+## 5. A finer game for the blueprint: buckets and bet sizes
 
 **Sources:** potential-aware imperfect-recall abstraction with EMD (Ganzfried and Sandholm 2014).
 
@@ -134,6 +134,22 @@ item 2's pack.
 **Test (registered first).** Against item 2's pack at equal training time: best response cannot compare across
 abstractions, so LBR and the duplicate match. Pass: better on LBR and no worse head to head. Given two level results
 before it, the expected gain is small; it runs after items 2 and 1.
+
+**The bet menu (from Slumbot).** Slumbot's strength is mostly scale and care in the abstraction, including more bet
+sizes than ours. The tree has four post-flop bets (⅓, ⅔, 1 and 2 pots), raises to pot or 2.5×, and all-in
+(277,406 nodes); an opponent's bet off the menu is mapped to the sizes either side by pseudo-harmonic translation
+(Ganzfried and Sandholm 2013; `core/headsup.rs`), with the river re-solve correcting what it can.
+
+- **Plan.** A menu with more sizes where they matter most (small and overbets: ¼, ½, ¾, 1¼ and 3 pots; a min-raise
+  and a 3× raise), measured first by tree size and memory (`mccfr --dry-run`), then trained with item 2's solver for
+  the same hours. Where the tree grows too large, extra sizes go only on the flop and turn, which the river
+  re-solve cannot reach.
+- **Test (registered first).** Both bet menus must be judged on the same footing: LBR with its own bet sizes, and a
+  dedicated off-menu probe (an opponent that bets only the sizes neither menu has: 0.4, 0.8, 1.5 pots), plus the
+  duplicate match. Pass: lower LBR and lower loss to the off-menu probe, no worse head to head, within Kestrel's
+  memory and decision-time budgets.
+- Buckets and bet sizes both change what the blueprint is trained on, so each is tested alone before they are
+  combined.
 
 ## 6. Full AIVAT (waits)
 
