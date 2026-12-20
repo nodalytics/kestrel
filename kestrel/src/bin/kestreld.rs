@@ -53,6 +53,7 @@ fn usage() -> i32 {
                      table connectors (codec structured): --model <9-max model folder> [--tournaments N]
                      [--solver none|search|search-robust|search-exploit] [--search-samples 1024]
                      [--db FILE|off]   (every hand also goes into kestrel.db)
+                     [--observe on|off]   (paper-trading: advise moves + log them, never execute; no desktop input)
        kestreld                         (no arguments: start the app and open it, as a double-click does)
        kestreld start                   the same without opening the browser (the desktop app runs it)
        kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...
@@ -718,6 +719,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 "--solver" => plan.solver = v,
                 "--resolve-iters" => iters = stoi(&v)?,
                 "--resolve-floor" => resolve_floor = v == "on" || v == "1" || v == "true",
+                "--observe" => plan.observe = v == "on" || v == "1" || v == "true",
                 "--search-samples" => samples = stoi(&v)?.clamp(1024, 4096),
                 "--db" => db_path = if v == "off" { String::new() } else { v },
                 "--texassolver" => ts.bin = v,
