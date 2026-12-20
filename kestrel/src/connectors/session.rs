@@ -51,6 +51,9 @@ pub struct SessionPlan<'a> {
     pub search_samples: i32,
     pub search_robust: bool,
     pub search_exploit: bool,
+    /// observe-only / paper-trading: advise moves and log them, never execute them (the desktop
+    /// transport performs no mutating op). See docs/superpowers/specs/2026-12-20-observe-mode-design.md.
+    pub observe: bool,
 }
 
 impl Default for SessionPlan<'_> {
@@ -69,6 +72,7 @@ impl Default for SessionPlan<'_> {
             search_samples: 0,
             search_robust: false,
             search_exploit: false,
+            observe: false,
         }
     }
 }
@@ -1748,4 +1752,15 @@ fn ptr_mut<'a>(j: &'a mut Value, p: &str) -> Option<&'a mut Value> {
         return Some(j);
     }
     j.pointer_mut(p)
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    #[test]
+    fn session_plan_defaults_observe_false() {
+        let plan = SessionPlan::default();
+        assert!(!plan.observe, "observe must default to false (no accidental dry-run)");
+    }
 }
