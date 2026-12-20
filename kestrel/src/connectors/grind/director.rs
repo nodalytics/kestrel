@@ -34,10 +34,11 @@ pub enum Outcome {
     Halted { reason: String },
 }
 
-/// Run the bounded dry-run loop. `read_balance` and `now_secs` are injected so
-/// the loop is deterministic under test. Returns one `Outcome` per cycle, in
-/// order; a `Halted` outcome ends the run.
-pub fn run_dry<F: FnMut() -> Balance>(
+/// Run the bounded dry-run loop. `read_balance` reads through the same transport
+/// the director drives (so there is one connection); it and `now_secs` are
+/// injected so the loop is deterministic under test. Returns one `Outcome` per
+/// cycle, in order; a `Halted` outcome ends the run.
+pub fn run_dry<F: FnMut(&mut dyn Transport) -> Balance>(
     t: &mut dyn Transport,
     cfg: &DirectorCfg,
     ledger: &GameLedger,
@@ -51,7 +52,7 @@ pub fn run_dry<F: FnMut() -> Balance>(
         if now_secs().saturating_sub(start) >= cfg.breaker.max_session_secs {
             break;
         }
-        let bal = read_balance();
+        let bal = read_balance(&mut *t);
         // pre-scan safety: never scan or size on an unreadable balance or one below the floor.
         let bankroll = match bal {
             Balance::Unreadable => {
@@ -168,7 +169,7 @@ mod tests {
         let st = temp_store("pick");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 1), &ledger, || Balance::Known(1000.0), &clock).unwrap();
+        let out = run_dry(&mut t, &cfg(&edge, 1), &ledger, |_t: &mut dyn Transport| Balance::Known(1000.0), &clock).unwrap();
         assert_eq!(out.len(), 1);
         // higher buy-in → higher bankroll-fraction edge → higher growth score at equal +EV.
         assert_eq!(out[0], Outcome::WouldEnter { name: "spin-10".into(), buyin: 10.0 });
@@ -183,7 +184,7 @@ mod tests {
         let st = temp_store("halt");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 5), &ledger, || Balance::Unreadable, &clock).unwrap();
+        let out = run_dry(&mut t, &cfg(&edge, 5), &ledger, |_t: &mut dyn Transport| Balance::Unreadable, &clock).unwrap();
         assert!(matches!(out.as_slice(), [Outcome::Halted { .. }]));
         assert_eq!(t.lists, 0); // halted before scanning
     }
@@ -195,7 +196,7 @@ mod tests {
         let st = temp_store("idle");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 1), &ledger, || Balance::Known(1000.0), &clock).unwrap();
+        let out = run_dry(&mut t, &cfg(&edge, 1), &ledger, |_t: &mut dyn Transport| Balance::Known(1000.0), &clock).unwrap();
         assert_eq!(out, vec![Outcome::Idle]);
         assert_eq!(t.commits, 0);
         assert_eq!(t.lists, 1); // one scan pass this cycle
@@ -208,7 +209,7 @@ mod tests {
         let st = temp_store("breaker");
         let ledger = GameLedger { store: &st };
         let clock = || 0u64;
-        let out = run_dry(&mut t, &cfg(&edge, 2), &ledger, || Balance::Known(1000.0), &clock).unwrap();
+        let out = run_dry(&mut t, &cfg(&edge, 2), &ledger, |_t: &mut dyn Transport| Balance::Known(1000.0), &clock).unwrap();
         assert_eq!(out.len(), 2); // max_cycles = 2
     }
 }
