@@ -40,31 +40,99 @@ fn is_empty(v: &Value) -> bool {
         || v.as_str().is_some_and(str::is_empty)
 }
 
-/// Arrays of strings (card groups) compare order-insensitively; everything else exactly.
-fn values_equal(a: &Value, b: &Value) -> bool {
-    if let (Some(aa), Some(bb)) = (a.as_array(), b.as_array()) {
-        let all_str = |x: &[Value]| x.iter().all(Value::is_string);
-        if all_str(aa) && all_str(bb) {
-            if aa.len() != bb.len() {
-                return false;
-            }
-            let mut aa: Vec<&str> = aa.iter().filter_map(Value::as_str).collect();
-            let mut bb: Vec<&str> = bb.iter().filter_map(Value::as_str).collect();
-            aa.sort_unstable();
-            bb.sort_unstable();
-            return aa == bb;
+/// How one read grades against its label.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Grade {
+    Ok,
+    /// a safe under-read (null / a strict subset) — never a wrong value, just less of it
+    Reject,
+    /// a present value that differs from the label — the cardinal sin
+    Wrong,
+}
+
+impl Grade {
+    /// the worse of two grades (Wrong dominates Reject dominates Ok), so a composite is WRONG if
+    /// any element is wrong, else REJECT if any element under-read, else OK.
+    fn worse(self, o: Grade) -> Grade {
+        match (self, o) {
+            (Grade::Wrong, _) | (_, Grade::Wrong) => Grade::Wrong,
+            (Grade::Reject, _) | (_, Grade::Reject) => Grade::Reject,
+            _ => Grade::Ok,
         }
     }
-    a == b
+}
+
+/// Grade a card group (order-insensitive string arrays). Equal multiset ⇒ Ok; a strict subset of
+/// the label (every present card correct, fewer present — e.g. a chip-obscured board card the
+/// reader safely dropped) ⇒ Reject; anything else (a card not in the label, or too many) ⇒ Wrong.
+fn grade_card_set(got: &[Value], want: &[Value]) -> Grade {
+    let mut g: Vec<&str> = got.iter().filter_map(Value::as_str).collect();
+    let mut w: Vec<&str> = want.iter().filter_map(Value::as_str).collect();
+    g.sort_unstable();
+    w.sort_unstable();
+    if g == w {
+        return Grade::Ok;
+    }
+    // subset? walk the sorted label consuming each got card in order.
+    let mut wi = 0usize;
+    for card in &g {
+        while wi < w.len() && &w[wi] != card {
+            wi += 1;
+        }
+        if wi == w.len() {
+            return Grade::Wrong; // a got card not covered by the (remaining) label
+        }
+        wi += 1;
+    }
+    Grade::Reject // every got card present in the label, but fewer than labelled
+}
+
+/// Grade a read against its label element-wise, so a safe partial read (a dropped card, an
+/// under-read stack) is a REJECT while any present mismatch is WRONG. String arrays are card
+/// groups (order-insensitive); object/other arrays and objects recurse per element/field;
+/// scalars compare exactly (null/empty vs a labelled value is a reject).
+fn grade_value(got: &Value, want: &Value) -> Grade {
+    if let (Some(ga), Some(wa)) = (got.as_array(), want.as_array()) {
+        let all_str = |x: &[Value]| x.iter().all(Value::is_string);
+        if all_str(ga) && all_str(wa) {
+            return grade_card_set(ga, wa);
+        }
+        // object/other arrays (e.g. players): align by index (label is written in seat order).
+        let mut grade = Grade::Ok;
+        for (i, w) in wa.iter().enumerate() {
+            grade = grade.worse(match ga.get(i) {
+                Some(g) => grade_value(g, w),
+                None => Grade::Reject, // a seat the reader did not report — under-read
+            });
+        }
+        if ga.len() > wa.len() {
+            grade = grade.worse(Grade::Wrong); // more elements than labelled
+        }
+        return grade;
+    }
+    if let (Some(go), Some(wo)) = (got.as_object(), want.as_object()) {
+        let mut grade = Grade::Ok;
+        for (k, w) in wo {
+            grade = grade.worse(grade_value(go.get(k).unwrap_or(&Value::Null), w));
+        }
+        return grade;
+    }
+    if is_empty(got) && !is_empty(want) {
+        Grade::Reject
+    } else if got == want {
+        Grade::Ok
+    } else {
+        Grade::Wrong
+    }
 }
 
 fn classify(field: &str, got: Value, want: &Value, rep: &mut FrameReport) {
-    if is_empty(&got) && !is_empty(want) {
-        rep.rejected.push(field.to_string());
-    } else if values_equal(&got, want) {
-        rep.ok += 1;
-    } else {
-        rep.wrong.push(FieldMiss { field: field.to_string(), got, want: want.clone() });
+    match grade_value(&got, want) {
+        Grade::Ok => rep.ok += 1,
+        Grade::Reject => rep.rejected.push(field.to_string()),
+        Grade::Wrong => {
+            rep.wrong.push(FieldMiss { field: field.to_string(), got, want: want.clone() })
+        }
     }
 }
 
@@ -155,6 +223,33 @@ mod tests {
         let rej =
             grade_frame(&json!({"numbers": {"pot": {"value": null}}}), &fields, &label).unwrap();
         assert_eq!(rej.rejected.len(), 1);
+    }
+
+    #[test]
+    fn short_card_array_is_reject_not_wrong() {
+        // a chip-obscured board card is safely dropped -> shorter, all-correct array -> REJECT
+        let doc = json!({"board": ["Kc", "Qc"]});
+        let fields = json!({"board": "/board"});
+        let label = json!({"fields": {"board": ["3h", "Kc", "Qc"]}});
+        let rep = grade_frame(&doc, &fields, &label).unwrap();
+        assert_eq!(rep.rejected.len(), 1);
+        assert!(rep.wrong.is_empty());
+    }
+
+    #[test]
+    fn player_under_read_is_reject_wrong_stack_is_wrong() {
+        let fields = json!({"players": {"at": "/players", "items": {"id": "/id", "stack": "/stack"}}});
+        // seat 2 stack under-read to null -> REJECT (no stack read wrong)
+        let under = json!({"players": [{"id": "1", "stack": 20.0}, {"id": "2", "stack": null}]});
+        let label = json!({"fields": {"players": [{"id": "1", "stack": 20.0}, {"id": "2", "stack": 30.0}]}});
+        let rep = grade_frame(&under, &fields, &label).unwrap();
+        assert_eq!(rep.rejected.len(), 1);
+        assert!(rep.wrong.is_empty());
+        // seat 2 stack read to a WRONG non-null value -> WRONG
+        let wrong = json!({"players": [{"id": "1", "stack": 20.0}, {"id": "2", "stack": 25.0}]});
+        let rep2 = grade_frame(&wrong, &fields, &label).unwrap();
+        assert_eq!(rep2.wrong.len(), 1);
+        assert!(rep2.rejected.is_empty());
     }
 
     #[test]
