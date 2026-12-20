@@ -445,7 +445,7 @@ fn patient_transport(
         }
     };
     Ok(patient(
-        make_transport(spec)?,
+        make_transport(spec, plan.observe)?,
         stop,
         plan.outage_limit_s,
         Some(Box::new(on_change)),
