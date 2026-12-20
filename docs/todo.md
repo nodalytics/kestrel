@@ -13,6 +13,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits. Item 
 | 5 | A finer game for the blueprint: potential-aware buckets on true earth-mover's distance, and a richer bet menu | to do |
 | 6 | Full AIVAT for every gate | waits |
 | 7 | Speed: the 9-max search, the river buckets, the network's multiply | 1–3 done 2026-12-20 (a search 4.6× faster, the same bits); 4–7 to do |
+| 8 | Closing table screens and sessions from the web app | to do (requested 2026-12-20) |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
 ## 1. Re-solving before the river
@@ -222,3 +223,24 @@ fingerprint of the outputs before and after (as `field_icm` was, PR #48):
 
 The test for each: the fingerprint (bit for bit) or the self-test (item 1 with FMA), the full suite, and the search
 timed on the same spots before and after.
+
+## 8. Closing table screens and sessions from the web app (requested 2026-12-20)
+
+**Now:** every table started since the server came up stays in the hub (`tables` in `server.rs`), and the web app
+shows each as a tab and a screen until the server restarts. A playing table can be stopped (`DELETE
+/v1/sessions/{id}`, "Stop after this hand"), but a stopped or finished one cannot be closed, and the session list
+only grows.
+
+**To do:**
+- A close button (×) on each table's tab and screen. On a playing table it asks first, stops it after the current
+  hand, then closes; on a stopped or finished one it closes at once. Closing removes the table from the hub, so it is
+  gone from `GET /v1/sessions` and from every open browser (an event on the stream), not only this one's view.
+- Closing sessions in bulk: "Close finished" for every stopped or finished table at once.
+- Closing is not deleting: the session's folder (`hands.jsonl`, `summary.json`) and its hands in `kestrel.db` are
+  kept, and stay in the history views (`/v1/db/sessions`, `/v1/hands`). Deleting a past session's records is a
+  separate action with its own confirmation, if wanted.
+- The API is the access token's, as every other route: a new `POST /v1/sessions/{id}/close` (or `DELETE` with
+  `?close=1`), and the desktop app's table list gets the same.
+
+**Test:** start a practice table and a connector table; close one while playing (it finishes its hand and goes),
+one after it finished; a second browser sees both go; the session folders and database rows are still there.
