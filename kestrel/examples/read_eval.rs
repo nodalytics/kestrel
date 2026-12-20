@@ -16,9 +16,9 @@
 use std::path::Path;
 use std::process::exit;
 
-use kestrel::connectors::connector::load_connector;
 use kestrel::connectors::desktop::StateReader;
 use kestrel::connectors::read_eval::{grade_frame, summarize, FrameReport};
+use kestrel::connectors::yaml::from_yaml;
 
 fn fail(msg: String) -> ! {
     eprintln!("{msg}");
@@ -30,15 +30,18 @@ fn main() {
     if args.len() != 3 {
         fail("usage: read_eval <spec.yaml> <fixtures-dir>".into());
     }
-    let spec = load_connector(&args[1]).unwrap_or_else(|e| fail(format!("spec: {e}")));
-    let tr = spec
-        .raw
+    // The M1 reading spec is not a full playable connector (no codec/routes yet), so load the
+    // YAML directly — the gate only needs transport + fields.
+    let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| fail(format!("spec: {e}")));
+    let raw = from_yaml(&text).unwrap_or_else(|e| fail(format!("spec: {e}")));
+    let name = raw.get("name").and_then(serde_json::Value::as_str).unwrap_or("spec");
+    let tr = raw
         .get("transport")
         .and_then(|t| t.as_object())
-        .unwrap_or_else(|| fail(format!("{}: no transport object", spec.name)));
-    let reader = StateReader::from_transport(tr, &spec.name)
-        .unwrap_or_else(|e| fail(format!("reader: {e}")));
-    let fields = spec.raw.get("fields").cloned().unwrap_or(serde_json::Value::Null);
+        .unwrap_or_else(|| fail(format!("{name}: no transport object")));
+    let reader =
+        StateReader::from_transport(tr, name).unwrap_or_else(|e| fail(format!("reader: {e}")));
+    let fields = raw.get("fields").cloned().unwrap_or(serde_json::Value::Null);
 
     let dir = Path::new(&args[2]);
     let mut pngs: Vec<_> = std::fs::read_dir(dir)

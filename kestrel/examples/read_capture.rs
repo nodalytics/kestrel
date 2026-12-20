@@ -17,9 +17,10 @@ use std::path::Path;
 use std::process::exit;
 use std::time::Duration;
 
-use kestrel::connectors::connector::load_connector;
+use kestrel::connectors::connector::ConnectorSpec;
 use kestrel::connectors::desktop::DesktopTransport;
 use kestrel::connectors::read_eval::label_template;
+use kestrel::connectors::yaml::from_yaml;
 
 fn fail(msg: String) -> ! {
     eprintln!("{msg}");
@@ -34,8 +35,17 @@ fn main() {
     let count: usize = args.get(3).map_or(5, |s| s.parse().unwrap_or(5));
     let interval_ms: u64 = args.get(4).map_or(1500, |s| s.parse().unwrap_or(1500));
 
-    let spec = load_connector(&args[1]).unwrap_or_else(|e| fail(format!("spec: {e}")));
-    let fields = spec.raw.get("fields").cloned().unwrap_or(serde_json::Value::Null);
+    // M1 reading spec: load the YAML directly (not a full playable connector yet) and wrap it in
+    // a minimal ConnectorSpec so the desktop transport can build from it.
+    let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| fail(format!("spec: {e}")));
+    let raw = from_yaml(&text).unwrap_or_else(|e| fail(format!("spec: {e}")));
+    let name = raw
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("spec")
+        .to_string();
+    let fields = raw.get("fields").cloned().unwrap_or(serde_json::Value::Null);
+    let spec = ConnectorSpec { name, raw, ..Default::default() };
     // observe mode: reads only, never a commit on the live client
     let mut t = DesktopTransport::new(&spec, true).unwrap_or_else(|e| fail(format!("transport: {e}")));
 

@@ -1,0 +1,86 @@
+# ACR play-money SPIN 3-max — desktop reading spec (Phase 1b-ii, Milestone 1)
+#
+# DRAFT — STRUCTURE COMPLETE, GEOMETRY NOT YET CALIBRATED.
+# Every [x, y, w, h] below is a PLACEHOLDER. Calibrate against real captures and run the gate
+# until it reports zero wrong:
+#   1. on the VM: cargo run -p kestrel-poker --example read_capture -- connectors/acr-desktop/spin3max.yaml <out>
+#      (writes frame_NNN.png/.raw.json/.label.json; hand-correct the .label.json files)
+#   2. on the lab: cargo run -p kestrel-poker --example read_eval -- connectors/acr-desktop/spin3max.yaml <fixtures>
+#      iterate the rects/thresholds below until "GATE PASSED (zero wrong)".
+# Frames/fixtures hold other players' data — keep them under .secrets, never commit them.
+# Candidate starting rects from the prior glance spinz3max work (maximized 1280x800), in the
+# glance [x0,y0,x1,y1] convention, are noted beside each slot; convert to [x,y,w,h] when filling.
+#
+# Seat labels use the F-seat convention "1".."3" (hero = "1"), shared by button / me / players.
+
+name: acr-spin3max
+
+transport:
+  type: desktop
+  poll_ms: 250
+
+  # --- card recognition (committed Rust-normalized VM-skin templates) ---
+  cards:
+    ranks_dir: connectors/acr-desktop/templates/ranks
+    suits_dir: connectors/acr-desktop/templates/suits
+    slots:
+      # hero hole cards. candidate: my1 [594,550,660,620], my2 [656,548,728,620]
+      hole1: [0, 0, 10, 10]   # TODO(calibrate)
+      hole2: [0, 0, 10, 10]   # TODO(calibrate)
+      # community cards, left to right
+      board1: [0, 0, 10, 10]  # TODO(calibrate)
+      board2: [0, 0, 10, 10]  # TODO(calibrate)
+      board3: [0, 0, 10, 10]  # TODO(calibrate)
+      board4: [0, 0, 10, 10]  # TODO(calibrate)
+      board5: [0, 0, 10, 10]  # TODO(calibrate)
+
+  # --- number recognition (committed digit templates; money-safe: a bad read is null) ---
+  numbers:
+    digits_dir: connectors/acr-desktop/templates/digits
+    slots:
+      # per-seat stacks (hero = seat 1)
+      p1_stack: [0, 0, 10, 10]  # TODO(calibrate)
+      p2_stack: [0, 0, 10, 10]  # TODO(calibrate)
+      p3_stack: [0, 0, 10, 10]  # TODO(calibrate)
+      # per-seat current bets. candidate: p1_bet [603,490,643,510], p2_bet [336,320,370,339], p3_bet [849,270,889,290]
+      p1_bet: [0, 0, 10, 10]    # TODO(calibrate)
+      p2_bet: [0, 0, 10, 10]    # TODO(calibrate)
+      p3_bet: [0, 0, 10, 10]    # TODO(calibrate)
+      # pot and blinds/ante (spin: blinds from the HUD; ante often 0)
+      pot: [0, 0, 10, 10]       # TODO(calibrate)
+      sb: [0, 0, 10, 10]        # TODO(calibrate)
+      bb: [0, 0, 10, 10]        # TODO(calibrate)
+      ante: [0, 0, 10, 10]      # TODO(calibrate)
+
+  # --- semantic shaping (assembled by the state op; consumed by fields: below) ---
+  seats:
+    - { id: "1", stack: p1_stack, bet: p1_bet }   # hero
+    - { id: "2", stack: p2_stack, bet: p2_bet }
+    - { id: "3", stack: p3_stack, bet: p3_bet }
+  hole: [hole1, hole2]
+  board: [board1, board2, board3, board4, board5]
+
+  # --- LIVE-SMOKE ONLY (templates are matched against the live screen, not saved frames, so the
+  #     offline gate does not cover them; validated in Milestone 1's live smoke). These template
+  #     images are NOT yet captured — add them, then uncomment this block and the fields below.
+  # templates:
+  #   dealer:     { file: connectors/acr-desktop/templates/ui/dealer.png,     precision: 0.9 }
+  #   action_bar: { file: connectors/acr-desktop/templates/ui/action_bar.png, precision: 0.9 }
+  #   finished:   { file: connectors/acr-desktop/templates/ui/finished.png,   precision: 0.9 }
+  # button_puck: dealer
+  # seat_anchors: { "1": [0, 0], "2": [0, 0], "3": [0, 0] }   # TODO(calibrate)
+  # button_max_dist: 120
+
+# Field mapping Kestrel reads. me/players/hole/board/sb/bb/ante are offline-gated (recognition);
+# button/to_act/finished are template-derived (live-smoke only — uncomment with the templates block).
+fields:
+  me: { value: "1" }
+  players: { at: /players, items: { id: /id, stack: /stack } }
+  hole: /hole
+  board: /board
+  sb: /numbers/sb/value
+  bb: /numbers/bb/value
+  ante: /numbers/ante/value
+  # button: /button
+  # to_act: /templates/action_bar/found
+  # finished: /templates/finished/found
