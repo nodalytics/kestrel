@@ -22,6 +22,7 @@ use super::json_util::{
     value_str,
 };
 use super::opponents::{self, OpponentBook};
+use super::observe_score::PaperTrade;
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use super::store::Store;
 use crate::core::buckets::buckets_init;
@@ -352,6 +353,9 @@ struct TableState {
     total_bb: f64,
     summary: Value,
     luck: Vec<LuckHand>,
+    /// observe (paper-trading) sessions only: the running scorer and its latest snapshot
+    scorer: Option<PaperTrade>,
+    score: Value,
 }
 
 #[derive(Default)]
@@ -688,6 +692,23 @@ fn open_url(url: &str) {
     }
 }
 
+/// Feed one emitted session event to the table's paper-trading scorer (if any). On a hand close it
+/// refreshes the stored score and returns an `observe_score` event to publish; otherwise None.
+/// The event must be the ORIGINAL (unstamped) one — `on_event` overwrites `table` with the id.
+fn update_score(s: &mut TableState, e: &Value) -> Option<Value> {
+    let scorer = s.scorer.as_mut()?;
+    scorer.observe(e);
+    if e["type"] == "hand" {
+        let snap = scorer.snapshot();
+        s.score = snap.clone();
+        let mut ev = snap;
+        ev["type"] = json!("observe_score");
+        Some(ev)
+    } else {
+        None
+    }
+}
+
 fn table_json(t: &TableRun, s: &TableState) -> Value {
     let bb100 = if s.done > 0 {
         s.total_bb / s.done as f64 * 100.0
@@ -702,6 +723,9 @@ fn table_json(t: &TableRun, s: &TableState) -> Value {
     }
     if s.luck.len() >= 20 {
         j["luck"] = luck_estimate(&s.luck, 1).to_json();
+    }
+    if !s.score.is_null() {
+        j["score"] = s.score.clone();
     }
     j
 }
@@ -1515,6 +1539,9 @@ fn table_thread(
         plan.search_robust = t.solver == "search-robust";
         plan.search_exploit = t.solver == "search-exploit";
     }
+    if plan.observe {
+        lock(&t.st).scorer = Some(PaperTrade::new());
+    }
     let set_status = |s: &str| {
         lock(&t.st).status = s.to_string();
         c.hub.publish(
@@ -1532,7 +1559,7 @@ fn table_thread(
         } else {
             None
         };
-        {
+        let score_ev = {
             let mut s = lock(&t2.st);
             if let Some(lh) = lucky {
                 s.luck.push(lh);
@@ -1552,8 +1579,14 @@ fn table_thread(
                 }
             }
             s.state = ev.clone();
-        }
+            update_score(&mut s, &e)
+        };
         c2.hub.publish(ev);
+        if let Some(mut se) = score_ev {
+            se["table"] = json!(t2.id);
+            se["connector"] = json!(t2.spec.name);
+            c2.hub.publish(se);
+        }
     });
     let stop = Some(t.stop.clone());
     let r = match &engine {
@@ -2669,5 +2702,31 @@ mod tests {
         if std::env::var_os("CI").is_some() {
             assert!(!a.is_empty(), "no network address found on this runner");
         }
+    }
+
+    #[test]
+    fn score_slot_not_clobbered_by_state() {
+        let mut s = super::TableState::default();
+        s.scorer = Some(super::PaperTrade::new());
+        s.state = serde_json::json!({"type": "decision", "sentinel": 1});
+        // decision: scorer updates, no observe_score emitted, score stays null, state untouched
+        let out = super::update_score(
+            &mut s,
+            &serde_json::json!({"type": "decision", "observe": true, "hand": 1, "chose": "call",
+                                "to": 0.0, "value_bb": 1.0, "name": "H", "log": []}),
+        );
+        assert!(out.is_none());
+        assert!(s.score.is_null());
+        // hand close: an observe_score event is produced, s.score filled, and s.state is NOT clobbered
+        let out = super::update_score(
+            &mut s,
+            &serde_json::json!({"type": "hand", "hand": 1, "result_bb": 2.0,
+                                "table": {"me": "H", "actions": [["H", 0, "call"]]}}),
+        )
+        .expect("observe_score on hand close");
+        assert_eq!(out["type"], "observe_score");
+        assert_eq!(s.score["decisions"], 1);
+        assert_eq!(s.score["hands"], 1);
+        assert_eq!(s.state["sentinel"], 1, "the score must go to its own slot, not clobber state");
     }
 }
