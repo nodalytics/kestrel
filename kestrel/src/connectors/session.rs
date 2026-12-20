@@ -1637,10 +1637,18 @@ pub fn run_ninemax_session(
             vars.insert("nonce".into(), nonce.to_string());
             tr.call(act_route, vars).map_err(err)
         };
-        let mut ar = send(&pick, &mut tr, &mut vars, &mut nonce)?;
+        // observe mode: never execute the move on ANY transport. Synthesize the simulated marker
+        // instead of calling the act route, so http/ws/replay connectors are covered too (not only
+        // the desktop transport, which also suppresses it). The desktop transport still suppresses
+        // navigation ops reached elsewhere (login/start/flows).
+        let mut ar = if plan.observe {
+            json!({"simulated": true, "would": {"action": amap_word(&pick.action)}})
+        } else {
+            send(&pick, &mut tr, &mut vars, &mut nonce)?
+        };
         fallback_stage = if stream { 1 } else { 0 };
-        // observe mode: send() returned a {simulated:true} marker — nothing was executed, so there
-        // is no token to keep and no refusal to handle. Skip straight to recording the decision.
+        // nothing was executed in observe mode (the marker), so there is no token to keep and no
+        // refusal to handle — skip straight to recording the decision.
         if !is_simulated(&ar) {
             keep_token(&ar, &mut vars)?;
             let why = platform_error(&ar)?;
@@ -1705,9 +1713,9 @@ pub fn run_ninemax_session(
             // in hands.jsonl, joined on `hand`.
             append(
                 &format!("{}/observe.jsonl", plan.out_dir),
-                &json!({"type": "decision", "observe": true, "hand": hand, "street": street,
-                        "chose": chose, "options": opts, "hole": hole, "spot": adv.view,
-                        "model": plan.model}),
+                &json!({"type": "decision", "observe": true, "hand": hand, "key": acted_at.clone(),
+                        "street": street, "chose": chose, "options": opts, "hole": hole,
+                        "spot": adv.view, "model": plan.model}),
             );
         }
         if plan.store.is_some() && !adv.embedding.is_empty() {

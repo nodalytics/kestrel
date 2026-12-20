@@ -121,9 +121,11 @@ pub struct DesktopTransport {
 }
 
 /// ops that change the desktop (move the mouse, press keys). In observe mode these are suppressed.
-/// Read ops (`state`, `find`, `capture`) are not here — they never touch the table's input.
+/// FAIL-CLOSED: only the known READ ops (`state`, `find`, `capture`) are exempt; everything else —
+/// `click`, `type`, and any op added later (scroll, drag, key combos) — counts as mutating and is
+/// suppressed in observe mode by default, so a new op can never silently execute.
 fn is_mutating_op(op: &str) -> bool {
-    matches!(op, "click" | "type")
+    !matches!(op, "state" | "find" | "capture")
 }
 
 /// the result a suppressed op returns in observe mode: a marker plus what it would have done.
@@ -599,6 +601,10 @@ mod observe_tests {
         assert!(!is_mutating_op("state"));
         assert!(!is_mutating_op("find"));
         assert!(!is_mutating_op("capture"));
+        // fail-CLOSED: an unknown / future op (e.g. scroll, drag) must be treated as mutating,
+        // so it is suppressed in observe mode by default rather than silently executed.
+        assert!(is_mutating_op("scroll"));
+        assert!(is_mutating_op("drag"));
     }
 
     #[test]
