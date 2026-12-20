@@ -1072,10 +1072,10 @@ impl Transport for PatientTransport {
     }
 }
 
-pub fn make_transport(spec: &ConnectorSpec) -> Result<Box<dyn Transport>, String> {
+pub fn make_transport(spec: &ConnectorSpec, observe: bool) -> Result<Box<dyn Transport>, String> {
     let tr = super::json_util::at(&spec.raw, "transport")?;
     if value_str(tr, "type", "")? == "desktop" {
-        return super::desktop::DesktopTransport::new(spec)
+        return super::desktop::DesktopTransport::new(spec, observe)
             .map(|t| Box::new(t) as Box<dyn Transport>);
     }
     if contains(tr, "base_url") {
