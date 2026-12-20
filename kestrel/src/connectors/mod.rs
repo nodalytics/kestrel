@@ -10,6 +10,7 @@ pub mod gateway;
 pub mod gossip;
 pub mod http;
 pub use crate::core::json_util;
+pub mod observe_score;
 pub mod opponents;
 pub mod profile;
 pub mod server;
