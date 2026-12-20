@@ -8,6 +8,7 @@
 //!   - Kestrel's own EV estimate (value_bb; the model grading itself),
 //!   - realized result on fully-concordant hands only,
 //!   - solver/blueprint delta (re-solve rate, population EV diff, and per-spot policy/EV deltas).
+//!
 //! A spot whose actual action can't be recovered is counted `unknown`, never as agreement.
 
 use serde_json::{json, Value};
@@ -26,7 +27,13 @@ enum Kind {
 }
 
 fn parse_kind(s: &str) -> Kind {
-    match s.trim().to_ascii_lowercase().split_whitespace().next().unwrap_or("") {
+    match s
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+    {
         "fold" | "f" => Kind::Fold,
         "check" | "x" | "k" => Kind::Check,
         "call" | "c" => Kind::Call,
@@ -37,7 +44,9 @@ fn parse_kind(s: &str) -> Kind {
 
 /// the trailing number of an action string ("raise 11" -> 11.0, "fold" -> None)
 fn trailing_num(s: &str) -> Option<f64> {
-    s.split_whitespace().last().and_then(|w| w.parse::<f64>().ok())
+    s.split_whitespace()
+        .last()
+        .and_then(|w| w.parse::<f64>().ok())
 }
 
 #[derive(Default)]
@@ -142,7 +151,10 @@ impl PaperTrade {
         }
 
         // actual hero action kinds, complete, in order: table.actions where player == table.me
-        let me = ev.pointer("/table/me").and_then(Value::as_str).unwrap_or("");
+        let me = ev
+            .pointer("/table/me")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let actual_kinds: Vec<Kind> = ev
             .pointer("/table/actions")
             .and_then(Value::as_array)
@@ -159,7 +171,11 @@ impl PaperTrade {
             .log
             .iter()
             .filter(|e| e.get("name").and_then(Value::as_str) == Some(h.hero.as_str()))
-            .map(|e| e.get("action").and_then(Value::as_str).and_then(trailing_num))
+            .map(|e| {
+                e.get("action")
+                    .and_then(Value::as_str)
+                    .and_then(trailing_num)
+            })
             .collect();
 
         let mut concordant = true;
@@ -220,12 +236,14 @@ impl PaperTrade {
         let self_ev_mean = (self.decisions > 0).then(|| self.self_ev_sum / self.decisions as f64);
         let bb_per_100 = (self.concordant_hands > 0)
             .then(|| self.realized_bb / self.concordant_hands as f64 * 100.0);
-        let resolved_rate = (self.decisions > 0).then(|| self.searched as f64 / self.decisions as f64);
+        let resolved_rate =
+            (self.decisions > 0).then(|| self.searched as f64 / self.decisions as f64);
         let population_ev_bb = (self.searched > 0 && self.unsearched > 0).then(|| {
             self.searched_ev_sum / self.searched as f64
                 - self.unsearched_ev_sum / self.unsearched as f64
         });
-        let per_spot_mean_bb = (self.per_spot_n > 0).then(|| self.ev_delta_sum / self.per_spot_n as f64);
+        let per_spot_mean_bb =
+            (self.per_spot_n > 0).then(|| self.ev_delta_sum / self.per_spot_n as f64);
         let per_spot_policy_shift =
             (self.per_spot_n > 0).then(|| self.policy_shift_sum / self.per_spot_n as f64);
         json!({
@@ -258,7 +276,10 @@ mod tests {
     }
 
     fn log(entries: &[&str]) -> Value {
-        json!(entries.iter().map(|a| json!({"name": "H", "action": a})).collect::<Vec<_>>())
+        json!(entries
+            .iter()
+            .map(|a| json!({"name": "H", "action": a}))
+            .collect::<Vec<_>>())
     }
 
     #[test]
@@ -268,11 +289,19 @@ mod tests {
         pt.observe(&dec(1, "raise", 10.0, 0.0, log(&[])));
         pt.observe(&dec(1, "call", 0.0, 0.0, log(&["raise 11"])));
         pt.observe(&dec(1, "raise", 5.0, 0.0, log(&["raise 11", "call 2"])));
-        pt.observe(&hand_ev(1, json!([["H", 0, "raise"], ["H", 1, "call"], ["H", 2, "raise"]]), 5.0));
+        pt.observe(&hand_ev(
+            1,
+            json!([["H", 0, "raise"], ["H", 1, "call"], ["H", 2, "raise"]]),
+            5.0,
+        ));
         // H2: raise 10 -> actual raise 20 (outside 20%) disagree; last fold -> fold agree
         pt.observe(&dec(2, "raise", 10.0, 0.0, log(&[])));
         pt.observe(&dec(2, "fold", 0.0, 0.0, log(&["raise 20"])));
-        pt.observe(&hand_ev(2, json!([["H", 0, "raise"], ["H", 1, "fold"]]), -3.0));
+        pt.observe(&hand_ev(
+            2,
+            json!([["H", 0, "raise"], ["H", 1, "fold"]]),
+            -3.0,
+        ));
         // H3: advised call -> actual fold: kind disagree
         pt.observe(&dec(3, "call", 0.0, 0.0, log(&[])));
         pt.observe(&hand_ev(3, json!([["H", 0, "fold"]]), -1.0));
@@ -282,7 +311,10 @@ mod tests {
         pt.observe(&hand_ev(4, json!([["H", 0, "raise"]]), 0.0));
 
         let s = pt.snapshot();
-        assert_eq!(s["agreement"]["agree"], 5, "H1:3 H2:1(fold) H3:0 H4:1(raise type_only)");
+        assert_eq!(
+            s["agreement"]["agree"], 5,
+            "H1:3 H2:1(fold) H3:0 H4:1(raise type_only)"
+        );
         assert_eq!(s["agreement"]["disagree"], 2, "H2 size + H3 kind");
         assert_eq!(s["agreement"]["type_only"], 2, "H1 last raise + H4 raise");
         assert_eq!(s["agreement"]["unknown"], 1, "H4 second decision");
@@ -294,12 +326,17 @@ mod tests {
         // the REAL shapes: a decision carries a STRING platform hand id (id_of), the hand-close
         // carries an integer sequential count. Pairing must still work across that mismatch.
         let mut pt = PaperTrade::new();
-        pt.observe(&json!({"type": "decision", "observe": true, "hand": "H7", "chose": "call",
-                           "to": 0.0, "value_bb": 1.0, "name": "H", "log": []}));
+        pt.observe(
+            &json!({"type": "decision", "observe": true, "hand": "H7", "chose": "call",
+                           "to": 0.0, "value_bb": 1.0, "name": "H", "log": []}),
+        );
         pt.observe(&json!({"type": "hand", "hand": 1, "result_bb": 4.0,
                            "table": {"me": "H", "actions": [["H", 0, "call"]]}}));
         let s = pt.snapshot();
-        assert_eq!(s["agreement"]["agree"], 1, "a call advised and a call played must agree");
+        assert_eq!(
+            s["agreement"]["agree"], 1,
+            "a call advised and a call played must agree"
+        );
         assert_eq!(s["realized"]["concordant_hands"], 1);
         assert_eq!(s["realized"]["bb"], 4.0);
     }
@@ -339,8 +376,14 @@ mod tests {
         pt.observe(&dec(2, "raise", 10.0, 0.0, log(&[])));
         pt.observe(&hand_ev(2, json!([["H", 0, "raise"]]), 5.0));
         let s = pt.snapshot();
-        assert_eq!(s["realized"]["concordant_hands"], 2, "both lines matched (one via type-only)");
-        assert_eq!(s["realized"]["exact_hands"], 1, "only the call was fully size-verified");
+        assert_eq!(
+            s["realized"]["concordant_hands"], 2,
+            "both lines matched (one via type-only)"
+        );
+        assert_eq!(
+            s["realized"]["exact_hands"], 1,
+            "only the call was fully size-verified"
+        );
         assert_eq!(s["agreement"]["type_only"], 1);
     }
 
@@ -351,8 +394,10 @@ mod tests {
         pt.observe(&json!({"type": "decision", "observe": true, "hand": 1, "chose": "call", "to": 0.0,
                            "value_bb": 2.0, "name": "H", "log": [], "searched": true,
                            "resolve_policy_shift": 0.4, "resolve_top_changed": true, "resolve_ev_delta_bb": 1.5}));
-        pt.observe(&json!({"type": "decision", "observe": true, "hand": 1, "chose": "call", "to": 0.0,
-                           "value_bb": 0.5, "name": "H", "log": [], "searched": false}));
+        pt.observe(
+            &json!({"type": "decision", "observe": true, "hand": 1, "chose": "call", "to": 0.0,
+                           "value_bb": 0.5, "name": "H", "log": [], "searched": false}),
+        );
         let s = pt.snapshot();
         assert_eq!(s["solver_delta"]["resolved_rate"], 0.5);
         assert_eq!(s["solver_delta"]["population_ev_bb"], 1.5); // mean searched 2.0 - mean unsearched 0.5
