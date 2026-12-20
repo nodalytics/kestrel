@@ -12,7 +12,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits. Item 
 | 4 | Adapting to opponents, safely | to do |
 | 5 | A finer game for the blueprint: potential-aware buckets on true earth-mover's distance, and a richer bet menu | to do |
 | 6 | Full AIVAT for every gate | waits |
-| 7 | Speed: the 9-max search, the river buckets, the network's multiply | 1–3 done 2026-12-20 (a search 4.6× faster, the same bits); 4–6 to do |
+| 7 | Speed: the 9-max search, the river buckets, the network's multiply | 1–3 done 2026-12-20 (a search 4.6× faster, the same bits); 4–7 to do |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
 ## 1. Re-solving before the river
@@ -186,7 +186,7 @@ Pieces, one core:
 on the AVX path, as most laptops would run), and a 2,048-row batch from 533 ms to 23 ms. Every path (AVX-512, AVX,
 SSE; `KESTREL_SIMD=avx` or `sse` forces one) gives the network's outputs bit for bit as before on nm51 and nm17, a
 seeded 30-deal search match gives every deal's result unchanged, and `tests/search.rs` checks the river lookup
-against `bucket_of`. Apple Silicon keeps the portable multiply: a NEON kernel would be the next step there.
+against `bucket_of`. Apple Silicon keeps the portable multiply until step 7.
 
 What to do, largest gain first. Each keeps the search's results bit for bit unless it says otherwise, checked by a
 fingerprint of the outputs before and after (as `field_icm` was, PR #48):
@@ -213,6 +213,12 @@ fingerprint of the outputs before and after (as `field_icm` was, PR #48):
    decision; 1.6 ms is not felt at a table.
 6. **Not measured yet:** the heads-up river re-solve in Rust (0.31 s a decision on the C++ build; its vectors are not
    on the lab), and the time from a connector's message to Kestrel's answer.
+
+7. **A NEON kernel for Apple Silicon (and other ARM).** Macs on Apple Silicon get steps 2 and 3 but still multiply
+   with the portable scalar tile. NEON's registers are four lanes wide, exactly the tile's lane, so a kernel that
+   multiplies then adds (`vmulq_f32` then `vaddq_f32`, not the fused `vfmaq_f32`) keeps every lane's sum, bit for
+   bit, with several (output, row) pairs in flight across its 32 registers. Checked as steps 1–3 were, on an ARM
+   machine (the macOS CI runner builds and tests on arm64; the timing needs a Mac or an ARM server).
 
 The test for each: the fingerprint (bit for bit) or the self-test (item 1 with FMA), the full suite, and the search
 timed on the same spots before and after.
