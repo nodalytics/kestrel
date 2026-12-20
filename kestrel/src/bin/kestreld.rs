@@ -738,6 +738,19 @@ fn outcome_json(o: &kestrel::connectors::grind::director::Outcome) -> String {
     }
 }
 
+/// one `LiveOutcome` as a JSON line for `grind --live`.
+fn live_outcome_json(o: &kestrel::connectors::grind::director::LiveOutcome) -> String {
+    use kestrel::connectors::grind::director::LiveOutcome::*;
+    match o {
+        Entered { name, buyin, net } => {
+            serde_json::json!({"outcome": "entered", "name": name, "buyin": buyin, "net": net})
+                .to_string()
+        }
+        Idle => serde_json::json!({"outcome": "idle"}).to_string(),
+        Halted { reason } => serde_json::json!({"outcome": "halted", "reason": reason}).to_string(),
+    }
+}
+
 /// kestreld check CONNECTOR, and kestreld play CONNECTOR ...: a session against a platform
 fn connector_command(args: &[String]) -> Result<i32, String> {
     if args.len() < 3 {
@@ -763,14 +776,22 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             use kestrel::connectors::connector::make_transport_mode;
             use kestrel::connectors::desktop::RunMode;
             use kestrel::connectors::grind::cli::parse_grind_args;
-            use kestrel::connectors::grind::director::{run_dry, Breaker, DirectorCfg, Outcome};
+            use kestrel::connectors::grind::director::{
+                run_dry, run_live, Breaker, DirectorCfg, LiveOutcome, Outcome,
+            };
             use kestrel::connectors::grind::ledger::GameLedger;
             use kestrel::connectors::grind::scan::LobbyCfg;
             use kestrel::core::game_select::bankroll::{Balance, BankrollPolicy};
+            use kestrel::core::game_select::candidate::GameCandidate;
 
             let ga = parse_grind_args(&args[1..])?;
-            // dry-run transport: reads + scroll-to-scan only; every commit op is suppressed.
-            let mut transport = make_transport_mode(&spec, RunMode::DryRun)?;
+            // dry-run reads + scroll-to-scan only (commits suppressed); live drives real input.
+            let mode = if ga.live {
+                RunMode::Live
+            } else {
+                RunMode::DryRun
+            };
+            let mut transport = make_transport_mode(&spec, mode)?;
             let db_path = ga
                 .db
                 .clone()
@@ -799,6 +820,32 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             let read_balance = |t: &mut dyn kestrel::connectors::connector::Transport| -> Balance {
                 read_balance_via_state(t)
             };
+            if ga.live {
+                // Phase 1b-i wires the live DISPATCH; the play itself (run_ninemax_session +
+                // buy-in/leave routes) lands in 1b-ii, where the live table and routes are defined.
+                // Until then a picked entry logs its intent (trace) and the loop Halts BEFORE any
+                // buy-in — fail-safe: never spends on a live table from the loop yet.
+                let play_entry =
+                    |_t: &mut dyn kestrel::connectors::connector::Transport,
+                     c: &GameCandidate|
+                     -> Result<(), String> {
+                        Err(format!(
+                            "live play for '{}' lands in Phase 1b-ii (run_ninemax_session + \
+                             buy-in/leave routes); the loop, ledger and money-safety guards are ready",
+                            c.name
+                        ))
+                    };
+                let outcomes = run_live(&mut *transport, &cfg, &ledger, play_entry, read_balance, &clock)?;
+                let mut halted = false;
+                for o in &outcomes {
+                    println!("{}", live_outcome_json(o));
+                    if matches!(o, LiveOutcome::Halted { .. }) {
+                        halted = true;
+                    }
+                }
+                let _ = std::io::stdout().flush();
+                return Ok(if halted { 1 } else { 0 });
+            }
             let outcomes = run_dry(&mut *transport, &cfg, &ledger, read_balance, &clock)?;
             let mut halted = false;
             for o in &outcomes {
