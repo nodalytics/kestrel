@@ -48,8 +48,12 @@ pub fn run_dry<F: FnMut(&mut dyn Transport) -> Balance>(
     let start = now_secs();
     let mut outcomes = Vec::new();
     for _cycle in 0..cfg.breaker.max_cycles {
-        // time circuit breaker
+        // time circuit breaker: surface the trip (a silent break would be indistinguishable
+        // from a clean finish — exit 0, no reason — and a cut-short session must be visible).
         if now_secs().saturating_sub(start) >= cfg.breaker.max_session_secs {
+            outcomes.push(Outcome::Halted {
+                reason: format!("session time cap {}s reached", cfg.breaker.max_session_secs),
+            });
             break;
         }
         let bal = read_balance(&mut *t);
@@ -200,6 +204,44 @@ mod tests {
         assert_eq!(out, vec![Outcome::Idle]);
         assert_eq!(t.commits, 0);
         assert_eq!(t.lists, 1); // one scan pass this cycle
+    }
+
+    #[test]
+    fn time_breaker_halts_with_surfaced_reason() {
+        let edge = profitable_spin();
+        let mut t = FakeTable::with(json!({"rows":[{"name":"spin-5","buyin":5.0,"field":3}]}));
+        let st = temp_store("time");
+        let ledger = GameLedger { store: &st };
+        // clock reads 0 for `start` and cycle-0's top check, then jumps past the cap.
+        let ticks = std::cell::Cell::new(0u64);
+        let clock = || {
+            let n = ticks.get();
+            ticks.set(n + 1);
+            if n < 2 {
+                0
+            } else {
+                10_000
+            }
+        };
+        let cfg = DirectorCfg {
+            lobby: LobbyCfg { rows_per_page: 1, max_pages: 1, action_budget: 10 },
+            policy: BankrollPolicy::default(),
+            breaker: Breaker { max_cycles: 5, max_session_secs: 3600 },
+            edge: &edge,
+        };
+        let out = run_dry(
+            &mut t,
+            &cfg,
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Known(1000.0),
+            &clock,
+        )
+        .unwrap();
+        // the time trip must surface a Halted reason (not a silent, exit-0 clean finish).
+        assert!(
+            matches!(out.last(), Some(Outcome::Halted { reason }) if reason.contains("time")),
+            "time-breaker trip should surface a Halted reason, got {out:?}"
+        );
     }
 
     #[test]
