@@ -169,6 +169,10 @@ fn a_gossip_hand_reads_into_ranges() {
         );
     }
     assert!(ranges_json(m, &hand, "0.3").is_err());
+    let long: Vec<Value> = (0..201)
+        .map(|_| json!({"player": "a", "street": 0, "kind": "call"}))
+        .collect();
+    assert!(ranges_json(m, &json!({"players": ["a", "b"], "actions": long}), "0.2").is_err());
     assert!(ranges_json(
         m,
         &json!({"players": ["a"], "actions": [{"player": "z", "street": 0, "kind": "bet"}]}),

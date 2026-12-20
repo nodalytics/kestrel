@@ -25,6 +25,8 @@ const SUITS: &[u8] = b"cdhs";
 pub const STREETS: [&str; 4] = ["preflop", "flop", "turn", "river"];
 /// the levels the thresholds were calibrated for: 1 - alpha is the coverage
 pub const ALPHAS: [&str; 2] = ["0.1", "0.2"];
+/// the most actions a hand may have to be read
+pub const MAX_ACTIONS: usize = 200;
 
 struct Tree {
     feature: Vec<usize>,
@@ -333,7 +335,17 @@ pub fn read_hand(
     let mut out = vec![];
     let (mut street, mut bets, mut before) = (0usize, 0.0, 0.0);
     let mut folded = vec![false; players];
-    let last_of = |p: usize| acts.iter().rposition(|a| a.player == p);
+    // each action's player: is it their last action, and is their next one on a later street (one pass, backwards)
+    let mut street_end = vec![false; acts.len()];
+    let mut is_last = vec![false; acts.len()];
+    let mut next_street: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, a) in acts.iter().enumerate().rev() {
+        match next_street.get(&a.player) {
+            None => (is_last[i], street_end[i]) = (true, true),
+            Some(&s) => street_end[i] = s != a.street,
+        }
+        next_street.insert(a.player, a.street);
+    }
     for (i, a) in acts.iter().enumerate() {
         if a.street != street {
             street = a.street;
@@ -368,13 +380,8 @@ pub fn read_hand(
                 lp[k] += p;
             }
             *count.entry(a.player).or_default() += 1;
-            let last = last_of(a.player) == Some(i);
-            let street_end = last
-                || acts[i + 1..]
-                    .iter()
-                    .find(|b| b.player == a.player)
-                    .is_some_and(|b| b.street != a.street);
-            if street_end {
+            let last = is_last[i];
+            if street_end[i] {
                 let ks: Vec<usize> = (0..all.len()).filter(|&k| avail(k)).collect();
                 let mx = ks.iter().map(|&k| lp[k]).fold(f64::NEG_INFINITY, f64::max);
                 let w: Vec<f64> = ks.iter().map(|&k| (lp[k] - mx).exp()).collect();
@@ -415,8 +422,13 @@ pub fn ranges_json(m: &Model, hand: &Value, alpha: &str) -> Result<Value, String
         return Err("players: one to ten".into());
     }
     let seat = |p: &str| players.iter().position(|x| x == p);
+    let list = hand["actions"].as_array().map_or(&[][..], Vec::as_slice);
+    // each action reweights 1,326 combinations through the model: a hand has well under 100 of them
+    if list.len() > MAX_ACTIONS {
+        return Err(format!("actions: at most {MAX_ACTIONS}"));
+    }
     let mut acts = vec![];
-    for a in hand["actions"].as_array().into_iter().flatten() {
+    for a in list {
         let (Some(p), Some(st), Some(k)) = (
             a["player"].as_str().and_then(seat),
             a["street"].as_u64().filter(|&s| s < 4),
