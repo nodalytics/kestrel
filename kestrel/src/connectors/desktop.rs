@@ -96,6 +96,8 @@ pub struct DesktopTransport {
     /// optional card recognizer (rank + suit) and the named card slots it reads
     card_recognizer: Option<CardRecognizer>,
     card_slots: Vec<(String, RegionInfo)>,
+    /// private, owner-only directory for transient screen captures (0700, auto-removed)
+    capture_dir: tempfile::TempDir,
 }
 
 impl DesktopTransport {
@@ -270,6 +272,12 @@ impl DesktopTransport {
             }
         }
 
+        // private owner-only (0700) dir for transient captures; removed when the transport drops
+        let capture_dir = tempfile::Builder::new()
+            .prefix("kestrel-desktop-")
+            .tempdir()
+            .map_err(|e| format!("{}: cannot create capture dir: {e}", spec.name))?;
+
         Ok(DesktopTransport {
             gui: SendGui(raw_gui),
             templates,
@@ -277,13 +285,15 @@ impl DesktopTransport {
             actions,
             card_recognizer,
             card_slots,
+            capture_dir,
         })
     }
 
-    /// capture the whole screen and return it as a grayscale frame.
+    /// capture the whole screen and return it as a grayscale frame. The screenshot (which can
+    /// hold sensitive table/account content) is written into a private owner-only temp dir under
+    /// a non-predictable path and deleted immediately after it is read.
     fn capture_gray(&mut self) -> Result<GrayImage, String> {
-        let mut path = std::env::temp_dir();
-        path.push("kestrel_desktop_capture.png");
+        let path = self.capture_dir.path().join("capture.png");
         let path_str = path.to_string_lossy().to_string();
         self.gui
             .0
@@ -291,6 +301,7 @@ impl DesktopTransport {
             .map_err(|e| format!("screen capture failed: {e}"))?;
         let img = image::open(&path)
             .map_err(|e| format!("cannot load capture {}: {e}", path.display()))?;
+        let _ = std::fs::remove_file(&path); // best-effort: don't leave the frame on disk
         Ok(img.to_luma8())
     }
 
