@@ -27,7 +27,9 @@ use crate::core::headsup::{HUBlueprint, HUOption};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
-use crate::core::ninemax_spot::{ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta};
+use crate::core::ninemax_spot::{
+    ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta,
+};
 use crate::core::play_rules::{open_bet_rate, postflop_aggression, shove_rate};
 use crate::core::random::{discrete, Mt64};
 
@@ -405,7 +407,10 @@ fn get<'a>(j: &'a Value, k: &str) -> &'a Value {
 /// true for the `{simulated:true,…}` marker the desktop transport returns in observe mode instead
 /// of performing a mutating op — the driver uses it to skip the execute-result handling.
 fn is_simulated(result: &Value) -> bool {
-    result.get("simulated").and_then(Value::as_bool).unwrap_or(false)
+    result
+        .get("simulated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn append(path: &str, line: &Value) {
@@ -1829,7 +1834,10 @@ mod observe_tests {
     #[test]
     fn session_plan_defaults_observe_false() {
         let plan = SessionPlan::default();
-        assert!(!plan.observe, "observe must default to false (no accidental dry-run)");
+        assert!(
+            !plan.observe,
+            "observe must default to false (no accidental dry-run)"
+        );
     }
 
     #[test]
@@ -1859,7 +1867,11 @@ mod observe_tests {
         assert!(ev.get("resolve_ev_delta_bb").is_none());
 
         // observing + re-solved: the per-spot delta fields appear
-        let d = ResolveDelta { policy_shift: 0.4, top_changed: true, ev_delta_bb: 1.5 };
+        let d = ResolveDelta {
+            policy_shift: 0.4,
+            top_changed: true,
+            ev_delta_bb: 1.5,
+        };
         let mut ev = json!({"type": "decision"});
         tag_observe_decision(&mut ev, true, "4/3", true, Some(&d));
         assert_eq!(ev["searched"], json!(true));

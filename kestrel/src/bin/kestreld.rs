@@ -825,17 +825,23 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 // buy-in/leave routes) lands in 1b-ii, where the live table and routes are defined.
                 // Until then a picked entry logs its intent (trace) and the loop Halts BEFORE any
                 // buy-in — fail-safe: never spends on a live table from the loop yet.
-                let play_entry =
-                    |_t: &mut dyn kestrel::connectors::connector::Transport,
-                     c: &GameCandidate|
-                     -> Result<(), String> {
-                        Err(format!(
+                let play_entry = |_t: &mut dyn kestrel::connectors::connector::Transport,
+                                  c: &GameCandidate|
+                 -> Result<(), String> {
+                    Err(format!(
                             "live play for '{}' lands in Phase 1b-ii (run_ninemax_session + \
                              buy-in/leave routes); the loop, ledger and money-safety guards are ready",
                             c.name
                         ))
-                    };
-                let outcomes = run_live(&mut *transport, &cfg, &ledger, play_entry, read_balance, &clock)?;
+                };
+                let outcomes = run_live(
+                    &mut *transport,
+                    &cfg,
+                    &ledger,
+                    play_entry,
+                    read_balance,
+                    &clock,
+                )?;
                 let mut halted = false;
                 for o in &outcomes {
                     println!("{}", live_outcome_json(o));

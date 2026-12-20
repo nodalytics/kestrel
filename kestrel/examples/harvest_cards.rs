@@ -37,22 +37,134 @@ const CB4: Slot = (660, 322, 78, 118);
 
 // (frame, frame-tag, slot-name, rect, rank, suit)
 const ENTRIES: &[(&str, &str, &str, Slot, &str, &str)] = &[
-    ("6max_flop_8c9h3h_1280x800.png", "f1", "board1", BOARD1, "8", "clubs"),
-    ("6max_flop_8c9h3h_1280x800.png", "f1", "board2", BOARD2, "9", "hearts"),
-    ("6max_flop_8c9h3h_1280x800.png", "f1", "board3", BOARD3, "3", "hearts"),
-    ("6max_flop_Tc8d8s_1280x800.png", "f2", "board1", BOARD1, "10", "clubs"),
-    ("6max_flop_Tc8d8s_1280x800.png", "f2", "board2", BOARD2, "8", "diamonds"),
-    ("6max_flop_Tc8d8s_1280x800.png", "f2", "board3", BOARD3, "8", "spades"),
-    ("6max_flop_1280x800.png", "f3", "board1", BOARD1, "J", "clubs"),
-    ("6max_flop_1280x800.png", "f3", "board2", BOARD2, "A", "spades"),
-    ("6max_flop_1280x800.png", "f3", "board3", BOARD3, "4", "spades"),
-    ("6max_turn_6seats_1280x800.png", "f4", "board1", BOARD1, "2", "clubs"),
-    ("6max_turn_6seats_1280x800.png", "f4", "board2", BOARD2, "K", "diamonds"),
-    ("6max_turn_6seats_1280x800.png", "f4", "board3", BOARD3, "A", "clubs"),
-    ("6max_turn_6seats_1280x800.png", "f4", "board4", BOARD4, "K", "clubs"),
-    ("maximized_flop_board_1280x800.png", "f5", "board1", BOARD1, "3", "hearts"),
-    ("maximized_flop_board_1280x800.png", "f5", "board2", BOARD2, "K", "clubs"),
-    ("maximized_flop_board_1280x800.png", "f5", "board3", BOARD3, "Q", "clubs"),
+    (
+        "6max_flop_8c9h3h_1280x800.png",
+        "f1",
+        "board1",
+        BOARD1,
+        "8",
+        "clubs",
+    ),
+    (
+        "6max_flop_8c9h3h_1280x800.png",
+        "f1",
+        "board2",
+        BOARD2,
+        "9",
+        "hearts",
+    ),
+    (
+        "6max_flop_8c9h3h_1280x800.png",
+        "f1",
+        "board3",
+        BOARD3,
+        "3",
+        "hearts",
+    ),
+    (
+        "6max_flop_Tc8d8s_1280x800.png",
+        "f2",
+        "board1",
+        BOARD1,
+        "10",
+        "clubs",
+    ),
+    (
+        "6max_flop_Tc8d8s_1280x800.png",
+        "f2",
+        "board2",
+        BOARD2,
+        "8",
+        "diamonds",
+    ),
+    (
+        "6max_flop_Tc8d8s_1280x800.png",
+        "f2",
+        "board3",
+        BOARD3,
+        "8",
+        "spades",
+    ),
+    (
+        "6max_flop_1280x800.png",
+        "f3",
+        "board1",
+        BOARD1,
+        "J",
+        "clubs",
+    ),
+    (
+        "6max_flop_1280x800.png",
+        "f3",
+        "board2",
+        BOARD2,
+        "A",
+        "spades",
+    ),
+    (
+        "6max_flop_1280x800.png",
+        "f3",
+        "board3",
+        BOARD3,
+        "4",
+        "spades",
+    ),
+    (
+        "6max_turn_6seats_1280x800.png",
+        "f4",
+        "board1",
+        BOARD1,
+        "2",
+        "clubs",
+    ),
+    (
+        "6max_turn_6seats_1280x800.png",
+        "f4",
+        "board2",
+        BOARD2,
+        "K",
+        "diamonds",
+    ),
+    (
+        "6max_turn_6seats_1280x800.png",
+        "f4",
+        "board3",
+        BOARD3,
+        "A",
+        "clubs",
+    ),
+    (
+        "6max_turn_6seats_1280x800.png",
+        "f4",
+        "board4",
+        BOARD4,
+        "K",
+        "clubs",
+    ),
+    (
+        "maximized_flop_board_1280x800.png",
+        "f5",
+        "board1",
+        BOARD1,
+        "3",
+        "hearts",
+    ),
+    (
+        "maximized_flop_board_1280x800.png",
+        "f5",
+        "board2",
+        BOARD2,
+        "K",
+        "clubs",
+    ),
+    (
+        "maximized_flop_board_1280x800.png",
+        "f5",
+        "board3",
+        BOARD3,
+        "Q",
+        "clubs",
+    ),
     ("ov_hero.png", "f6", "my1", MY1, "4", "hearts"),
     ("ov_hero.png", "f6", "my2", MY2, "A", "diamonds"),
     // Calhan 9-max observe frames (big cards) — fill the 5/6/7 gap only. The other
@@ -97,7 +209,8 @@ fn main() {
         };
         match harvest_rank(&card) {
             Some(g) => {
-                g.save(out.join("ranks").join(format!("{rank}_{tag}_{slot}.png"))).unwrap();
+                g.save(out.join("ranks").join(format!("{rank}_{tag}_{slot}.png")))
+                    .unwrap();
                 ranks.push((rank.to_string(), tag.to_string(), g));
             }
             None => eprintln!("rank harvest FAILED: {frame} {slot} {rank}"),
@@ -106,7 +219,8 @@ fn main() {
         if !suit.is_empty() {
             match harvest_suit(&card) {
                 Some(s) => {
-                    s.save(out.join("suits").join(format!("{suit}_{tag}_{slot}.png"))).unwrap();
+                    s.save(out.join("suits").join(format!("{suit}_{tag}_{slot}.png")))
+                        .unwrap();
                     suits.push((suit.to_string(), tag.to_string(), s));
                 }
                 None => eprintln!("suit harvest FAILED: {frame} {slot} {suit}"),
@@ -116,7 +230,12 @@ fn main() {
 
     let rank_set: BTreeSet<&str> = ranks.iter().map(|r| r.0.as_str()).collect();
     let suit_set: BTreeSet<&str> = suits.iter().map(|s| s.0.as_str()).collect();
-    println!("harvested {} rank glyphs, {} suit glyphs -> {}", ranks.len(), suits.len(), out.display());
+    println!(
+        "harvested {} rank glyphs, {} suit glyphs -> {}",
+        ranks.len(),
+        suits.len(),
+        out.display()
+    );
     println!("rank coverage ({}/13): {:?}", rank_set.len(), rank_set);
     println!("suit coverage ({}/4):  {:?}", suit_set.len(), suit_set);
 
@@ -129,13 +248,26 @@ fn main() {
             Some(c) => c,
             None => continue,
         };
-        let r: Vec<(String, GrayImage)> =
-            ranks.iter().filter(|t| &t.1 != tag).map(|t| (t.0.clone(), t.2.clone())).collect();
-        let s: Vec<(String, GrayImage)> =
-            suits.iter().filter(|t| &t.1 != tag).map(|t| (t.0.clone(), t.2.clone())).collect();
+        let r: Vec<(String, GrayImage)> = ranks
+            .iter()
+            .filter(|t| &t.1 != tag)
+            .map(|t| (t.0.clone(), t.2.clone()))
+            .collect();
+        let s: Vec<(String, GrayImage)> = suits
+            .iter()
+            .filter(|t| &t.1 != tag)
+            .map(|t| (t.0.clone(), t.2.clone()))
+            .collect();
         let have_rank = r.iter().any(|t| &t.0 == rank);
         let have_suit = s.iter().any(|t| &t.0 == suit);
-        let rec = CardRecognizer::from_templates(r, s, CardConfig { rank_floor: 0.80, ..Default::default() });
+        let rec = CardRecognizer::from_templates(
+            r,
+            s,
+            CardConfig {
+                rank_floor: 0.80,
+                ..Default::default()
+            },
+        );
         let res = rec.recognize(&card);
         if have_rank {
             rtot += 1;
@@ -157,8 +289,7 @@ fn main() {
         let st = if suit.is_empty() { "-" } else { &suit[..1] };
         println!(
             "  {tag} {slot:<6} truth={rank:>2}{st}  ->  rank={:?} suit={:?}{rflag}",
-            res.rank,
-            res.suit
+            res.rank, res.suit
         );
     }
     println!("\nRANK cross-frame: {rok}/{rtot} correct, {rwrong} WRONG");

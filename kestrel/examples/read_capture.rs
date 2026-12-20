@@ -44,16 +44,26 @@ fn main() {
         .and_then(serde_json::Value::as_str)
         .unwrap_or("spec")
         .to_string();
-    let fields = raw.get("fields").cloned().unwrap_or(serde_json::Value::Null);
-    let spec = ConnectorSpec { name, raw, ..Default::default() };
+    let fields = raw
+        .get("fields")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let spec = ConnectorSpec {
+        name,
+        raw,
+        ..Default::default()
+    };
     // observe mode: reads only, never a commit on the live client
-    let mut t = DesktopTransport::new(&spec, true).unwrap_or_else(|e| fail(format!("transport: {e}")));
+    let mut t =
+        DesktopTransport::new(&spec, true).unwrap_or_else(|e| fail(format!("transport: {e}")));
 
     let out = Path::new(&args[2]);
     std::fs::create_dir_all(out).unwrap_or_else(|e| fail(format!("out-dir: {e}")));
 
     for i in 0..count {
-        let frame = t.capture_frame().unwrap_or_else(|e| fail(format!("capture: {e}")));
+        let frame = t
+            .capture_frame()
+            .unwrap_or_else(|e| fail(format!("capture: {e}")));
         let doc = t.reader().read_from(&frame);
         let base = out.join(format!("frame_{i:03}"));
         frame

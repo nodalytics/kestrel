@@ -34,14 +34,20 @@ fn main() {
     // YAML directly — the gate only needs transport + fields.
     let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| fail(format!("spec: {e}")));
     let raw = from_yaml(&text).unwrap_or_else(|e| fail(format!("spec: {e}")));
-    let name = raw.get("name").and_then(serde_json::Value::as_str).unwrap_or("spec");
+    let name = raw
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("spec");
     let tr = raw
         .get("transport")
         .and_then(|t| t.as_object())
         .unwrap_or_else(|| fail(format!("{name}: no transport object")));
     let reader =
         StateReader::from_transport(tr, name).unwrap_or_else(|e| fail(format!("reader: {e}")));
-    let fields = raw.get("fields").cloned().unwrap_or(serde_json::Value::Null);
+    let fields = raw
+        .get("fields")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
 
     let dir = Path::new(&args[2]);
     let mut pngs: Vec<_> = std::fs::read_dir(dir)

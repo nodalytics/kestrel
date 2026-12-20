@@ -802,7 +802,11 @@ mod resolve_delta_tests {
     #[test]
     fn resolve_delta_math() {
         // top action moves 0->1; policy fully shifts; EV gained is the q of the gained action
-        let d = resolve_delta(&[1.0f32, 0.0, 0.0], &[0.0f32, 1.0, 0.0], &[0.0f64, 2.0, 0.0]);
+        let d = resolve_delta(
+            &[1.0f32, 0.0, 0.0],
+            &[0.0f32, 1.0, 0.0],
+            &[0.0f64, 2.0, 0.0],
+        );
         assert_eq!(d.policy_shift, 1.0);
         assert!(d.top_changed);
         assert_eq!(d.ev_delta_bb, 2.0);
@@ -817,8 +821,15 @@ mod resolve_delta_tests {
     #[test]
     fn resolve_delta_ignores_illegal_nan_q() {
         // illegal slots carry NaN q but zero policy on both sides — must not poison the EV delta
-        let d = resolve_delta(&[1.0f32, 0.0, 0.0], &[0.0f32, 1.0, 0.0], &[f64::NAN, 2.0, f64::NAN]);
-        assert!(d.ev_delta_bb.is_finite(), "NaN q on illegal slots must not poison ev_delta_bb");
+        let d = resolve_delta(
+            &[1.0f32, 0.0, 0.0],
+            &[0.0f32, 1.0, 0.0],
+            &[f64::NAN, 2.0, f64::NAN],
+        );
+        assert!(
+            d.ev_delta_bb.is_finite(),
+            "NaN q on illegal slots must not poison ev_delta_bb"
+        );
         assert_eq!(d.ev_delta_bb, 2.0);
     }
 }

@@ -130,9 +130,11 @@ fn classify(field: &str, got: Value, want: &Value, rep: &mut FrameReport) {
     match grade_value(&got, want) {
         Grade::Ok => rep.ok += 1,
         Grade::Reject => rep.rejected.push(field.to_string()),
-        Grade::Wrong => {
-            rep.wrong.push(FieldMiss { field: field.to_string(), got, want: want.clone() })
-        }
+        Grade::Wrong => rep.wrong.push(FieldMiss {
+            field: field.to_string(),
+            got,
+            want: want.clone(),
+        }),
     }
 }
 
@@ -149,7 +151,11 @@ pub fn grade_frame(doc: &Value, fields: &Value, label: &Value) -> Result<FrameRe
     }
     if let Some(r) = label.get("raw").and_then(Value::as_object) {
         for (key, want) in r {
-            let ptr = if key.starts_with('/') { key.clone() } else { format!("/{key}") };
+            let ptr = if key.starts_with('/') {
+                key.clone()
+            } else {
+                format!("/{key}")
+            };
             let got = doc.pointer(&ptr).cloned().unwrap_or(Value::Null);
             classify(key, got, want, &mut rep);
         }
@@ -167,7 +173,11 @@ pub fn summarize(reports: &[FrameReport]) -> EvalSummary {
     }
     EvalSummary {
         wrong,
-        reject_rate: if fields == 0 { 0.0 } else { rejected as f64 / fields as f64 },
+        reject_rate: if fields == 0 {
+            0.0
+        } else {
+            rejected as f64 / fields as f64
+        },
         fields,
     }
 }
@@ -215,13 +225,26 @@ mod tests {
     fn raw_pointer_fields_are_graded() {
         let fields = json!({});
         let label = json!({"raw": {"numbers/pot/value": 50.0}});
-        let ok = grade_frame(&json!({"numbers": {"pot": {"value": 50.0}}}), &fields, &label).unwrap();
+        let ok = grade_frame(
+            &json!({"numbers": {"pot": {"value": 50.0}}}),
+            &fields,
+            &label,
+        )
+        .unwrap();
         assert_eq!(ok.ok, 1);
-        let wrong =
-            grade_frame(&json!({"numbers": {"pot": {"value": 60.0}}}), &fields, &label).unwrap();
+        let wrong = grade_frame(
+            &json!({"numbers": {"pot": {"value": 60.0}}}),
+            &fields,
+            &label,
+        )
+        .unwrap();
         assert_eq!(wrong.wrong.len(), 1);
-        let rej =
-            grade_frame(&json!({"numbers": {"pot": {"value": null}}}), &fields, &label).unwrap();
+        let rej = grade_frame(
+            &json!({"numbers": {"pot": {"value": null}}}),
+            &fields,
+            &label,
+        )
+        .unwrap();
         assert_eq!(rej.rejected.len(), 1);
     }
 
@@ -238,7 +261,8 @@ mod tests {
 
     #[test]
     fn player_under_read_is_reject_wrong_stack_is_wrong() {
-        let fields = json!({"players": {"at": "/players", "items": {"id": "/id", "stack": "/stack"}}});
+        let fields =
+            json!({"players": {"at": "/players", "items": {"id": "/id", "stack": "/stack"}}});
         // seat 2 stack under-read to null -> REJECT (no stack read wrong)
         let under = json!({"players": [{"id": "1", "stack": 20.0}, {"id": "2", "stack": null}]});
         let label = json!({"fields": {"players": [{"id": "1", "stack": 20.0}, {"id": "2", "stack": 30.0}]}});
