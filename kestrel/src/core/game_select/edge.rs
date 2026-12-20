@@ -16,6 +16,14 @@ pub struct Eval {
 }
 
 /// Turns a candidate (plus a learned edge prior) into an `Eval`.
+///
+/// CONTRACT: `prior_edge` is an ADDITIVE adjustment in ev-per-entry units —
+/// `evaluate(c, x).ev_per_entry == evaluate(c, 0.0).ev_per_entry + x` must hold.
+/// The director/ledger depend on this: they recover `base_ev` (the zero-prior ev)
+/// as `eval.ev_per_entry − prior` and store the realized edge as `net/buyin − base_ev`,
+/// then feed that back as the next `prior_edge`. A model that treated `prior_edge`
+/// non-additively (e.g. a multiplier) would store wrong-unit edges and corrupt the
+/// learned prior. A new format's model (cash/MTT in Phase 2) must honour this.
 pub trait EdgeModel {
     fn evaluate(&self, c: &GameCandidate, prior_edge: f64) -> Eval;
 }

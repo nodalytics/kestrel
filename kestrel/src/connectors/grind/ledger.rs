@@ -38,6 +38,11 @@ impl GameLedger<'_> {
         base_ev: f64,
         ts: i64,
     ) -> Result<(), String> {
+        // the gate never Enters a non-positive buy-in; defend the store regardless so a
+        // bad value can never divide to a non-finite edge and poison the prior.
+        if !(buyin > 0.0 && buyin.is_finite()) {
+            return Err(format!("record_result: non-positive buy-in {buyin}"));
+        }
         let edge = net / buyin - base_ev;
         self.store
             .add_game_result(format.tag(), name, buyin, net, edge, ts)
@@ -84,5 +89,18 @@ mod tests {
         // a loss: edge = -1.0 + 0.05 = -0.95 ⇒ prior drops below the win-only value
         l.record_result(Format::Spin, "spin-5", 5.0, -5.0, -0.05, 2).unwrap();
         assert!(l.prior_edge(Format::Spin) < after_win);
+    }
+
+    #[test]
+    fn record_result_refuses_non_positive_buyin() {
+        // defence-in-depth: even if a 0/negative buy-in reached here, never store a
+        // non-finite edge (it would divide by zero and poison the prior).
+        let dir = std::env::temp_dir().join(format!("kgl-badbuyin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        let l = GameLedger { store: &st };
+        assert!(l.record_result(Format::Spin, "free", 0.0, 1.0, -0.05, 1).is_err());
+        assert!(st.game_result_edges("spin").unwrap().is_empty());
+        assert_eq!(l.prior_edge(Format::Spin), 0.0); // prior untouched
     }
 }

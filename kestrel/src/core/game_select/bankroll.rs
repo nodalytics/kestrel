@@ -62,6 +62,11 @@ pub fn gate(e: &Eval, bal: &Balance, p: &BankrollPolicy) -> Gate {
     if e.ev_per_entry <= 0.0 {
         return Gate::Skip;
     }
+    // a non-positive or non-finite buy-in cannot be sized or recorded (the realized
+    // edge divides by it) — never Enter one, so `record_result` can rely on buyin > 0.
+    if !(e.buyin > 0.0 && e.buyin.is_finite()) {
+        return Gate::Skip;
+    }
     if e.buyin > p.max_buyin_frac * bankroll {
         return Gate::Skip;
     }
@@ -84,6 +89,25 @@ mod tests {
             gate(&e, &Balance::Unreadable, &BankrollPolicy::default()),
             Gate::Halt { .. }
         ));
+    }
+
+    #[test]
+    fn non_positive_buyin_skips() {
+        // a +EV row with a 0 (freeroll) or garbled non-positive buy-in must not Enter:
+        // sizing/recording it divides by the buy-in and would poison the learned prior.
+        for bad in [0.0, -5.0] {
+            let e = Eval {
+                ev_per_entry: 0.5,
+                variance: 1.0,
+                buyin: bad,
+                duration_secs: 180.0,
+            };
+            assert_eq!(
+                gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()),
+                Gate::Skip,
+                "buyin={bad}"
+            );
+        }
     }
 
     #[test]
