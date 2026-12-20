@@ -65,3 +65,19 @@ regions live in its `ENTRIES` table; it prints a leave-one-frame-out check):
 ```
 cargo run -p kestrel-poker --example harvest_digits -- <poker-apis-dir> connectors/acr-desktop/templates
 ```
+
+## Observe mode (paper trading)
+
+Run a session where Kestrel **advises** moves but the connector **never touches
+the desktop** — no money at risk, and a scoreable log of what Kestrel would do:
+
+```
+kestreld play <structured-connector> --model <9-max model> --out DIR --observe on
+```
+
+In observe mode the desktop transport performs no mutating op (`click`, `type`,
+and future navigation); each returns `{simulated:true, would:…}`. Every advised
+decision is appended to `DIR/observe.jsonl` (action, options, hole, spot); the
+outcome is the subsequent decisions plus the hand's record in `hands.jsonl`,
+joined on `hand`. Observe mode needs a live table (structured codec) where
+someone else advances the hand; it is rejected on acpc (heads-up bot protocol).
