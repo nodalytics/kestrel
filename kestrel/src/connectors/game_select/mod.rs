@@ -5,6 +5,7 @@
 //! best, and (in dry-run) log the buy-in it would make — committing nothing.
 //! Design: poker-apis/docs/kestrel-rust/2026-12-20-game-selection-autopilot-design.md
 
+pub mod bankroll;
 pub mod candidate;
 pub mod edge;
 pub mod score;
