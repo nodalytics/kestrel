@@ -37,6 +37,9 @@ kestreld serve --gossip-key FILE --gossip-listen 0.0.0.0:8795 --gossip-peers oth
 
 - `--gossip-listen`: where gossip listens (UDP). Without it a Kestrel only dials out; records still flow both ways.
 - `--gossip-peers`: the Kestrels to start from, comma-separated. Others are learnt from their health records.
+- `--gossip-peers-file`: more of them in a file, one `host:port` a line, `#` starting a comment. Kestrel reads it
+  again every interval (30 s), so a peer added to it is dialled without a restart; one taken out is no longer
+  dialled, though a connection already made stays until it drops. The file must be readable when Kestrel starts.
 - `--gossip-advertise`: this Kestrel's address as the others reach it (default: the listen address, unless that is
   `0.0.0.0`).
 - `--gossip-db`: where the records are kept (default `gossip.db` beside the database, or in `--out` with `--db off`).

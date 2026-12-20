@@ -244,7 +244,7 @@ impl Gossip {
 
     /// the seeds and every member's advertised address, resolved, without ourselves and those connected
     async fn dial_targets(&self) -> Vec<(String, SocketAddr)> {
-        let mut addrs = self.seeds.clone();
+        let mut addrs = self.seeds();
         if let Ok(hs) = self.query("health", "", 1000) {
             for h in hs {
                 if let super::Body::Health(b) = h.body {

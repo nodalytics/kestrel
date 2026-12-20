@@ -83,6 +83,8 @@ pub struct ServeOptions {
     pub gossip_key: String,
     pub gossip_listen: String,
     pub gossip_peers: Vec<String>,
+    /// more peers, one host:port a line, read again while running
+    pub gossip_peers_file: String,
     pub gossip_advertise: String,
     pub gossip_db: String,
 }
@@ -118,6 +120,7 @@ impl Default for ServeOptions {
             gossip_key: String::new(),
             gossip_listen: String::new(),
             gossip_peers: vec![],
+            gossip_peers_file: String::new(),
             gossip_advertise: String::new(),
             gossip_db: String::new(),
         }
@@ -883,6 +886,7 @@ fn start_gossip(o: &ServeOptions, book: &Arc<OpponentBook>) -> Result<Option<Arc
         key: gossip::load_key(&o.gossip_key)?,
         listen: o.gossip_listen.clone(),
         peers: o.gossip_peers.clone(),
+        peers_file: o.gossip_peers_file.clone(),
         models: installed_dir(o),
         advertise: o.gossip_advertise.clone(),
         db,

@@ -14,6 +14,7 @@ fn open(dir: &Path, name: &str, key: &[u8], listen: &str, peers: &[String]) -> A
         key: key.to_vec(),
         listen: listen.into(),
         peers: peers.to_vec(),
+        peers_file: String::new(),
         advertise: String::new(),
         db: dir.join(format!("{name}.db")).display().to_string(),
         node_key: dir.join(format!("{name}.node-key")).display().to_string(),
@@ -294,4 +295,62 @@ fn a_model_comes_over_its_own_stream() {
     a.stop();
     b.stop();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_peers_file_lists_hosts_and_comments() {
+    let text = "# the fleet\nhost-a:8795\n\n  host-b:8795   # the second\nhost-c:1, host-d:2\n";
+    assert_eq!(
+        parse_peers(text),
+        ["host-a:8795", "host-b:8795", "host-c:1", "host-d:2"]
+    );
+    assert!(parse_peers("# nobody yet\n").is_empty());
+}
+
+#[test]
+fn a_peer_added_to_the_file_is_dialled_without_a_restart() {
+    let d = tmp();
+    let a = up(&d, "a", FLEET, &[]);
+    let file = d.join("peers.txt");
+    std::fs::write(&file, "# no one yet\n").unwrap();
+    let b = Gossip::open(Config {
+        key: FLEET.to_vec(),
+        listen: "127.0.0.1:0".into(),
+        peers: vec![],
+        peers_file: file.display().to_string(),
+        advertise: String::new(),
+        db: d.join("b.db").display().to_string(),
+        node_key: d.join("b.node-key").display().to_string(),
+        models: d.join("b-models").display().to_string(),
+        interval: Duration::from_millis(300),
+    })
+    .unwrap();
+    b.start();
+    assert!(
+        !until(800, || b.peer_count() > 0),
+        "b dialled with an empty file"
+    );
+    std::fs::write(&file, format!("# a, added while b runs\n{}\n", addr(&a))).unwrap();
+    assert!(until(5000, || b.peer_count() >= 1 && a.peer_count() >= 1));
+    a.publish("idea", "via-file", &idea("found through the file"))
+        .unwrap();
+    assert!(until(2000, || !b
+        .records("idea", "", 10)
+        .unwrap()
+        .is_empty()));
+    // a file that cannot be read at the start is an error, not an empty fleet
+    let missing = Gossip::open(Config {
+        key: FLEET.to_vec(),
+        listen: String::new(),
+        peers: vec![],
+        peers_file: d.join("no-such-file").display().to_string(),
+        advertise: String::new(),
+        db: d.join("m.db").display().to_string(),
+        node_key: d.join("m.node-key").display().to_string(),
+        models: d.join("m-models").display().to_string(),
+        interval: Duration::from_millis(300),
+    });
+    assert!(missing.is_err());
+    a.stop();
+    b.stop();
 }
