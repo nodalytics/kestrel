@@ -556,6 +556,7 @@ pub fn run_session(
         let mut guard = 0;
         let mut failed = false;
         while at(&r, &fields, "result")?.is_null() {
+            let got = std::time::Instant::now(); // the platform's message is in: think_ms runs to our answer
             let e = platform_error(&r, &fields)?;
             guard += 1;
             if !e.is_empty() || guard > 60 {
@@ -609,7 +610,8 @@ pub fn run_session(
                         "my_bet": spot.my_bet, "their_bet": spot.their_bet, "my_stack": spot.my_stack,
                         "their_stack": spot.their_stack, "facing": spot.facing, "options": opts,
                         "on_tree": ans.on_tree, "resolved": ans.resolved, "floored": ans.floored,
-                        "chose": chose, "big": spec.big, "model": plan.model, "solver": plan.solver}),
+                        "chose": chose, "big": spec.big, "model": plan.model, "solver": plan.solver,
+                        "think_ms": got.elapsed().as_secs_f64() * 1000.0}),
             );
             r = tr.call(act, &vars).map_err(err)?;
             fields = act_fields.clone();
@@ -1282,6 +1284,7 @@ pub fn run_ninemax_session(
             r = tr.call(state_route, &vars).map_err(err)?;
             keep_token(&r, &mut vars)?;
         }
+        let got = std::time::Instant::now(); // the table's state is in: think_ms runs to our action
         let e = if stream {
             String::new()
         } else {
@@ -1618,7 +1621,10 @@ pub fn run_ninemax_session(
             vars.insert("nonce".into(), nonce.to_string());
             tr.call(act_route, vars).map_err(err)
         };
+        let think_ms = got.elapsed().as_secs_f64() * 1000.0;
+        let sent = std::time::Instant::now();
         let mut ar = send(&pick, &mut tr, &mut vars, &mut nonce)?;
+        let act_ms = sent.elapsed().as_secs_f64() * 1000.0;
         fallback_stage = if stream { 1 } else { 0 };
         keep_token(&ar, &mut vars)?;
         let why = platform_error(&ar)?;
@@ -1665,7 +1671,8 @@ pub fn run_ninemax_session(
             pick.label.clone()
         };
         st.cur_line["hole"] = json!(hole);
-        let mut d = json!({"street": street, "chose": chose});
+        let mut d = json!({"street": street, "chose": chose, "think_ms": (think_ms * 10.0).round() / 10.0,
+                           "act_ms": (act_ms * 10.0).round() / 10.0});
         if adv.field_players > 0 {
             d["field_players"] = json!(adv.field_players); // ICM over the field
         }
@@ -1718,7 +1725,7 @@ pub fn run_ninemax_session(
         let upd = json!({"type": "decision", "table9": true, "hand": hand, "hole": hole, "options": opts,
                          "chose": chose, "to": pick.to, "translated": adv.translated, "value_bb": adv.value_bb,
                          "model": plan.model, "error": adv.error, "street": street, "board": sp.board,
-                         "tournament": n_t + 1});
+                         "tournament": n_t + 1, "think_ms": think_ms, "act_ms": act_ms});
         for (k, v) in upd.as_object().expect("an object") {
             ev[k.as_str()] = v.clone();
         }
