@@ -15,9 +15,10 @@
 //!      `0-9` set is mandatory; `margin` cannot substitute for it.
 //!   2. MARGIN. GIVEN a complete set, a thin best-minus-runner-up means two digits are genuinely
 //!      confusable (0/8, 5/6); rejecting is then the safe call (see `DigitConfig::margin`).
-//!   3. DECIMAL. ACR amounts have 0 or exactly 2 decimals. The point is placed from the count of
-//!      dot components between the first and last digit: one → 2 from the right; zero → integer,
-//!      but a 4+ digit integer is treated as a missed point and rejected; more than one → reject.
+//!   3. DECIMAL. ACR amounts have 0 or exactly 2 decimals. Among dot components between the first
+//!      and last digit: exactly one that genuinely sits with 2 digits to its right (and ≥1 to its
+//!      left) → split there; zero → integer, but a 4+ digit integer is a missed point → reject; a
+//!      dot in any other position (misplaced, a thousands comma, noise) or more than one → reject.
 //! verify-after-act on money fields remains the backstop for whatever slips through.
 
 use std::collections::BTreeMap;
@@ -110,13 +111,15 @@ impl DigitReader {
         if chars.is_empty() {
             return NumberReading { value: None, text: String::new(), reliable: false };
         }
-        // decimal: ACR amounts have 0 or exactly 2 decimal places. Count decimal dots sitting
-        // strictly BETWEEN the first and last digit (this drops edge artifacts left of the `$`).
-        // Exactly one → cents: split 2 from the right (robust to the dot's exact x, which is
-        // noisy). Zero → integer. More than one → ambiguous → reject (money-safe).
+        // decimal: ACR amounts have 0 or exactly 2 decimal places. Consider only dots sitting
+        // strictly BETWEEN the first and last digit (drops edge artifacts left of the `$`).
         let (lo, hi) = (hits.first().unwrap().0, hits.last().unwrap().0);
-        let ndots = comps.iter().filter(|c| c.is_dot && c.xc > lo && c.xc < hi).count();
-        let text = match ndots {
+        let dots: Vec<i64> = comps
+            .iter()
+            .filter(|c| c.is_dot && c.xc > lo && c.xc < hi)
+            .map(|c| c.xc)
+            .collect();
+        let text = match dots.len() {
             // no decimal: a 1-3 digit round amount is plausible; a 4+ digit amount with no dot
             // is almost certainly a MISSED decimal point (a $43128 stack is absurd at these
             // stakes) — reject rather than emit a 100x-wrong integer.
@@ -126,11 +129,21 @@ impl DigitReader {
                 }
                 chars.clone()
             }
-            1 if chars.len() > 2 => {
-                let split = chars.len() - 2;
-                format!("{}.{}", &chars[..split], &chars[split..])
+            // one candidate: accept ONLY if it genuinely sits with exactly 2 digits to its right
+            // and at least one to its left (ACR cents are always 2 digits). Any other position is a
+            // misplaced dot, a thousands comma, or noise — splitting by count alone would emit a
+            // confident-wrong amount, so reject instead.
+            1 => {
+                let right = hits.iter().filter(|h| h.0 > dots[0]).count();
+                let left = hits.len() - right;
+                if right == 2 && left >= 1 {
+                    let split = chars.len() - 2;
+                    format!("{}.{}", &chars[..split], &chars[split..])
+                } else {
+                    reliable = false;
+                    chars.clone()
+                }
             }
-            1 => chars.clone(),
             _ => {
                 reliable = false; // multiple decimal candidates — cannot place the point safely
                 chars.clone()
@@ -189,13 +202,16 @@ fn segment(region: &GrayImage) -> Vec<Comp> {
     for (label, (minx, miny, maxx, maxy, area)) in acc {
         let (cw, ch) = (maxx - minx + 1, maxy - miny + 1);
         let is_tall = (ch as f64) > 0.5 * h as f64;
-        // a dot/decimal (or thousands comma): short, modest area, not a noise sliver. The height
-        // floor is low because ACR's decimal point is tiny; spurious dots are filtered later in
-        // read() by requiring the dot to sit between the first and last digit.
+        // a dot/decimal: short, modest area, not a noise sliver, and sitting on the BASELINE
+        // (lower part of the row) — the position cut rejects mid/top-row texture specks. The
+        // height floor is low because ACR's decimal point is tiny; a surviving spurious dot is
+        // still caught in read() (must sit between the digits AND exactly 2 digits from the right).
+        let center_y = (miny + maxy) as f64 / 2.0;
         let is_dot = !is_tall
             && (ch as f64) > 0.04 * h as f64
             && area > 10
-            && (cw as f64) < 0.5 * h as f64;
+            && (cw as f64) < 0.5 * h as f64
+            && center_y > 0.45 * h as f64;
         if !is_tall && !is_dot {
             continue; // noise
         }
