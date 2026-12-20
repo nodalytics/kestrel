@@ -1042,11 +1042,35 @@ fn gossip_calibration(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Respon
         return Ok(());
     };
     let platform = req.param("platform").unwrap_or("").to_string();
-    let mut hands = g.records("calibration", &platform, limit_param(req, 1000))?;
+    let alpha = req.param("ranges").map(str::to_string);
+    let model = crate::core::ranges::Model::get();
+    if let Some(a) = &alpha {
+        model.threshold(a, 0).ok_or("ranges: 0.1 or 0.2")?;
+    }
+    // reading a hand takes a few milliseconds per player, so a list with ranges is capped at 200 hands
+    let limit = limit_param(req, 1000).min(if alpha.is_some() { 200 } else { i64::MAX });
+    let mut hands = g.records("calibration", &platform, limit)?;
     if !platform.is_empty() {
         hands.retain(|h| h["key"] == platform.as_str());
     }
+    if let Some(a) = &alpha {
+        for h in &mut hands {
+            h["ranges"] = match crate::core::ranges::ranges_json(model, &h["body"], a) {
+                Ok(r) => r["ranges"].clone(),
+                Err(e) => json!({"error": e}),
+            };
+        }
+    }
     reply(res, json!({"hands": hands}), 200);
+    Ok(())
+}
+
+/// a finished hand, in gossip's calibration form, read into each player's range (core/ranges.rs)
+fn ranges_route(_: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let hand = parse_body(req).ok_or("a JSON body: a hand as /v1/gossip/calibration lists them")?;
+    let alpha = req.param("alpha").unwrap_or("0.2").to_string();
+    let r = crate::core::ranges::ranges_json(crate::core::ranges::Model::get(), &hand, &alpha)?;
+    reply(res, r, 200);
     Ok(())
 }
 
@@ -2499,6 +2523,7 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
     srv.route("GET", "/v1/hands", route(&ctx, hands));
     srv.route("GET", "/v1/collusion", route(&ctx, collusion));
     srv.route("GET", "/v1/opponents", route(&ctx, opponents_route));
+    srv.route("POST", "/v1/ranges", route(&ctx, ranges_route));
     srv.route("POST", "/v1/admin/shutdown", route(&ctx, shutdown));
     srv.route("GET", "/v1/connectors", route(&ctx, list_connectors));
     srv.route(
