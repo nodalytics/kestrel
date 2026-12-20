@@ -6,6 +6,7 @@ pub mod codec_acpc;
 pub mod connector;
 pub mod desktop;
 pub mod digit_vision;
+pub mod game_select;
 pub mod gateway;
 pub mod gossip;
 pub mod http;
