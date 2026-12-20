@@ -107,12 +107,26 @@ pub struct DesktopTransport {
     /// optional number reader (digits + `$`) and the named number slots it reads (stacks/pot/bets)
     number_reader: Option<DigitReader>,
     number_slots: Vec<(String, RegionInfo)>,
+    /// observe-only / paper-trading: when true, mutating ops (click/type/…) are NOT performed —
+    /// they return a `{simulated:true, would:…}` marker so nothing touches the real desktop.
+    observe: bool,
     /// private, owner-only directory for transient screen captures (0700, auto-removed)
     capture_dir: tempfile::TempDir,
 }
 
+/// ops that change the desktop (move the mouse, press keys). In observe mode these are suppressed.
+/// Read ops (`state`, `find`, `capture`) are not here — they never touch the table's input.
+fn is_mutating_op(op: &str) -> bool {
+    matches!(op, "click" | "type")
+}
+
+/// the result a suppressed op returns in observe mode: a marker plus what it would have done.
+fn simulated_response(op: &str, route: &Value) -> Value {
+    json!({"simulated": true, "would": {"op": op, "route": route.clone()}})
+}
+
 impl DesktopTransport {
-    pub fn new(spec: &ConnectorSpec) -> Result<DesktopTransport, String> {
+    pub fn new(spec: &ConnectorSpec, observe: bool) -> Result<DesktopTransport, String> {
         let tr = super::json_util::at(&spec.raw, "transport")?;
         let tr = tr
             .as_object()
@@ -339,6 +353,7 @@ impl DesktopTransport {
             card_slots,
             number_reader,
             number_slots,
+            observe,
             capture_dir,
         })
     }
@@ -484,6 +499,10 @@ impl DesktopTransport {
 impl Transport for DesktopTransport {
     fn call(&mut self, route: &Value, _vars: &Vars) -> Result<Value, CallError> {
         let op = value_str(route, "op", "state")?;
+        // observe-only: never perform a mutating op; report what it would have done instead.
+        if self.observe && is_mutating_op(&op) {
+            return Ok(simulated_response(&op, route));
+        }
         match op.as_str() {
             "state" => self.read_state().map_err(|e| CallError::Other(e)),
             "find" => {
@@ -560,5 +579,27 @@ impl Transport for DesktopTransport {
 
     fn streaming(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    #[test]
+    fn is_mutating_op_classifies_ops() {
+        assert!(is_mutating_op("click"));
+        assert!(is_mutating_op("type"));
+        assert!(!is_mutating_op("state"));
+        assert!(!is_mutating_op("find"));
+        assert!(!is_mutating_op("capture"));
+    }
+
+    #[test]
+    fn simulated_response_marks_simulated() {
+        let r = simulated_response("click", &json!({"action": "fold"}));
+        assert_eq!(r["simulated"], json!(true));
+        assert_eq!(r["would"]["op"], json!("click"));
+        assert_eq!(r["would"]["route"]["action"], json!("fold"));
     }
 }
