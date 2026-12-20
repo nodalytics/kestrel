@@ -39,12 +39,12 @@ fn methods() -> Vec<Method> {
         Method { name: "list_engines", about: "the models and solvers a table can play with", http: "GET", path: "/v1/engines", schema: none() },
         Method {
             name: "start_session",
-            about: "start a table on a platform: connector, hands, model, solver",
+            about: "start a table on a platform: connector, hands, model, solver, observe",
             http: "POST",
             path: "/v1/sessions",
             schema: obj_schema(
                 json!({"connector": {"type": "string"}, "hands": {"type": "integer"}, "model": {"type": "string"},
-                       "solver": {"type": "string"}}),
+                       "solver": {"type": "string"}, "observe": {"type": "boolean"}}),
                 json!(["connector"]),
             ),
         },
