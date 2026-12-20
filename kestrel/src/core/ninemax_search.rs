@@ -5,7 +5,7 @@
 
 use rayon::prelude::*;
 
-use super::buckets::bucket_of;
+use super::buckets::{bucket_of, river_board, river_bucket};
 use super::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
 use super::random::Mt64;
 use super::table::{Table, BB};
@@ -194,7 +194,8 @@ pub fn ninemax_search(
         return Err("search: the spot cannot be dealt".into());
     }
     let k_n = n_s * cfg.oversample.clamp(1, 64) as usize;
-    let mut deals: Vec<Deal> = Vec::with_capacity(k_n);
+    // the cards in the order the draws make them; then each deal's buckets and ranks on threads
+    let mut dealt: Vec<([i32; 5], Vec<[i32; 2]>)> = Vec::with_capacity(k_n);
     for _ in 0..k_n {
         let mut d = deck.clone();
         rng.shuffle(&mut d);
@@ -208,36 +209,59 @@ pub fn ninemax_search(
                 d[at - 1]
             };
         }
-        let mut deal = Deal {
-            board: full,
-            bk: vec![[0; 4]; p_n],
-            rank: vec![i32::MAX; p_n],
-        };
+        let mut holes = vec![[-1i32; 2]; p_n];
         for s in 0..p_n {
             if !t.seated[s] {
                 continue;
             }
-            let mut c = [0i32; 7];
-            if s == hero {
-                c[0] = hole[0];
-                c[1] = hole[1];
+            holes[s] = if s == hero {
+                hole
             } else {
-                c[0] = d[at];
-                c[1] = d[at + 1];
                 at += 2;
-            }
-            c[2..].copy_from_slice(&full);
-            deal.bk[s] = [
-                bucket_of(&c[..2]),
-                bucket_of(&c[..5]),
-                bucket_of(&c[..6]),
-                bucket_of(&c),
-            ];
-            let u: Vec<u8> = c.iter().map(|&x| x as u8).collect();
-            deal.rank[s] = evaluate_7cards(u[0], u[1], u[2], u[3], u[4], u[5], u[6]) as i32;
+                [d[at - 2], d[at - 1]]
+            };
         }
-        deals.push(deal);
+        dealt.push((full, holes));
     }
+    // on the river every deal has the same board: rank its holdings once
+    let shared = if board.len() == 5 {
+        river_board(&dealt[0].0)
+    } else {
+        None
+    };
+    let mut deals: Vec<Deal> = dealt
+        .par_iter()
+        .map(|(full, holes)| {
+            let own = if shared.is_none() {
+                river_board(full)
+            } else {
+                None
+            };
+            let rb = shared.as_ref().or(own.as_ref());
+            let mut deal = Deal {
+                board: *full,
+                bk: vec![[0; 4]; p_n],
+                rank: vec![i32::MAX; p_n],
+            };
+            for s in 0..p_n {
+                if !t.seated[s] {
+                    continue;
+                }
+                let mut c = [0i32; 7];
+                c[..2].copy_from_slice(&holes[s]);
+                c[2..].copy_from_slice(full);
+                deal.bk[s] = [
+                    bucket_of(&c[..2]),
+                    bucket_of(&c[..5]),
+                    bucket_of(&c[..6]),
+                    rb.map_or_else(|| bucket_of(&c), |r| river_bucket(r, holes[s])),
+                ];
+                let u = c.map(|x| x as u8);
+                deal.rank[s] = evaluate_7cards(u[0], u[1], u[2], u[3], u[4], u[5], u[6]) as i32;
+            }
+            deal
+        })
+        .collect();
 
     // 2. weights: how likely the network was to take each opponent's actual moves with that deal's cards
     let mut logw = vec![0.0f64; k_n];
