@@ -99,7 +99,14 @@ one. Online threshold updates per opponent did not pass (2026-12-20-adaptive-ran
    above a margin, (b) the loss if the opponent plays like the population instead is under a cap, and (c) the cap
    grows with the hands seen and with what exploiting this player has already won (the safe-exploitation rule: risk
    only what was gained above the game's value).
-3. **A kill switch:** stop exploiting a player whose results under exploitation fall below the model's own baseline
+3. **Learning from play, without touching the shared weights:** feedback from opponents does adjust a network, but
+   only a small per-opponent (or per-pool) adapter on top of the shipped one: logit offsets or a low-rank layer,
+   fitted in batches from that opponent's finished hands (and gossip's), regularised towards zero so it starts as
+   the base model. The base network changes only through the training pipeline and its gate. Updating the base
+   weights online from live play is ruled out: an opponent could steer it (feed it a pattern, then switch), a few
+   hundred noisy hands would undo what self-play learned, and a model that changes every hand has no version a gate
+   can judge or a rollback can restore. The adapter is versioned with the opponent's book and can be dropped.
+4. **A kill switch:** stop exploiting a player whose results under exploitation fall below the model's own baseline
    by more than chance (luck-adjusted), and record it.
 
 **Test (registered first).** The test platform's bots, which include a calling station, a maniac-like odd raiser, a
