@@ -1,13 +1,14 @@
-//! Bankroll policy and the entry gate.
+//! Bankroll policy and the entry gate — connection-agnostic.
 //!
-//! The bankroll is the scraped live balance; an unreadable balance must never
-//! be sized or gated off — it Halts. Policy numbers are design defaults (tunable).
+//! The bankroll is whatever the connection reports (scraped balance on the
+//! desktop, an account field over an API). An unreadable balance must never be
+//! sized or gated off — it Halts. Policy numbers are design defaults (tunable).
 
 use super::edge::Eval;
 use super::score::KELLY_FRACTION;
-use crate::connectors::digit_vision::NumberReading;
 
-/// The scraped bankroll: a confident amount, or an unreadable/garbled read.
+/// The reported bankroll: a confident amount, or an unreadable/garbled read.
+/// Connection-specific adapters (e.g. `connectors::grind::balance`) produce it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Balance {
     Known(f64),
@@ -41,14 +42,6 @@ pub enum Gate {
     Enter { buyin: f64 },
     Skip,
     Halt { reason: String },
-}
-
-/// Map a digit reading to a `Balance`: `Known` only when confidently read.
-pub fn balance_of(r: &NumberReading) -> Balance {
-    match (r.reliable, r.value) {
-        (true, Some(v)) => Balance::Known(v),
-        _ => Balance::Unreadable,
-    }
 }
 
 /// Decide whether to enter, skip, or halt for one evaluated candidate.
@@ -107,15 +100,5 @@ mod tests {
     fn affordable_positive_ev_enters() {
         let e = Eval { ev_per_entry: 0.1, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
         assert!(matches!(gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()), Gate::Enter { .. }));
-    }
-
-    #[test]
-    fn balance_of_requires_reliable_and_value() {
-        let good = NumberReading { value: Some(5.0), text: "5".into(), reliable: true };
-        assert_eq!(balance_of(&good), Balance::Known(5.0));
-        let unreliable = NumberReading { value: Some(5.0), text: "5".into(), reliable: false };
-        assert_eq!(balance_of(&unreliable), Balance::Unreadable);
-        let novalue = NumberReading { value: None, text: "".into(), reliable: true };
-        assert_eq!(balance_of(&novalue), Balance::Unreadable);
     }
 }
