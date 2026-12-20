@@ -705,12 +705,18 @@ fn spin_ev_from_spec(
         .ok_or_else(|| format!("{}: grind.spin.multipliers missing", spec.name))?;
     let mut multipliers = Vec::new();
     for pm in arr {
-        let a = pm
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| format!("{}: grind.spin.multipliers entries must be [prob, mult]", spec.name))?;
-        let p = a[0].as_f64().ok_or_else(|| format!("{}: spin prob not a number", spec.name))?;
-        let m = a[1].as_f64().ok_or_else(|| format!("{}: spin mult not a number", spec.name))?;
+        let a = pm.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+            format!(
+                "{}: grind.spin.multipliers entries must be [prob, mult]",
+                spec.name
+            )
+        })?;
+        let p = a[0]
+            .as_f64()
+            .ok_or_else(|| format!("{}: spin prob not a number", spec.name))?;
+        let m = a[1]
+            .as_f64()
+            .ok_or_else(|| format!("{}: spin mult not a number", spec.name))?;
         multipliers.push((p, m));
     }
     Ok(kestrel::core::game_select::edge::SpinEv {
@@ -765,22 +771,34 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             let ga = parse_grind_args(&args[1..])?;
             // dry-run transport: reads + scroll-to-scan only; every commit op is suppressed.
             let mut transport = make_transport_mode(&spec, RunMode::DryRun)?;
-            let db_path = ga.db.clone().unwrap_or_else(|| s(&data_dir().join("kestrel.db")));
+            let db_path = ga
+                .db
+                .clone()
+                .unwrap_or_else(|| s(&data_dir().join("kestrel.db")));
             let store = Store::open(&db_path)?;
             let ledger = GameLedger { store: &store };
             let edge = spin_ev_from_spec(&spec)?;
             let cfg = DirectorCfg {
-                lobby: LobbyCfg { rows_per_page: 1, max_pages: 8, action_budget: 64 },
-                policy: BankrollPolicy { floor: ga.floor, ..Default::default() },
-                breaker: Breaker { max_cycles: ga.max_cycles, max_session_secs: 3600 },
+                lobby: LobbyCfg {
+                    rows_per_page: 1,
+                    max_pages: 8,
+                    action_budget: 64,
+                },
+                policy: BankrollPolicy {
+                    floor: ga.floor,
+                    ..Default::default()
+                },
+                breaker: Breaker {
+                    max_cycles: ga.max_cycles,
+                    max_session_secs: 3600,
+                },
                 edge: &edge,
             };
             let start = std::time::Instant::now();
             let clock = move || start.elapsed().as_secs();
-            let read_balance =
-                |t: &mut dyn kestrel::connectors::connector::Transport| -> Balance {
-                    read_balance_via_state(t)
-                };
+            let read_balance = |t: &mut dyn kestrel::connectors::connector::Transport| -> Balance {
+                read_balance_via_state(t)
+            };
             let outcomes = run_dry(&mut *transport, &cfg, &ledger, read_balance, &clock)?;
             let mut halted = false;
             for o in &outcomes {

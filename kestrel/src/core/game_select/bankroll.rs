@@ -48,7 +48,9 @@ pub enum Gate {
 pub fn gate(e: &Eval, bal: &Balance, p: &BankrollPolicy) -> Gate {
     let bankroll = match bal {
         Balance::Unreadable => {
-            return Gate::Halt { reason: "balance unreadable".into() };
+            return Gate::Halt {
+                reason: "balance unreadable".into(),
+            };
         }
         Balance::Known(v) => *v,
     };
@@ -72,33 +74,76 @@ mod tests {
 
     #[test]
     fn unreadable_balance_halts() {
-        let e = Eval { ev_per_entry: 0.1, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
-        assert!(matches!(gate(&e, &Balance::Unreadable, &BankrollPolicy::default()), Gate::Halt { .. }));
+        let e = Eval {
+            ev_per_entry: 0.1,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
+        assert!(matches!(
+            gate(&e, &Balance::Unreadable, &BankrollPolicy::default()),
+            Gate::Halt { .. }
+        ));
     }
 
     #[test]
     fn buyin_over_cap_skips() {
-        let e = Eval { ev_per_entry: 0.1, variance: 1.0, buyin: 50.0, duration_secs: 180.0 };
+        let e = Eval {
+            ev_per_entry: 0.1,
+            variance: 1.0,
+            buyin: 50.0,
+            duration_secs: 180.0,
+        };
         // 50 > 2% of 1000 = 20 ⇒ Skip even though +EV.
-        assert_eq!(gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()), Gate::Skip);
+        assert_eq!(
+            gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()),
+            Gate::Skip
+        );
     }
 
     #[test]
     fn below_floor_halts() {
-        let e = Eval { ev_per_entry: 0.1, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
-        let p = BankrollPolicy { floor: 100.0, ..Default::default() };
-        assert!(matches!(gate(&e, &Balance::Known(50.0), &p), Gate::Halt { .. }));
+        let e = Eval {
+            ev_per_entry: 0.1,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
+        let p = BankrollPolicy {
+            floor: 100.0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            gate(&e, &Balance::Known(50.0), &p),
+            Gate::Halt { .. }
+        ));
     }
 
     #[test]
     fn negative_ev_skips() {
-        let e = Eval { ev_per_entry: -0.1, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
-        assert_eq!(gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()), Gate::Skip);
+        let e = Eval {
+            ev_per_entry: -0.1,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
+        assert_eq!(
+            gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()),
+            Gate::Skip
+        );
     }
 
     #[test]
     fn affordable_positive_ev_enters() {
-        let e = Eval { ev_per_entry: 0.1, variance: 1.0, buyin: 5.0, duration_secs: 180.0 };
-        assert!(matches!(gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()), Gate::Enter { .. }));
+        let e = Eval {
+            ev_per_entry: 0.1,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
+        assert!(matches!(
+            gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()),
+            Gate::Enter { .. }
+        ));
     }
 }

@@ -77,7 +77,11 @@ mod tests {
         // prior_edge = 0.0 → fair: expected prize multiple = 0.5*2 + 0.5*0 = 1.0 of the 3-way pot;
         // our fair share = 1.0 of our own buy-in before rake, minus 5% rake ⇒ ev_per_entry = -0.05.
         let e = m.evaluate(&c, 0.0);
-        assert!((e.ev_per_entry - (-0.05)).abs() < 1e-9, "ev={}", e.ev_per_entry);
+        assert!(
+            (e.ev_per_entry - (-0.05)).abs() < 1e-9,
+            "ev={}",
+            e.ev_per_entry
+        );
         assert_eq!(e.buyin, 5.0);
         assert_eq!(e.duration_secs, 180.0);
         assert!(e.variance > 0.0);
