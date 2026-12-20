@@ -35,10 +35,11 @@ impl EdgeModel for SpinEv {
     fn evaluate(&self, c: &GameCandidate, prior_edge: f64) -> Eval {
         // mean prize multiple of the distribution
         let mu: f64 = self.multipliers.iter().map(|(p, m)| p * m).sum();
-        // our share of the pool: the fair share (= mu, in buy-ins) tilted up by
-        // the learned skill edge. ev is net of rake, in buy-ins.
-        let share = mu * (1.0 + prior_edge);
-        let ev_per_entry = share * (1.0 - self.rake) - 1.0;
+        // base ev of the fair pool share (= mu buy-ins), net of rake, in buy-ins;
+        // prior_edge is an ADDITIVE adjustment in those same ev-per-entry units, so
+        // the realized ledger (net/buyin − base_ev) and the prior share one unit.
+        let base_ev = mu * (1.0 - self.rake) - 1.0;
+        let ev_per_entry = base_ev + prior_edge;
         let variance: f64 = self
             .multipliers
             .iter()
@@ -103,5 +104,30 @@ mod tests {
             extra: serde_json::Value::Null,
         };
         assert!(m.evaluate(&c, 0.10).ev_per_entry > m.evaluate(&c, 0.0).ev_per_entry);
+    }
+
+    #[test]
+    fn spin_ev_prior_is_additive_in_ev_units() {
+        // prior_edge must be an additive adjustment in ev-per-entry units, so the
+        // realized ledger (net/buyin − base_ev) and the prior share one unit.
+        let m = SpinEv {
+            multipliers: vec![(0.5, 2.0), (0.5, 0.0)],
+            rake: 0.05,
+            avg_secs: 180.0,
+        };
+        let c = GameCandidate {
+            format: Format::Spin,
+            name: "s".into(),
+            buyin: 5.0,
+            field: 3,
+            speed: None,
+            extra: serde_json::Value::Null,
+        };
+        let base = m.evaluate(&c, 0.0).ev_per_entry; // -0.05
+        let tilted = m.evaluate(&c, 0.20).ev_per_entry;
+        assert!(
+            (tilted - (base + 0.20)).abs() < 1e-9,
+            "prior_edge not additive: base={base} tilted={tilted}"
+        );
     }
 }
