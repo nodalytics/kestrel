@@ -176,30 +176,35 @@ pub fn field_icm(
         let mut nd = Normal::default();
         let mut t = vec![0.0f64; n];
         let mut big: Vec<(usize, f64)> = Vec::new();
+        let stacks: Vec<f64> = live.iter().map(|&i| table[i]).collect();
+        let bins: Vec<(f64, usize)> = bs.iter().copied().zip(bc.iter().copied()).collect();
+        let mut ord: Vec<usize> = Vec::with_capacity(n);
         for _ in 0..sims {
-            for k in 0..n {
-                t[k] = rng.exponential() / table[live[k]];
+            for (tk, &s) in t.iter_mut().zip(&stacks) {
+                *tk = rng.exponential() / s;
             }
-            let mut ord: Vec<usize> = (0..n).collect();
+            // a stable sort from 0..n each time, as before: equal times keep seat order
+            ord.clear();
+            ord.extend(0..n);
             ord.sort_by(|&a, &b| t[a].partial_cmp(&t[b]).unwrap());
-            for k in 0..n {
-                let j = ord[k];
+            for (k, &j) in ord.iter().enumerate() {
                 let mut place = k as i64;
                 let (mut mu, mut var) = (0.0f64, 0.0f64);
+                let tj = t[j];
                 big.clear();
-                for b in 0..bs.len() {
-                    let q = (-(-t[j] * bs[b]).exp_m1()).min(1.0);
+                for &(s, c) in &bins {
+                    let q = (-(-tj * s).exp_m1()).min(1.0);
                     if q <= 0.0 {
                         continue;
                     }
-                    if bc[b] <= 8 {
-                        for _ in 0..bc[b] {
+                    if c <= 8 {
+                        for _ in 0..c {
                             place += (rng.uniform() < q) as i64;
                         }
                     } else {
-                        mu += bc[b] as f64 * q;
-                        var += bc[b] as f64 * q * (1.0 - q);
-                        big.push((bc[b], q));
+                        mu += c as f64 * q;
+                        var += c as f64 * q * (1.0 - q);
+                        big.push((c, q));
                     }
                 }
                 if var > 9.0 {

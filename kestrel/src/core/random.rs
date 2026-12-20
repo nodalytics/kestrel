@@ -26,10 +26,19 @@ impl Mt64 {
         const LOWER: u64 = 0x7fff_ffff;
         const A: u64 = 0xb502_6f5a_a966_19e9;
         if self.i >= 312 {
-            for k in 0..312 {
-                let y = (self.mt[k] & UPPER) | (self.mt[(k + 1) % 312] & LOWER);
-                self.mt[k] = self.mt[(k + 156) % 312] ^ (y >> 1) ^ if y & 1 != 0 { A } else { 0 };
+            // the standard refill in three runs, so no index wraps (a modulo on every word was the hot spot)
+            let mt = &mut self.mt;
+            let mix = |a: u64, b: u64, far: u64| {
+                let y = (a & UPPER) | (b & LOWER);
+                far ^ (y >> 1) ^ if y & 1 != 0 { A } else { 0 }
+            };
+            for k in 0..156 {
+                mt[k] = mix(mt[k], mt[k + 1], mt[k + 156]);
             }
+            for k in 156..311 {
+                mt[k] = mix(mt[k], mt[k + 1], mt[k - 156]);
+            }
+            mt[311] = mix(mt[311], mt[0], mt[155]);
             self.i = 0;
         }
         let mut z = self.mt[self.i];
@@ -129,11 +138,18 @@ impl Mt32 {
 
     pub fn next_u32(&mut self) -> u32 {
         if self.i >= 624 {
-            for k in 0..624 {
-                let y = (self.mt[k] & 0x8000_0000) | (self.mt[(k + 1) % 624] & 0x7fff_ffff);
-                self.mt[k] =
-                    self.mt[(k + 397) % 624] ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_b0df } else { 0 };
+            let mt = &mut self.mt;
+            let mix = |a: u32, b: u32, far: u32| {
+                let y = (a & 0x8000_0000) | (b & 0x7fff_ffff);
+                far ^ (y >> 1) ^ if y & 1 != 0 { 0x9908_b0df } else { 0 }
+            };
+            for k in 0..227 {
+                mt[k] = mix(mt[k], mt[k + 1], mt[k + 397]);
             }
+            for k in 227..623 {
+                mt[k] = mix(mt[k], mt[k + 1], mt[k - 227]);
+            }
+            mt[623] = mix(mt[623], mt[0], mt[396]);
             self.i = 0;
         }
         let mut y = self.mt[self.i];
