@@ -54,8 +54,8 @@ use image::{imageops, GrayImage};
 use serde_json::{json, Value};
 
 use super::card_vision::{CardConfig, CardRecognizer};
+use super::connector::{CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader};
-use super::connector::{ConnectorSpec, Transport, Vars, CallError};
 use super::json_util::{get_int, value_str};
 
 /// a named template image, loaded from disk and searched for on screen
@@ -87,8 +87,13 @@ struct LobbyRowCfg {
 /// a named action: click a template or type text
 #[derive(Clone)]
 enum ActionInfo {
-    Click { template: String, button: MouseButton },
-    Type { text: String },
+    Click {
+        template: String,
+        button: MouseButton,
+    },
+    Type {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -99,6 +104,7 @@ enum MouseButton {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+#[allow(clippy::upper_case_acronyms)]
 enum MatchMode {
     Segmented,
     FFT,
@@ -183,7 +189,14 @@ fn simulated_response(op: &str, route: &Value) -> Value {
 impl DesktopTransport {
     /// build in the mode derived from `observe` (Observe when true, else Live).
     pub fn new(spec: &ConnectorSpec, observe: bool) -> Result<DesktopTransport, String> {
-        Self::build(spec, if observe { RunMode::Observe } else { RunMode::Live })
+        Self::build(
+            spec,
+            if observe {
+                RunMode::Observe
+            } else {
+                RunMode::Live
+            },
+        )
     }
 
     /// build in an explicit run mode (e.g. `DryRun` for the selection dry-run).
@@ -220,13 +233,12 @@ impl DesktopTransport {
                 let mode = match t.get("match_mode").and_then(Value::as_str) {
                     Some("Segmented") => MatchMode::Segmented,
                     Some("FFT") => MatchMode::FFT,
-                    Some(other) => return Err(format!("{}: unknown match_mode {}", spec.name, other)),
+                    Some(other) => {
+                        return Err(format!("{}: unknown match_mode {}", spec.name, other))
+                    }
                     None => MatchMode::Segmented,
                 };
-                let precision = t
-                    .get("precision")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.9);
+                let precision = t.get("precision").and_then(Value::as_f64).unwrap_or(0.9);
                 let region = t.get("region").and_then(|r| {
                     let a = r.as_array()?;
                     if a.len() != 4 {
@@ -249,10 +261,15 @@ impl DesktopTransport {
                     MatchMode::Segmented => rustautogui::MatchMode::Segmented,
                     MatchMode::FFT => rustautogui::MatchMode::FFT,
                 };
-                let region_opt = info.region.map(|(x, y, w, h)| (x, y, w, h));
-                raw_gui.prepare_template_from_file(&file, region_opt, mm).map_err(|e| {
-                    format!("{}: cannot load template {name} from {file}: {e}", spec.name)
-                })?;
+                let region_opt = info.region;
+                raw_gui
+                    .prepare_template_from_file(&file, region_opt, mm)
+                    .map_err(|e| {
+                        format!(
+                            "{}: cannot load template {name} from {file}: {e}",
+                            spec.name
+                        )
+                    })?;
                 templates.insert(name, info);
             }
         }
@@ -291,7 +308,9 @@ impl DesktopTransport {
                         Some("left") => MouseButton::Left,
                         Some("right") => MouseButton::Right,
                         Some("middle") => MouseButton::Middle,
-                        Some(other) => return Err(format!("{}: unknown button {}", spec.name, other)),
+                        Some(other) => {
+                            return Err(format!("{}: unknown button {}", spec.name, other))
+                        }
                         None => MouseButton::Left,
                     };
                     actions.insert(
@@ -302,9 +321,17 @@ impl DesktopTransport {
                         },
                     );
                 } else if let Some(text) = a.get("type").and_then(Value::as_str) {
-                    actions.insert(name, ActionInfo::Type { text: text.to_string() });
+                    actions.insert(
+                        name,
+                        ActionInfo::Type {
+                            text: text.to_string(),
+                        },
+                    );
                 } else {
-                    return Err(format!("{}: action {name} needs a template or type", spec.name));
+                    return Err(format!(
+                        "{}: action {name} needs a template or type",
+                        spec.name
+                    ));
                 }
             }
         }
@@ -345,7 +372,10 @@ impl DesktopTransport {
                         format!("{}: card slot {name} must be [x, y, w, h]", spec.name)
                     })?;
                     if a.len() != 4 {
-                        return Err(format!("{}: card slot {name} must have 4 values", spec.name));
+                        return Err(format!(
+                            "{}: card slot {name} must have 4 values",
+                            spec.name
+                        ));
                     }
                     card_slots.push((
                         name.clone(),
@@ -387,7 +417,10 @@ impl DesktopTransport {
                         format!("{}: number slot {name} must be [x, y, w, h]", spec.name)
                     })?;
                     if a.len() != 4 {
-                        return Err(format!("{}: number slot {name} must have 4 values", spec.name));
+                        return Err(format!(
+                            "{}: number slot {name} must have 4 values",
+                            spec.name
+                        ));
                     }
                     number_slots.push((
                         name.clone(),
@@ -409,9 +442,9 @@ impl DesktopTransport {
         if let Some(lob) = tr.get("lobby").and_then(Value::as_object) {
             if let Some(rows) = lob.get("rows").and_then(Value::as_array) {
                 for (i, row) in rows.iter().enumerate() {
-                    let o = row
-                        .as_object()
-                        .ok_or_else(|| format!("{}: lobby.rows[{i}] must be an object", spec.name))?;
+                    let o = row.as_object().ok_or_else(|| {
+                        format!("{}: lobby.rows[{i}] must be an object", spec.name)
+                    })?;
                     let name = o
                         .get("name")
                         .and_then(Value::as_str)
@@ -422,7 +455,10 @@ impl DesktopTransport {
                             None => Ok(None),
                             Some(v) => {
                                 let a = v.as_array().ok_or_else(|| {
-                                    format!("{}: lobby.rows[{i}].{key} must be [x,y,w,h]", spec.name)
+                                    format!(
+                                        "{}: lobby.rows[{i}].{key} must be [x,y,w,h]",
+                                        spec.name
+                                    )
                                 })?;
                                 if a.len() != 4 {
                                     return Err(format!(
@@ -497,7 +533,7 @@ impl DesktopTransport {
             .0
             .find_stored_image_on_screen(info.precision as f32, alias)
             .map_err(|e| format!("template search for {name} failed: {e}"))?;
-        Ok(found.and_then(|locs| locs.into_iter().next().map(|(x, y, c)| (x, y, c))))
+        Ok(found.and_then(|locs| locs.into_iter().next()))
     }
 
     /// click at the best match of a template
@@ -510,9 +546,21 @@ impl DesktopTransport {
             .move_mouse_to_pos(x, y, 0.5)
             .map_err(|e| format!("cannot move mouse: {e}"))?;
         match button {
-            MouseButton::Left => self.gui.0.left_click().map_err(|e| format!("cannot click: {e}"))?,
-            MouseButton::Right => self.gui.0.right_click().map_err(|e| format!("cannot click: {e}"))?,
-            MouseButton::Middle => self.gui.0.middle_click().map_err(|e| format!("cannot click: {e}"))?,
+            MouseButton::Left => self
+                .gui
+                .0
+                .left_click()
+                .map_err(|e| format!("cannot click: {e}"))?,
+            MouseButton::Right => self
+                .gui
+                .0
+                .right_click()
+                .map_err(|e| format!("cannot click: {e}"))?,
+            MouseButton::Middle => self
+                .gui
+                .0
+                .middle_click()
+                .map_err(|e| format!("cannot click: {e}"))?,
         }
         Ok(())
     }
@@ -575,7 +623,8 @@ impl DesktopTransport {
                         doc["cards"][name] = json!({"error": "slot out of frame bounds"});
                         continue;
                     }
-                    let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                    let crop =
+                        imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
                     let card = rec.recognize(&crop);
                     doc["cards"][name] = json!({
                         "rank": card.rank,
@@ -592,7 +641,8 @@ impl DesktopTransport {
                         doc["numbers"][name] = json!({"error": "slot out of frame bounds"});
                         continue;
                     }
-                    let crop = imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                    let crop =
+                        imageops::crop_imm(&frame, slot.x, slot.y, slot.w, slot.h).to_image();
                     let r = reader.read(&crop);
                     // `value` is null when the read is unreliable — a wrong number is never emitted.
                     doc["numbers"][name] = json!({
@@ -659,7 +709,7 @@ impl Transport for DesktopTransport {
             return Ok(simulated_response(&op, route));
         }
         match op.as_str() {
-            "state" => self.read_state().map_err(|e| CallError::Other(e)),
+            "state" => self.read_state().map_err(CallError::Other),
             "find" => {
                 let template = route
                     .get("template")
@@ -680,7 +730,7 @@ impl Transport for DesktopTransport {
                 if let Some(action) = route.get("action").and_then(Value::as_str) {
                     self.do_action(action)
                         .map(|_| json!({"ok": true}))
-                        .map_err(|e| CallError::Other(e))?;
+                        .map_err(CallError::Other)?;
                 } else {
                     let template = route
                         .get("template")
@@ -691,9 +741,9 @@ impl Transport for DesktopTransport {
                         "middle" => MouseButton::Middle,
                         _ => MouseButton::Left,
                     };
-                    self.click_template(&template, button)
+                    self.click_template(template, button)
                         .map(|_| json!({"ok": true}))
-                        .map_err(|e| CallError::Other(e))?;
+                        .map_err(CallError::Other)?;
                 }
                 Ok(json!({"ok": true}))
             }
@@ -729,7 +779,11 @@ impl Transport for DesktopTransport {
                     .map_err(|e| CallError::Other(format!("cannot capture screen: {e}")))
             }
             "scroll" => {
-                let amount = route.get("amount").and_then(Value::as_i64).unwrap_or(3).max(0) as u32;
+                let amount = route
+                    .get("amount")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(3)
+                    .max(0) as u32;
                 let dir = value_str(route, "dir", "down")?;
                 let r = match dir.as_str() {
                     "up" => self.gui.0.scroll_up(amount),

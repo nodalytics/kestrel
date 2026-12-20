@@ -187,7 +187,9 @@ pub(crate) fn fit_to_canvas(mask: &GrayImage) -> GrayImage {
 }
 
 /// per-label bounding boxes from a connected-components label image: (label, x, y, w, h).
-fn component_boxes(labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>) -> Vec<(u32, i64, i64, i64, i64)> {
+fn component_boxes(
+    labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>,
+) -> Vec<(u32, i64, i64, i64, i64)> {
     let mut acc: BTreeMap<u32, (i64, i64, i64, i64)> = BTreeMap::new();
     for y in 0..labels.height() {
         for x in 0..labels.width() {
@@ -208,7 +210,14 @@ fn component_boxes(labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>) -> Vec<(u32
         .collect()
 }
 
-fn label_area(labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>, label: u32, bx: i64, by: i64, w: i64, h: i64) -> i64 {
+fn label_area(
+    labels: &image::ImageBuffer<Luma<u32>, Vec<u32>>,
+    label: u32,
+    bx: i64,
+    by: i64,
+    w: i64,
+    h: i64,
+) -> i64 {
     let mut a = 0i64;
     for y in by..by + h {
         for x in bx..bx + w {
@@ -283,7 +292,13 @@ fn normalize_rank_glyph(region: &GrayImage) -> Option<GrayImage> {
         {
             continue;
         }
-        comps.push(Comp { label, x: bx, y: by, w: cw, h: ch });
+        comps.push(Comp {
+            label,
+            x: bx,
+            y: by,
+            w: cw,
+            h: ch,
+        });
     }
     if comps.is_empty() {
         return None;
@@ -323,8 +338,14 @@ fn normalize_rank_glyph(region: &GrayImage) -> Option<GrayImage> {
             }
         }
     }
-    let sub =
-        imageops::crop_imm(&mask, uni.0 as u32, uni.1 as u32, uni.2 as u32, uni.3 as u32).to_image();
+    let sub = imageops::crop_imm(
+        &mask,
+        uni.0 as u32,
+        uni.1 as u32,
+        uni.2 as u32,
+        uni.3 as u32,
+    )
+    .to_image();
     Some(fit_to_canvas(&sub))
 }
 
@@ -402,7 +423,7 @@ fn normalize_suit_symbol(image: &GrayImage) -> Option<GrayImage> {
     let mut best: Option<(u32, i64, i64, i64, i64, i64)> = None; // label,x,y,w,h,area
     for (label, bx, by, cw, ch) in component_boxes(&labels) {
         let a = label_area(&labels, label, bx, by, cw, ch);
-        if best.map_or(true, |b| a > b.5) {
+        if best.is_none_or(|b| a > b.5) {
             best = Some((label, bx, by, cw, ch, a));
         }
     }
@@ -574,7 +595,11 @@ fn load_glyph_dir(dir: &Path, alias_ten: bool) -> Result<Vec<(String, GrayImage)
             None => continue,
         };
         let head = stem.split('_').next().unwrap_or(&stem).to_string();
-        let label = if alias_ten && head == "T" { "10".to_string() } else { head };
+        let label = if alias_ten && head == "T" {
+            "10".to_string()
+        } else {
+            head
+        };
         let img = match image::open(&p) {
             Ok(i) => i.to_luma8(),
             Err(_) => continue,
@@ -652,7 +677,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(c.code().as_deref(), Some("Ah"));
-        let rejected = RecognizedCard { rank: Some("A".into()), suit: None, ..Default::default() };
+        let rejected = RecognizedCard {
+            rank: Some("A".into()),
+            suit: None,
+            ..Default::default()
+        };
         assert_eq!(rejected.code(), None);
     }
 
@@ -683,20 +712,54 @@ mod tests {
         let rec = CardRecognizer::load(
             &cards_dir.join(&rank_sub),
             &cards_dir.join(&suit_sub),
-            CardConfig { rank_floor: 0.80, ..Default::default() },
+            CardConfig {
+                rank_floor: 0.80,
+                ..Default::default()
+            },
         )
         .expect("load templates");
 
         // (frame, slot [x,y,w,h], expected rank, expected suit) — None = should be rejected.
         // ranks_vm has only {3,4,7,8,A,K,Q}: 9 and T have no template, so those ranks reject.
         // suits_vm diamonds/spades templates are known-bad, so 8d/8s suits are not asserted.
+        #[allow(clippy::type_complexity)]
         let cases: &[(&str, (u32, u32, u32, u32), Option<&str>, Option<&str>)] = &[
-            ("6max_flop_8c9h3h_1280x800.png", (428, 314, 86, 116), Some("8"), Some("clubs")),
-            ("6max_flop_8c9h3h_1280x800.png", (518, 314, 88, 116), None, Some("hearts")),
-            ("6max_flop_8c9h3h_1280x800.png", (600, 314, 100, 116), Some("3"), Some("hearts")),
-            ("6max_flop_Tc8d8s_1280x800.png", (428, 314, 86, 116), None, Some("clubs")),
-            ("6max_flop_Tc8d8s_1280x800.png", (518, 314, 88, 116), Some("8"), None),
-            ("6max_flop_Tc8d8s_1280x800.png", (600, 314, 100, 116), Some("8"), None),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (428, 314, 86, 116),
+                Some("8"),
+                Some("clubs"),
+            ),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (518, 314, 88, 116),
+                None,
+                Some("hearts"),
+            ),
+            (
+                "6max_flop_8c9h3h_1280x800.png",
+                (600, 314, 100, 116),
+                Some("3"),
+                Some("hearts"),
+            ),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (428, 314, 86, 116),
+                None,
+                Some("clubs"),
+            ),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (518, 314, 88, 116),
+                Some("8"),
+                None,
+            ),
+            (
+                "6max_flop_Tc8d8s_1280x800.png",
+                (600, 314, 100, 116),
+                Some("8"),
+                None,
+            ),
         ];
         for (frame, (x, y, w, h), exp_rank, exp_suit) in cases {
             let path = frames.join(frame);

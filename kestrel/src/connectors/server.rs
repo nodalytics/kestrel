@@ -21,8 +21,8 @@ use super::json_util::{
     contains, dump_indent1, get_f64, get_str, type_name, value_bool, value_f64, value_int,
     value_str,
 };
-use super::opponents::{self, OpponentBook};
 use super::observe_score::PaperTrade;
+use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use super::store::Store;
 use crate::core::buckets::buckets_init;
@@ -2718,9 +2718,11 @@ mod tests {
 
     #[test]
     fn score_slot_not_clobbered_by_state() {
-        let mut s = super::TableState::default();
-        s.scorer = Some(super::PaperTrade::new());
-        s.state = serde_json::json!({"type": "decision", "sentinel": 1});
+        let mut s = super::TableState {
+            scorer: Some(super::PaperTrade::new()),
+            state: serde_json::json!({"type": "decision", "sentinel": 1}),
+            ..Default::default()
+        };
         // decision: scorer updates, no observe_score emitted, score stays null, state untouched
         let out = super::update_score(
             &mut s,
@@ -2739,13 +2741,23 @@ mod tests {
         assert_eq!(out["type"], "observe_score");
         assert_eq!(s.score["decisions"], 1);
         assert_eq!(s.score["hands"], 1);
-        assert_eq!(s.state["sentinel"], 1, "the score must go to its own slot, not clobber state");
+        assert_eq!(
+            s.state["sentinel"], 1,
+            "the score must go to its own slot, not clobber state"
+        );
     }
 
     #[test]
     fn sessions_observe_field() {
-        assert!(super::session_observe(&serde_json::json!({"observe": true})));
-        assert!(!super::session_observe(&serde_json::json!({})), "absent must be false (no silent dry run)");
-        assert!(!super::session_observe(&serde_json::json!({"observe": false})));
+        assert!(super::session_observe(
+            &serde_json::json!({"observe": true})
+        ));
+        assert!(
+            !super::session_observe(&serde_json::json!({})),
+            "absent must be false (no silent dry run)"
+        );
+        assert!(!super::session_observe(
+            &serde_json::json!({"observe": false})
+        ));
     }
 }

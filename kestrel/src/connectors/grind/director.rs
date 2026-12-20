@@ -480,7 +480,11 @@ mod tests {
         assert_eq!(st.game_intent_count().unwrap(), 1);
         let edges = st.game_result_edges("spin").unwrap();
         assert_eq!(edges.len(), 1);
-        assert!((edges[0] - (1.0 - BASE_EV)).abs() < 1e-9, "edge={}", edges[0]);
+        assert!(
+            (edges[0] - (1.0 - BASE_EV)).abs() < 1e-9,
+            "edge={}",
+            edges[0]
+        );
         assert_eq!(t.commits, 0); // run_live issues no commit ops directly
     }
 
@@ -507,7 +511,11 @@ mod tests {
             }]
         );
         let edges = st.game_result_edges("spin").unwrap();
-        assert!((edges[0] - (-1.0 - BASE_EV)).abs() < 1e-9, "edge={}", edges[0]);
+        assert!(
+            (edges[0] - (-1.0 - BASE_EV)).abs() < 1e-9,
+            "edge={}",
+            edges[0]
+        );
         assert!(edges[0] < 0.0);
     }
 
