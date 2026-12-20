@@ -126,6 +126,6 @@ Kestrel on a stream of its own, checks every file against its `model.json` as a 
 | `GET /v1/gossip/profiles?platform=P[&player=U]` | opponent profiles merged over the fleet |
 | `GET /v1/gossip/models` | models announced by the fleet |
 | `POST /v1/gossip/models/install` | install one (above) |
-| `GET /v1/gossip/calibration?platform=P[&limit=N]` | finished hands, for calibrating hand reading |
+| `GET /v1/gossip/calibration?platform=P[&limit=N][&ranges=0.2]` | finished hands, for calibrating hand reading; with `ranges` (0.1 or 0.2), each player's calibrated range too (at most 200 hands) |
 | `GET /v1/gossip/ideas[?limit=N]`, `POST /v1/gossip/ideas {"title", "text", "tags", "by"}` | ideas, newest first |
 | `POST /v1/gossip/live {"topic", "data"}` | a live event to the whole fleet |

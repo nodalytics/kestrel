@@ -17,6 +17,7 @@ pub mod ninemax_spot;
 pub mod play_rules;
 pub mod practice;
 pub mod random;
+pub mod ranges;
 pub mod resolve;
 pub mod table;
 pub mod texassolver;
