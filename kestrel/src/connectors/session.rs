@@ -402,6 +402,12 @@ fn get<'a>(j: &'a Value, k: &str) -> &'a Value {
     j.get(k).unwrap_or(&Value::Null)
 }
 
+/// true for the `{simulated:true,…}` marker the desktop transport returns in observe mode instead
+/// of performing a mutating op — the driver uses it to skip the execute-result handling.
+fn is_simulated(result: &Value) -> bool {
+    result.get("simulated").and_then(Value::as_bool).unwrap_or(false)
+}
+
 fn append(path: &str, line: &Value) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -480,6 +486,15 @@ pub fn run_session(
     }
     if spec.players != 2 {
         return Err(format!("{}: the acpc codec is heads-up", spec.name));
+    }
+    if plan.observe {
+        // observe (paper-trading) is for live-table connectors (structured codec), where someone
+        // else advances the hand. An acpc session only advances when WE act, so with execution
+        // suppressed there is nothing to observe. Fail fast rather than stall.
+        return Err(format!(
+            "{}: observe mode runs on live-table (structured) connectors, not acpc",
+            spec.name
+        ));
     }
     let mut sum = SessionSummary::default(); // before the transport: it counts the outages
     let outages = Arc::new(AtomicI32::new(0));
@@ -1624,26 +1639,30 @@ pub fn run_ninemax_session(
         };
         let mut ar = send(&pick, &mut tr, &mut vars, &mut nonce)?;
         fallback_stage = if stream { 1 } else { 0 };
-        keep_token(&ar, &mut vars)?;
-        let why = platform_error(&ar)?;
-        if !why.is_empty() {
-            sum.fallbacks += 1;
-            append(
-                &format!("{}/refused.jsonl", plan.out_dir),
-                &json!({"sent": {"action": vars.get("action").cloned().unwrap_or_default(),
-                                 "amount": vars.get("amount").cloned().unwrap_or_default()},
-                        "why": why, "options": adv.to_json()["options"], "state": r}),
-            );
-            ar = send(&check(), &mut tr, &mut vars, &mut nonce)?;
+        // observe mode: send() returned a {simulated:true} marker — nothing was executed, so there
+        // is no token to keep and no refusal to handle. Skip straight to recording the decision.
+        if !is_simulated(&ar) {
             keep_token(&ar, &mut vars)?;
-            if !platform_error(&ar)?.is_empty() {
-                let fold = NMOption {
-                    action: "fold".into(),
-                    slot: 0,
-                    label: "fold".into(),
-                    ..check()
-                };
-                send(&fold, &mut tr, &mut vars, &mut nonce)?;
+            let why = platform_error(&ar)?;
+            if !why.is_empty() {
+                sum.fallbacks += 1;
+                append(
+                    &format!("{}/refused.jsonl", plan.out_dir),
+                    &json!({"sent": {"action": vars.get("action").cloned().unwrap_or_default(),
+                                     "amount": vars.get("amount").cloned().unwrap_or_default()},
+                            "why": why, "options": adv.to_json()["options"], "state": r}),
+                );
+                ar = send(&check(), &mut tr, &mut vars, &mut nonce)?;
+                keep_token(&ar, &mut vars)?;
+                if !platform_error(&ar)?.is_empty() {
+                    let fold = NMOption {
+                        action: "fold".into(),
+                        slot: 0,
+                        label: "fold".into(),
+                        ..check()
+                    };
+                    send(&fold, &mut tr, &mut vars, &mut nonce)?;
+                }
             }
         }
         acted_at = key;
@@ -1680,6 +1699,17 @@ pub fn run_ninemax_session(
             .as_array_mut()
             .expect("a list")
             .push(d);
+        if plan.observe {
+            // paper-trading log: the advised action + its options and the spot as the model saw it.
+            // The outcome is the subsequent decisions (next advancing `key`) and the hand's record
+            // in hands.jsonl, joined on `hand`.
+            append(
+                &format!("{}/observe.jsonl", plan.out_dir),
+                &json!({"type": "decision", "observe": true, "hand": hand, "street": street,
+                        "chose": chose, "options": opts, "hole": hole, "spot": adv.view,
+                        "model": plan.model}),
+            );
+        }
         if plan.store.is_some() && !adv.embedding.is_empty() {
             // the spot as the network saw it, for finding similar spots later
             st.cur_spots.push(Spot {
@@ -1762,5 +1792,12 @@ mod observe_tests {
     fn session_plan_defaults_observe_false() {
         let plan = SessionPlan::default();
         assert!(!plan.observe, "observe must default to false (no accidental dry-run)");
+    }
+
+    #[test]
+    fn is_simulated_detects_marker() {
+        assert!(is_simulated(&json!({"simulated": true})));
+        assert!(!is_simulated(&json!({"simulated": false})));
+        assert!(!is_simulated(&json!({"ok": true})));
     }
 }
