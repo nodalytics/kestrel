@@ -329,6 +329,26 @@ impl Store {
         Ok(())
     }
 
+    /// record a realized game result (Phase 1b): `net` is the scraped-balance
+    /// delta (→ `cashout`), `edge` the realized ev adjustment the prior reads.
+    pub fn add_game_result(
+        &self,
+        format: &str,
+        name: &str,
+        buyin: f64,
+        net: f64,
+        edge: f64,
+        ts: i64,
+    ) -> Result<(), String> {
+        self.conn()
+            .execute(
+                "INSERT INTO game_results (ts, format, name, buyin, cashout, edge) VALUES (?, ?, ?, ?, ?, ?)",
+                params![ts, format, name, buyin, net, edge],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
     /// how many intents have been logged (for tests / telemetry)
     pub fn game_intent_count(&self) -> Result<i64, String> {
         self.conn()
@@ -697,4 +717,18 @@ fn normal_absolute(p: &Path) -> String {
         s.push('/'); // lexically_normal keeps a trailing separator
     }
     s
+}
+
+#[cfg(test)]
+mod game_result_tests {
+    use super::*;
+
+    #[test]
+    fn add_game_result_roundtrips_edge() {
+        let dir = std::env::temp_dir().join(format!("kstore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        st.add_game_result("spin", "s", 5.0, 2.5, 0.123, 1).unwrap();
+        assert_eq!(st.game_result_edges("spin").unwrap(), vec![0.123]);
+    }
 }
