@@ -673,6 +673,65 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
     Ok(serve_or_report(&o))
 }
 
+/// read the live balance through the transport's `state` op (money-safe: an unreadable
+/// or unreliable balance becomes `Unreadable`, which halts the loop rather than guessing).
+fn read_balance_via_state(
+    t: &mut dyn kestrel::connectors::connector::Transport,
+) -> kestrel::core::game_select::bankroll::Balance {
+    use kestrel::connectors::connector::Vars;
+    use kestrel::connectors::digit_vision::NumberReading;
+    let vars = Vars::new();
+    let st = match t.call(&serde_json::json!({"op": "state"}), &vars) {
+        Ok(v) => v,
+        Err(_) => return kestrel::core::game_select::bankroll::Balance::Unreadable,
+    };
+    let b = &st["numbers"]["balance"];
+    let reading = NumberReading {
+        value: b["value"].as_f64(),
+        text: b["text"].as_str().unwrap_or("").to_string(),
+        reliable: b["reliable"].as_bool().unwrap_or(false),
+    };
+    kestrel::connectors::grind::balance::balance_of(&reading)
+}
+
+/// build the Spin EV model from the connector's configured spin payout table
+/// (`grind.spin`): `{multipliers:[[prob,mult],…], rake, avg_secs}` — data, not scraped.
+fn spin_ev_from_spec(
+    spec: &kestrel::connectors::connector::ConnectorSpec,
+) -> Result<kestrel::core::game_select::edge::SpinEv, String> {
+    let g = &spec.raw["grind"]["spin"];
+    let arr = g["multipliers"]
+        .as_array()
+        .ok_or_else(|| format!("{}: grind.spin.multipliers missing", spec.name))?;
+    let mut multipliers = Vec::new();
+    for pm in arr {
+        let a = pm
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| format!("{}: grind.spin.multipliers entries must be [prob, mult]", spec.name))?;
+        let p = a[0].as_f64().ok_or_else(|| format!("{}: spin prob not a number", spec.name))?;
+        let m = a[1].as_f64().ok_or_else(|| format!("{}: spin mult not a number", spec.name))?;
+        multipliers.push((p, m));
+    }
+    Ok(kestrel::core::game_select::edge::SpinEv {
+        multipliers,
+        rake: g["rake"].as_f64().unwrap_or(0.0),
+        avg_secs: g["avg_secs"].as_f64().unwrap_or(180.0),
+    })
+}
+
+/// one `Outcome` as a JSON line for the `grind` CLI.
+fn outcome_json(o: &kestrel::connectors::grind::director::Outcome) -> String {
+    use kestrel::connectors::grind::director::Outcome::*;
+    match o {
+        WouldEnter { name, buyin } => {
+            serde_json::json!({"outcome": "would_enter", "name": name, "buyin": buyin}).to_string()
+        }
+        Idle => serde_json::json!({"outcome": "idle"}).to_string(),
+        Halted { reason } => serde_json::json!({"outcome": "halted", "reason": reason}).to_string(),
+    }
+}
+
 /// kestreld check CONNECTOR, and kestreld play CONNECTOR ...: a session against a platform
 fn connector_command(args: &[String]) -> Result<i32, String> {
     if args.len() < 3 {
@@ -693,6 +752,45 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 println!("  reads env  {e}");
             }
             return Ok(0);
+        }
+        if cmd == "grind" {
+            use kestrel::connectors::connector::make_transport_mode;
+            use kestrel::connectors::desktop::RunMode;
+            use kestrel::connectors::grind::cli::parse_grind_args;
+            use kestrel::connectors::grind::director::{run_dry, Breaker, DirectorCfg, Outcome};
+            use kestrel::connectors::grind::ledger::GameLedger;
+            use kestrel::connectors::grind::scan::LobbyCfg;
+            use kestrel::core::game_select::bankroll::{Balance, BankrollPolicy};
+
+            let ga = parse_grind_args(&args[1..])?;
+            // dry-run transport: reads + scroll-to-scan only; every commit op is suppressed.
+            let mut transport = make_transport_mode(&spec, RunMode::DryRun)?;
+            let db_path = ga.db.clone().unwrap_or_else(|| s(&data_dir().join("kestrel.db")));
+            let store = Store::open(&db_path)?;
+            let ledger = GameLedger { store: &store };
+            let edge = spin_ev_from_spec(&spec)?;
+            let cfg = DirectorCfg {
+                lobby: LobbyCfg { rows_per_page: 1, max_pages: 8, action_budget: 64 },
+                policy: BankrollPolicy { floor: ga.floor, ..Default::default() },
+                breaker: Breaker { max_cycles: ga.max_cycles, max_session_secs: 3600 },
+                edge: &edge,
+            };
+            let start = std::time::Instant::now();
+            let clock = move || start.elapsed().as_secs();
+            let read_balance =
+                |t: &mut dyn kestrel::connectors::connector::Transport| -> Balance {
+                    read_balance_via_state(t)
+                };
+            let outcomes = run_dry(&mut *transport, &cfg, &ledger, read_balance, &clock)?;
+            let mut halted = false;
+            for o in &outcomes {
+                println!("{}", outcome_json(o));
+                if matches!(o, Outcome::Halted { .. }) {
+                    halted = true;
+                }
+            }
+            let _ = std::io::stdout().flush();
+            return Ok(if halted { 1 } else { 0 });
         }
         if cmd != "play" {
             return Ok(usage());
