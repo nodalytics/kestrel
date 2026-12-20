@@ -1,17 +1,18 @@
-//! `kestreld grind` argument parsing (Phase 1a: dry-run only).
+//! `kestreld grind` argument parsing: `--dry-run` (Phase 1a) or `--live` (Phase 1b).
 
 /// Parsed `grind` arguments.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GrindArgs {
     pub connector: String,
     pub dry_run: bool,
+    pub live: bool,
     pub db: Option<String>,
     pub max_cycles: u32,
     pub floor: f64,
 }
 
-/// Parse `grind <connector> [--dry-run] [--db PATH] [--max-cycles N] [--floor F]`.
-/// Phase 1a refuses a live grind: `--dry-run` is required.
+/// Parse `grind <connector> (--dry-run | --live) [--db PATH] [--max-cycles N] [--floor F]`.
+/// Exactly one mode is required; `--dry-run` and `--live` are mutually exclusive.
 pub fn parse_grind_args(args: &[String]) -> Result<GrindArgs, String> {
     // args[0] == "grind"; args[1] == connector file; the rest are flags.
     let connector = match args.get(1) {
@@ -26,6 +27,7 @@ pub fn parse_grind_args(args: &[String]) -> Result<GrindArgs, String> {
     let mut out = GrindArgs {
         connector,
         dry_run: false,
+        live: false,
         db: None,
         max_cycles: 1,
         floor: 0.0,
@@ -35,6 +37,10 @@ pub fn parse_grind_args(args: &[String]) -> Result<GrindArgs, String> {
         match args[i].as_str() {
             "--dry-run" => {
                 out.dry_run = true;
+                i += 1;
+            }
+            "--live" => {
+                out.live = true;
                 i += 1;
             }
             "--db" => {
@@ -56,8 +62,11 @@ pub fn parse_grind_args(args: &[String]) -> Result<GrindArgs, String> {
             other => return Err(format!("grind: unknown argument {other}")),
         }
     }
-    if !out.dry_run {
-        return Err("live grind is not available until Phase 1b; pass --dry-run".into());
+    if out.dry_run && out.live {
+        return Err("grind: pass only one of --dry-run / --live".into());
+    }
+    if !out.dry_run && !out.live {
+        return Err("grind needs a mode: --dry-run or --live".into());
     }
     Ok(out)
 }
@@ -67,9 +76,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grind_requires_dry_run_in_phase_1a() {
-        assert!(parse_grind_args(&["grind".into(), "c.yaml".into()]).is_err()); // live not allowed yet
+    fn grind_requires_a_mode() {
+        assert!(parse_grind_args(&["grind".into(), "c.yaml".into()]).is_err()); // a mode is required
         let a = parse_grind_args(&["grind".into(), "c.yaml".into(), "--dry-run".into()]).unwrap();
         assert!(a.dry_run && a.connector == "c.yaml");
+    }
+
+    #[test]
+    fn grind_live_flag_and_mode_exclusivity() {
+        // --live alone is valid now that Phase 1b exists
+        let a = parse_grind_args(&["grind".into(), "c.yaml".into(), "--live".into()]).unwrap();
+        assert!(a.live && !a.dry_run);
+        // both modes at once is rejected
+        assert!(parse_grind_args(&[
+            "grind".into(),
+            "c.yaml".into(),
+            "--dry-run".into(),
+            "--live".into()
+        ])
+        .is_err());
     }
 }
