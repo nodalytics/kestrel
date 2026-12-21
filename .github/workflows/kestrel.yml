@@ -22,7 +22,8 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-22.04, name: linux-x86_64}  # the older glibc, so the binaries run on more systems
-          - {os: macos-15, name: macos-arm64}  # macos-14 maps to a runner size this org does not have
+          # macOS build temporarily disabled 2026-12-21 (slow CI; macOS support on hold) — re-enable this line later.
+          # - {os: macos-15, name: macos-arm64}  # macos-14 maps to a runner size this org does not have
           - {os: windows-latest, name: windows-x86_64}
     runs-on: ${{ matrix.os }}
     defaults:
