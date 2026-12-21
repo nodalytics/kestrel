@@ -626,3 +626,153 @@ fn a_peer_added_to_the_file_is_dialled_without_a_restart() {
     a.stop();
     b.stop();
 }
+
+/// an in-play envelope: the emitter's own two cards, named by its own platform id
+fn inplay_ev(table: &str, hand: &str, id: &str, cards: &[&str]) -> Value {
+    json!({"platform": "p", "table": table, "hand": hand, "id": id, "cards": cards})
+}
+
+#[test]
+fn inplay_envelope_is_validated() {
+    let ok = inplay_ev("t-1", "h-1", "kestrel", &["Ah", "Kd"]);
+    assert_eq!(
+        inplay_envelope(&ok).map(|(k, id, c)| (k.table, k.hand, id, c)),
+        Some((
+            "t-1".into(),
+            "h-1".into(),
+            "kestrel".into(),
+            ["Ah".to_string(), "Kd".to_string()]
+        ))
+    );
+    for (why, v) in [
+        (
+            "no platform",
+            json!({"table": "t", "hand": "h", "id": "a", "cards": ["Ah", "Kd"]}),
+        ),
+        ("empty table", inplay_ev("", "h", "a", &["Ah", "Kd"])),
+        (
+            "no hand",
+            json!({"platform": "p", "table": "t", "id": "a", "cards": ["Ah", "Kd"]}),
+        ),
+        (
+            "no id",
+            json!({"platform": "p", "table": "t", "hand": "h", "cards": ["Ah", "Kd"]}),
+        ),
+        (
+            "one card",
+            json!({"platform": "p", "table": "t", "hand": "h", "id": "a", "cards": ["Ah"]}),
+        ),
+        (
+            "three cards",
+            json!({"platform": "p", "table": "t", "hand": "h", "id": "a", "cards": ["Ah", "Kd", "Qs"]}),
+        ),
+        (
+            "a bad card",
+            json!({"platform": "p", "table": "t", "hand": "h", "id": "a", "cards": ["Ah", "Xz"]}),
+        ),
+        (
+            "the same card twice",
+            json!({"platform": "p", "table": "t", "hand": "h", "id": "a", "cards": ["Ah", "Ah"]}),
+        ),
+        (
+            "cards not a list",
+            json!({"platform": "p", "table": "t", "hand": "h", "id": "a", "cards": "AhKd"}),
+        ),
+    ] {
+        assert!(inplay_envelope(&v).is_none(), "{why}");
+    }
+}
+
+#[test]
+fn inplay_inbox_keeps_hands_by_table_and_hand() {
+    let d = tmp();
+    let a = up(&d, "a", FLEET, &[]);
+    let b = up(&d, "b", FLEET, &[addr(&a)]);
+    assert!(until(5000, || a.peer_count() >= 1 && b.peer_count() >= 1));
+    // two Kestrels share a table: both hands land in the peer's inbox under the same key
+    a.live(
+        INPLAY_TOPIC,
+        &inplay_ev("t-1", "h-1", "kestrel-a", &["Ah", "Kd"]),
+    )
+    .unwrap();
+    a.live(
+        INPLAY_TOPIC,
+        &inplay_ev("t-1", "h-1", "kestrel-b", &["Qs", "Qh"]),
+    )
+    .unwrap();
+    // and another table, another hand: neither leaks into the first
+    a.live(
+        INPLAY_TOPIC,
+        &inplay_ev("t-2", "h-1", "kestrel-c", &["2c", "7d"]),
+    )
+    .unwrap();
+    a.live(
+        INPLAY_TOPIC,
+        &inplay_ev("t-1", "h-2", "kestrel-a", &["3c", "4d"]),
+    )
+    .unwrap();
+    let k = |table: &str, hand: &str| InPlayKey {
+        platform: "p".into(),
+        table: table.into(),
+        hand: hand.into(),
+    };
+    assert!(
+        until(2000, || b.inplay(&k("t-1", "h-1")).len() == 2
+            && b.inplay(&k("t-2", "h-1")).len() == 1
+            && b.inplay(&k("t-1", "h-2")).len() == 1),
+        "the in-play hands did not reach b"
+    );
+    assert_eq!(b.inplay(&k("t-1", "h-1"))["kestrel-a"], ["Ah", "Kd"]);
+    assert_eq!(b.inplay(&k("t-1", "h-1"))["kestrel-b"], ["Qs", "Qh"]);
+    assert_eq!(b.inplay(&k("t-2", "h-1"))["kestrel-c"], ["2c", "7d"]);
+    assert_eq!(b.inplay(&k("t-1", "h-2"))["kestrel-a"], ["3c", "4d"]);
+    assert!(b.inplay(&k("t-1", "h-3")).is_empty(), "no such hand");
+    assert!(b.inplay(&k("t-9", "h-1")).is_empty(), "no such table");
+    // a bad envelope is dropped, not stored
+    a.live(INPLAY_TOPIC, &inplay_ev("t-1", "h-4", "bad", &["Ah"]))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(b.inplay(&k("t-1", "h-4")).is_empty());
+    // the emitter's own inbox does not echo its own hand back to it
+    assert!(a.inplay(&k("t-1", "h-1")).is_empty());
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn inplay_events_reach_the_fleet_within_the_gate() {
+    // in play means now: the publish-to-inbox round trip is measured, and it must stay in the low ms
+    let d = tmp();
+    let a = up(&d, "a", FLEET, &[]);
+    let b = up(&d, "b", FLEET, &[addr(&a)]);
+    assert!(until(5000, || a.peer_count() >= 1 && b.peer_count() >= 1));
+    let gate_ms = 50;
+    for round in 0..5u64 {
+        let hand = format!("h-{round}");
+        let k = InPlayKey {
+            platform: "p".into(),
+            table: "t-1".into(),
+            hand: hand.clone(),
+        };
+        let t0 = Instant::now();
+        a.live(
+            INPLAY_TOPIC,
+            &inplay_ev("t-1", &hand, "kestrel-a", &["Ah", "Kd"]),
+        )
+        .unwrap();
+        assert!(
+            until(2000, || b.inplay(&k).contains_key("kestrel-a")),
+            "round {round}: the hand did not reach b in 2 s"
+        );
+        let ms = t0.elapsed().as_millis();
+        println!("    in-play round {round}: publish to inbox in {ms} ms");
+        assert!(
+            ms < gate_ms as u128,
+            "round {round}: {ms} ms is past the {gate_ms} ms gate"
+        );
+    }
+    a.stop();
+    b.stop();
+    let _ = std::fs::remove_dir_all(&d);
+}

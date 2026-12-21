@@ -72,6 +72,9 @@ pub struct NMSpot {
     pub shove_rates: BTreeMap<String, f64>,
     pub aggression: BTreeMap<String, f64>,
     pub open_bet: BTreeMap<String, f64>,
+    /// the hole cards a co-seated Kestrel published in play (player id -> the two cards, as the
+    /// platform names them); the search deals them to that seat in every deal and stops reading it
+    pub known: BTreeMap<String, [String; 2]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -679,6 +682,21 @@ pub fn ninemax_decide(
                         }
                     }
                 }
+            }
+            // the fleet's in-play events: a co-seated Kestrel's hand is known exactly, not ranged
+            if !sp.known.is_empty() {
+                let mut kn = std::collections::BTreeMap::new();
+                for (id, c) in &sp.known {
+                    let s = seat_of(id);
+                    if s < 0 || s as usize == me {
+                        return fail(
+                            adv,
+                            format!("a known hand for {} is not a seated opponent", id),
+                        );
+                    }
+                    kn.insert(s as usize, [card_from(&c[0])?, card_from(&c[1])?]);
+                }
+                sc.known = kn;
             }
             // a spot search cannot deal: the network's own policy
             if let Ok(r) = ninemax_search(net, &t, &ctx, &hist, me, [cards[0], cards[1]], bd, &sc) {

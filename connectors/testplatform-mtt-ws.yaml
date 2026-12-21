@@ -38,6 +38,7 @@ events:
 
 fields:                        # as testplatform-mtt.yaml, read from the pushed document
   me: /you
+  table: /table                # this table's id: names the in-play hands shared at it
   hand: /hand/id
   players: {at: /hand/players, items: {id: /name, stack: /start_stack}}   # seat order, chips at the hand's start
   button: /hand/button

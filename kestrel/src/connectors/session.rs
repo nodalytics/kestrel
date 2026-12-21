@@ -15,6 +15,7 @@ use super::codec_acpc::{self, Game};
 use super::connector::{
     make_transport, patient, render, CallError, ConnectorSpec, Transport, Vars,
 };
+use super::gossip::{Gossip, InPlayKey, INPLAY_TOPIC};
 use super::json_util::{
     contains, dump_indent1, get_f64, get_int, get_str, id_of, json_eq, pairs, pointer_tokens, ptr,
     set_key, value_bool, value_f64, value_i64, value_int, value_str,
@@ -56,6 +57,8 @@ pub struct SessionPlan<'a> {
     /// observe-only / paper-trading: advise moves and log them to observe.jsonl, never execute them
     /// (the desktop transport performs no mutating op; structured/live-table connectors only).
     pub observe: bool,
+    /// the fleet to share in-play hands with (none: no in-play sharing)
+    pub gossip: Option<Arc<Gossip>>,
 }
 
 impl Default for SessionPlan<'_> {
@@ -75,6 +78,7 @@ impl Default for SessionPlan<'_> {
             search_robust: false,
             search_exploit: false,
             observe: false,
+            gossip: None,
         }
     }
 }
@@ -306,6 +310,14 @@ pub fn cards(j: &Value) -> Result<Vec<String>, String> {
         _ => {}
     }
     Ok(v)
+}
+
+/// our own hole cards from the table document, when the connector names them and there are exactly two
+fn inplay_hole(r: &Value, fields: &Value) -> Option<[String; 2]> {
+    let Ok(h) = at(r, fields, "hole").and_then(|v| cards(&v)) else {
+        return None;
+    };
+    (h.len() == 2).then(|| [h[0].clone(), h[1].clone()])
 }
 
 /// the mean of x and a 95% interval by 1,000 bootstrap resamples (mt19937_64 seeded 1, as the C++)
@@ -1097,6 +1109,7 @@ pub fn run_ninemax_session(
     }
 
     let mut acted_at = String::new();
+    let mut inplay_hand = String::new(); // the last hand we published in play to the fleet
     let my_start = |sp: &NMSpot| {
         sp.players
             .iter()
@@ -1466,6 +1479,22 @@ pub fn run_ninemax_session(
                 }
             }
         }
+        // in play: the moment our hole cards are visible, publish the hand to the fleet, once per
+        // hand — a co-seated Kestrel reads it from its first decision, its own or not
+        if let Some(g) = plan.gossip.as_ref() {
+            if let Ok(table) = at(&r, &fields, "table").map(|v| id_of(&v)) {
+                if !table.is_empty() && hand != inplay_hand {
+                    if let Some(hole) = inplay_hole(&r, &fields) {
+                        let _ = g.live(
+                            INPLAY_TOPIC,
+                            &json!({"platform": spec.name, "table": table, "hand": hand,
+                                    "id": sp.me, "cards": hole}),
+                        );
+                        inplay_hand = hand.clone();
+                    }
+                }
+            }
+        }
         let not_ours = if stream {
             !turn_event
         } else {
@@ -1613,6 +1642,23 @@ pub fn run_ninemax_session(
                 let ob = open_bet_rate(n("open_bets_n")?, n("open_chances")?);
                 if ob >= 0.0 {
                     sp.open_bet.insert(p.id.clone(), ob);
+                }
+            }
+        }
+        // in play: the hands the fleet published for this very hand — a co-seated Kestrel's cards
+        // are known exactly, not a range, and the search deals them in every deal
+        if let Some(g) = plan.gossip.as_ref() {
+            if let Ok(table) = at(&r, &fields, "table").map(|v| id_of(&v)) {
+                if !table.is_empty() {
+                    for (pid, hole) in g.inplay(&InPlayKey {
+                        platform: spec.name.to_string(),
+                        table,
+                        hand: hand.clone(),
+                    }) {
+                        if pid != sp.me && sp.players.iter().any(|p| p.id == pid) {
+                            sp.known.insert(pid.clone(), hole.clone());
+                        }
+                    }
                 }
             }
         }

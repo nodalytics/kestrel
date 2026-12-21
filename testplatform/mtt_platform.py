@@ -56,6 +56,7 @@ class BotTable(Tournament):
     """One of the other tables: bots only, a hand at a time, chips shared with the tournament."""
 
     def __init__(self, ring, mtt):
+        self.table = None  # the client's table carries the id; a bot table is never shown
         self.mtt, self.use_ante, self.outbox, self.board_seen, self.last = mtt, True, None, 0, None
         self.memory, self.rng, self.kind, self.chips, self.names = mtt.memory, mtt.rng, mtt.kind, mtt.chips, mtt.names
         self.ring, self.me, self.places, self.state, self.hands = ring, None, {}, None, 0
@@ -80,7 +81,8 @@ class BotTable(Tournament):
 class MTT(Tournament):
     """The client's tournament: its own table is self.ring; the other tables are self.others."""
 
-    def __init__(self, name, tables, paid, rng, field=True, outbox=None, memory=None):
+    def __init__(self, name, tables, paid, rng, field=True, outbox=None, memory=None, table=None):
+        self.table = table  # this table's id: it names the in-play hands Kestrels share at it
         self.use_ante, self.outbox, self.board_seen, self.last = True, outbox, 0, None
         self.memory = memory if memory is not None else {}
         self.rng, self.me, self.field_on = rng, name, field
@@ -169,8 +171,10 @@ class MTT(Tournament):
         left = self.alive()
         if self.me in self.places:
             p = self.places[self.me]
-            return {"you": self.me, "finished": True, "place": p, "prize": self.ladder[p - 1] if p <= len(self.ladder) else 0,
-                    "chips": self.chips.get(self.me, 0), "hands": self.hands, "entrants": self.entrants}  # fmt: skip
+            return {"you": self.me, "table": self.table, "finished": True, "place": p,
+                    "prize": self.ladder[p - 1] if p <= len(self.ladder) else 0,
+                    "chips": self.chips.get(self.me, 0), "hands": self.hands,
+                    "entrants": self.entrants}  # fmt: skip
         v = Tournament.view(self)
         v["payouts"] = self.ladder[: len(left)]
         if self.field_on:
@@ -184,13 +188,15 @@ class Platform:
     def __init__(self, tables, paid, seed, field):
         self.tables, self.paid, self.field = tables, paid, field
         self.rng, self.lock, self.t, self.memory = random.Random(seed), threading.Lock(), {}, {}
+        self.tables_n = 0  # each join makes a new table; its id names the in-play hands at it
 
     def handle(self, method, path, q, body):
         with self.lock:
             if method == "POST" and path == "/join":
                 tok = secrets.token_hex(8)
+                self.tables_n += 1
                 self.t[tok] = MTT(str(body.get("name", "kestrel")), self.tables, self.paid, self.rng, self.field,
-                                  memory=self.memory)  # fmt: skip
+                                  memory=self.memory, table=f"t-{self.tables_n}")  # fmt: skip
                 return {"token": tok}
             t = self.t.get(q.get("token", [""])[0] if method == "GET" else body.get("token", ""))
             if t is None:

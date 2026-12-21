@@ -51,6 +51,9 @@ pub struct SearchConfig {
     pub seed: u64,
     /// the rollouts' own draws (0: from seed)
     pub rollout_seed: u64,
+    /// a co-seated Kestrel's hand, published in play: seat -> the hole cards it is dealt in EVERY
+    /// deal, and whose moves no longer rank the deals (a fleet seat, not an opponent to read)
+    pub known: std::collections::BTreeMap<usize, [i32; 2]>,
 }
 
 impl Default for SearchConfig {
@@ -66,6 +69,7 @@ impl Default for SearchConfig {
             min_ess: 0.02,
             seed: 1,
             rollout_seed: 0,
+            known: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -171,10 +175,21 @@ pub fn ninemax_search(
 
     // 1. deals: the opponents' cards and the rest of the board, everything else known
     let deck: Vec<i32> = (0..52)
-        .filter(|&c| c != hole[0] && c != hole[1] && !board.contains(&c))
+        .filter(|&c| {
+            c != hole[0]
+                && c != hole[1]
+                && !board.contains(&c)
+                && !cfg.known.values().any(|k| k.contains(&c))
+        })
         .collect();
     let mut known = vec![hole[0], hole[1]];
     known.extend_from_slice(board);
+    for (s, k) in &cfg.known {
+        if *s >= p_n || !t.seated[*s] || *s == hero {
+            return Err("search: a known hand is not a seated opponent".into());
+        }
+        known.extend(k.iter().copied());
+    }
     for a in 0..known.len() {
         if !(0..=51).contains(&known[a]) {
             return Err("search: a card out of range".into());
@@ -186,10 +201,12 @@ pub fn ninemax_search(
         }
     }
     let seated = t.seated.iter().filter(|&&s| s).count();
+    let pinned = cfg.known.len();
     if board.len() > 5
         || hero >= p_n
         || !t.seated[hero]
-        || deck.len() < (5 - board.len().min(5)) + 2 * seated.saturating_sub(1)
+        || deck.len()
+            < (5 - board.len().min(5)) + 2 * seated.saturating_sub(1).saturating_sub(pinned)
     {
         return Err("search: the spot cannot be dealt".into());
     }
@@ -216,6 +233,9 @@ pub fn ninemax_search(
             }
             holes[s] = if s == hero {
                 hole
+            } else if let Some(k) = cfg.known.get(&s) {
+                // a fleet seat's hand, published in play: the same two cards in every deal
+                *k
             } else {
                 at += 2;
                 [d[at - 2], d[at - 1]]
@@ -271,6 +291,10 @@ pub fn ninemax_search(
             (vec![[0i32; 4]; k_n], vec![0i32; k_n], vec![0.0f32; k_n]);
         let mut lg = Vec::new();
         for h in hist {
+            if cfg.known.contains_key(&h.seat) {
+                // that seat's hand is the same in every deal: its moves cannot rank the deals
+                continue;
+            }
             for n in 0..k_n {
                 f[n * nf..(n + 1) * nf].copy_from_slice(&h.feat);
                 bk[n] = deals[n].bk[h.seat];

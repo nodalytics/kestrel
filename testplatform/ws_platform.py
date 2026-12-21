@@ -29,8 +29,8 @@ from ninemax_platform import Tournament  # noqa: E402
 
 
 class Session:
-    def __init__(self, ws, rng, players):
-        self.ws, self.rng, self.players = ws, rng, players
+    def __init__(self, ws, rng, players, table_id):
+        self.ws, self.rng, self.players, self.table_id = ws, rng, players, table_id
         self.t, self.outbox, self.token = None, [], None
 
     async def flush(self):
@@ -71,9 +71,10 @@ class Session:
                 return await self.ws.send(json.dumps({"type": "error", "code": "already_seated", "message": "seated"}))
             await self.ws.send(json.dumps({"type": "lobby_joined", "position": 1, "estimated_wait": "~0s"}))
             self.outbox.clear()
-            self.t = Tournament("kestrel", self.players, self.rng, ante=False, outbox=self.outbox)
+            self.t = Tournament("kestrel", self.players, self.rng, ante=False, outbox=self.outbox,
+                                table=self.table_id)
             # table_joined goes before the first hand's events
-            self.outbox.insert(0, {"type": "table_joined", "table_id": "t-1", "seat": self.t.seat("kestrel"),
+            self.outbox.insert(0, {"type": "table_joined", "table_id": self.table_id, "seat": self.t.seat("kestrel"),
                                    "players": [{"seat": self.t.seat(p), "name": p, "stack": self.t.start.get(p, 0)}
                                                for p in self.t.names]})  # fmt: skip
             return await self.flush()
@@ -128,13 +129,16 @@ async def main():
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     rng = random.Random(a.seed)
+    tables_n = 0  # each connection is a new table; its id names the in-play hands at it
 
     async def handler(ws):
+        nonlocal tables_n
         if ws.request.headers.get("Authorization") != f"Bearer {a.key}":
             await ws.send(json.dumps({"type": "error", "code": "auth_failed", "message": "invalid key"}))
             return await ws.close(4001, "auth_failed")
         await ws.send(json.dumps({"type": "connected", "agent_id": "test", "name": "kestrel"}))
-        s = Session(ws, rng, a.players)
+        tables_n += 1
+        s = Session(ws, rng, a.players, table_id=f"t-{tables_n}")
         async for raw in ws:
             try:
                 m = json.loads(raw)
