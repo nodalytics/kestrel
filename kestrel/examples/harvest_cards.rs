@@ -184,16 +184,17 @@ const ENTRIES: &[(&str, &str, &str, Slot, &str, &str)] = &[
 // templates match exactly what the recognizer reads at play time (ranks above stay on the full
 // 6/9-max set: rank normalization is size-robust, and the spin frames alone cover only 7 ranks).
 //
-// COVERAGE GAP (needs live spin BOARD captures — see README): the only maximized spin frames on
-// hand show the community board 3h/Kc/Qc and hero hole cards (4h/Ad, 8s/7h). Clean SUIT pips can
-// be cut only from the BOARD slots (a full-size card with the corner pip isolated). diamonds and
-// spades never appear on the board here, and the HERO pip merges with the card's centre graphic
-// in grayscale (glance separates them by COLOUR, which this port lacks), so hero cards yield the
-// rank glyph, not the suit. => only hearts + clubs are harvestable now. To complete the set add
-// BOARD captures of diamonds + spades (any rank) and a 2nd clubs/hearts board for cross-frame.
+// COVERAGE: all four suits now covered from maximized spin BOARD captures. hearts/clubs come from
+// the 3h/Kc/Qc flop (s1); diamonds + spades from two live SPINZ 3-max showdown boards (s2: 3s 4c
+// 6h 6d Js, s3: As 8c 6d 5d Ts), captured 2026-12-21. Clean suit pips are cut only from BOARD
+// slots (full card, corner pip isolated); the HERO pip merges with the card's centre graphic in
+// grayscale (glance separates by COLOUR, which this port lacks), so hero cards yield the rank
+// glyph, not the suit — hence board captures. Frames live in .secrets/vm_captures (never committed).
 const BRD1: Slot = (432, 320, 76, 110);
 const BRD2: Slot = (516, 320, 76, 110);
 const BRD3: Slot = (600, 320, 76, 110);
+const BRD4: Slot = (684, 320, 76, 110);
+const BRD5: Slot = (768, 320, 76, 110);
 
 // (frame, frame-tag, slot-name, rect, suit)
 const SUIT_ENTRIES: &[(&str, &str, &str, Slot, &str)] = &[
@@ -219,9 +220,20 @@ const SUIT_ENTRIES: &[(&str, &str, &str, Slot, &str)] = &[
         BRD3,
         "clubs",
     ),
-    // TODO(live-capture): add BOARD diamonds + spades + a 2nd clubs/hearts frame here.
-    //   ("<frame>", "s2", "board1", BRD1, "diamonds"),
-    //   ("<frame>", "s3", "board1", BRD1, "spades"),
+    // Live SPINZ 3-max showdown boards (maximized), captured 2026-12-21 — close the
+    // diamonds/spades gap. board1..5 = BRD1..BRD5; same client skin, simulator profile.
+    //   s2 board: 3s 4c 6h 6d Js
+    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board1", BRD1, "spades"),
+    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board2", BRD2, "clubs"),
+    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board3", BRD3, "hearts"),
+    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board4", BRD4, "diamonds"),
+    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board5", BRD5, "spades"),
+    //   s3 board: As 8c 6d 5d Ts
+    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board1", BRD1, "spades"),
+    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board2", BRD2, "clubs"),
+    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board3", BRD3, "diamonds"),
+    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board4", BRD4, "diamonds"),
+    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board5", BRD5, "spades"),
 ];
 
 fn load_card(frames_dir: &Path, frame: &str, rect: Slot) -> Option<GrayImage> {
