@@ -76,6 +76,7 @@ struct NewTable {
     solver: String,
     hands: i64,
     tours: i64,
+    observe: bool,
 }
 
 struct NewPractice {
@@ -117,6 +118,9 @@ struct App {
     // tables
     tables: BTreeMap<i64, Value>,
     state: HashMap<i64, Value>,
+    /// observe sessions only: the latest paper-trading scoreboard per table (its own slot, so a
+    /// normal event never clobbers it)
+    score: HashMap<i64, Value>,
     selected: Option<i64>,
     grid: bool,
     advice: bool,
@@ -148,6 +152,80 @@ fn mkdirs(p: &str) {
     let _ = std::fs::create_dir_all(p);
 }
 
+/// render the paper-trading scoreboard (the four honest metrics) for an observe session
+fn scoreboard(ui: &mut egui::Ui, p: &Palette, s: &Value) {
+    let f1 = |v: &Value| {
+        v.as_f64()
+            .map(|x| format!("{x:.2}"))
+            .unwrap_or_else(|| "–".into())
+    };
+    let pct = |v: &Value| {
+        v.as_f64()
+            .map(|x| format!("{:.0}%", x * 100.0))
+            .unwrap_or_else(|| "–".into())
+    };
+    ui.add_space(10.0);
+    ui.separator();
+    ui.label(RichText::new("Paper-trading scoreboard").strong());
+    ui.label(muted(
+        p,
+        format!(
+            "{} hands · {} decisions",
+            int(s, "hands", 0),
+            int(s, "decisions", 0)
+        ),
+    ));
+
+    let ag = &s["agreement"];
+    ui.label(format!("Agreement: {}", pct(&ag["rate"])));
+    ui.label(muted(
+        p,
+        format!(
+            "agree {} · disagree {} · unknown {} · type-only {}",
+            int(ag, "agree", 0),
+            int(ag, "disagree", 0),
+            int(ag, "unknown", 0),
+            int(ag, "type_only", 0),
+        ),
+    ));
+
+    let ev = &s["self_ev_bb"];
+    ui.label(format!(
+        "Kestrel's own EV estimate: {} bb (n={})",
+        f1(&ev["mean"]),
+        int(ev, "n", 0)
+    ));
+
+    let rz = &s["realized"];
+    ui.label(format!(
+        "Realized (concordant hands): {} bb over {} hands",
+        f1(&rz["bb"]),
+        int(rz, "concordant_hands", 0),
+    ));
+    ui.label(muted(
+        p,
+        format!(
+            "{} fully size-verified (rest matched on action type only)",
+            int(rz, "exact_hands", 0)
+        ),
+    ));
+
+    let sd = &s["solver_delta"];
+    ui.label(format!(
+        "Re-solve vs blueprint: resolved {} · per-spot EV Δ {} bb",
+        pct(&sd["resolved_rate"]),
+        f1(&sd["per_spot_mean_bb"]),
+    ));
+    ui.label(muted(
+        p,
+        format!(
+            "population EV {} bb · per-spot n={}",
+            f1(&sd["population_ev_bb"]),
+            int(sd, "per_spot_n", 0)
+        ),
+    ));
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, tab: Option<String>) -> App {
         // light unless the user picked dark (as the web app)
@@ -175,6 +253,7 @@ impl App {
             tried_start: false,
             tables: BTreeMap::new(),
             state: HashMap::new(),
+            score: HashMap::new(),
             selected: None,
             grid: false,
             advice: false,
@@ -288,6 +367,10 @@ impl App {
                 if r.err.is_empty() && !self.state.contains_key(&id) {
                     self.state
                         .insert(id, r.body.get("state").cloned().unwrap_or(json!({})));
+                    // seed the paper-trading scoreboard for a table that started before this window
+                    if let Some(sc) = r.body.get("score").filter(|v| !v.is_null()) {
+                        self.score.insert(id, sc.clone());
+                    }
                 }
             }
             Tag::Engines => {
@@ -356,6 +439,11 @@ impl App {
         let kind = string(&e, "type");
         if kind == "table" {
             return self.refresh_tables();
+        }
+        if kind == "observe_score" {
+            // its own slot — never the single last-event state
+            self.score.insert(id, e);
+            return;
         }
         if matches!(kind.as_str(), "hand" | "practice_hand" | "tournament") {
             if let Some(Value::Object(t)) = self.tables.get_mut(&id) {
@@ -797,6 +885,14 @@ impl App {
                 ),
             ));
         });
+        let observe = boolean(e, "observe", false);
+        if observe {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("● Paper trading — advice only; nothing is sent to the table")
+                    .strong(),
+            );
+        }
         if t.get("bb100").is_some() && string(t, "kind") != "practice" {
             let b = num(t, "bb100", 0.0);
             ui.label(
@@ -816,6 +912,9 @@ impl App {
             };
             ui.add_space(6.0);
             ui.label(muted(p, format!("{who}{pos}")));
+            if observe {
+                ui.label(RichText::new("[ Advice — not executed ]").strong());
+            }
             decision_bars(ui, p, e);
             if e.get("value_bb").is_some() {
                 ui.label(muted(
@@ -828,6 +927,9 @@ impl App {
                 p,
                 "You play this table: Kestrel's probabilities stay hidden.",
             ));
+        }
+        if let Some(sc) = self.score.get(&id) {
+            scoreboard(ui, p, sc);
         }
     }
 
@@ -843,6 +945,7 @@ impl App {
             solver: String::new(),
             hands: 200,
             tours: 10,
+            observe: false,
         });
     }
 
@@ -915,13 +1018,20 @@ impl App {
                         egui::DragValue::new(&mut f.tours).range(1..=10_000),
                     );
                     ui.end_row();
+                    // observe (paper trading) is a desktop-client idea; hide it for heads-up/acpc
+                    if players > 2 {
+                        ui.label("Observe");
+                        ui.checkbox(&mut f.observe, "Paper trading (advise, don't act)");
+                        ui.end_row();
+                    }
                 });
             ok_cancel(ui, &mut done);
         });
         match done {
             Some(true) => self.client.post(
                 "/v1/sessions",
-                json!({"connector": f.conn, "model": f.model, "solver": f.solver, "hands": f.hands, "tournaments": f.tours}),
+                json!({"connector": f.conn, "model": f.model, "solver": f.solver, "hands": f.hands,
+                       "tournaments": f.tours, "observe": f.observe}),
                 Tag::NewSession,
             ),
             Some(false) => {}

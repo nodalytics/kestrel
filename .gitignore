@@ -17,3 +17,4 @@ sessions/
 kestrel.db
 # agent worktrees (Claude Code isolation)
 .claude/worktrees/
+.superpowers/

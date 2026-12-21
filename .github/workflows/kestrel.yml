@@ -32,6 +32,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: tools
         run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev; fi  # rustautogui (desktop connector) links X11 + Xtst
           if [ "$RUNNER_OS" = macOS ]; then brew install zstd; fi
           if ! command -v zstd > /dev/null; then choco install -y --no-progress zstandard; fi  # Windows, if missing
           rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
@@ -99,6 +100,7 @@ jobs:
       ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libx11-dev libxtst-dev  # rustautogui (desktop connector) links X11 + Xtst
       - run: rustup toolchain install nightly --profile minimal && rustup default nightly
       - name: heads-up data pack
         run: |

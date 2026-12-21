@@ -1071,8 +1071,12 @@ impl Transport for PatientTransport {
     }
 }
 
-pub fn make_transport(spec: &ConnectorSpec) -> Result<Box<dyn Transport>, String> {
+pub fn make_transport(spec: &ConnectorSpec, observe: bool) -> Result<Box<dyn Transport>, String> {
     let tr = super::json_util::at(&spec.raw, "transport")?;
+    if value_str(tr, "type", "")? == "desktop" {
+        return super::desktop::DesktopTransport::new(spec, observe)
+            .map(|t| Box::new(t) as Box<dyn Transport>);
+    }
     if contains(tr, "base_url") {
         return Ok(Box::new(HttpTransport::new(tr)?));
     }
@@ -1087,6 +1091,23 @@ pub fn make_transport(spec: &ConnectorSpec) -> Result<Box<dyn Transport>, String
     }
     Err(format!(
         "{}: transport needs base_url (http/https)",
+        spec.name
+    ))
+}
+
+/// Build a transport in an explicit run mode. Phase 1a's selection dry-run uses this with
+/// `RunMode::DryRun` on a desktop connector; non-desktop transports have no run mode yet.
+pub fn make_transport_mode(
+    spec: &ConnectorSpec,
+    mode: super::desktop::RunMode,
+) -> Result<Box<dyn Transport>, String> {
+    let tr = super::json_util::at(&spec.raw, "transport")?;
+    if value_str(tr, "type", "")? == "desktop" {
+        return super::desktop::DesktopTransport::new_with_mode(spec, mode)
+            .map(|t| Box::new(t) as Box<dyn Transport>);
+    }
+    Err(format!(
+        "{}: run-mode transports are only built for the desktop connector in Phase 1a",
         spec.name
     ))
 }

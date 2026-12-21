@@ -21,6 +21,7 @@ use super::json_util::{
     contains, dump_indent1, get_f64, get_str, type_name, value_bool, value_f64, value_int,
     value_str,
 };
+use super::observe_score::PaperTrade;
 use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use super::store::Store;
@@ -355,6 +356,9 @@ struct TableState {
     total_bb: f64,
     summary: Value,
     luck: Vec<LuckHand>,
+    /// observe (paper-trading) sessions only: the running scorer and its latest snapshot
+    scorer: Option<PaperTrade>,
+    score: Value,
 }
 
 #[derive(Default)]
@@ -374,6 +378,7 @@ struct TableRun {
     hands: i32,
     players: i32,
     human: bool,
+    observe: bool,
     stop: Arc<AtomicBool>,
     st: Mutex<TableState>,
     wait: Mutex<Wait>,
@@ -392,6 +397,7 @@ impl TableRun {
         hands: i32,
         players: i32,
         human: bool,
+        observe: bool,
     ) -> TableRun {
         TableRun {
             id,
@@ -402,6 +408,7 @@ impl TableRun {
             hands,
             players,
             human,
+            observe,
             stop: Arc::new(AtomicBool::new(false)),
             st: Mutex::new(TableState {
                 status: "starting".into(),
@@ -690,6 +697,23 @@ fn open_url(url: &str) {
     }
 }
 
+/// Feed one emitted session event to the table's paper-trading scorer (if any). On a hand close it
+/// refreshes the stored score and returns an `observe_score` event to publish; otherwise None.
+/// The event must be the ORIGINAL (unstamped) one — `on_event` overwrites `table` with the id.
+fn update_score(s: &mut TableState, e: &Value) -> Option<Value> {
+    let scorer = s.scorer.as_mut()?;
+    scorer.observe(e);
+    if e["type"] == "hand" {
+        let snap = scorer.snapshot();
+        s.score = snap.clone();
+        let mut ev = snap;
+        ev["type"] = json!("observe_score");
+        Some(ev)
+    } else {
+        None
+    }
+}
+
 fn table_json(t: &TableRun, s: &TableState) -> Value {
     let bb100 = if s.done > 0 {
         s.total_bb / s.done as f64 * 100.0
@@ -704,6 +728,9 @@ fn table_json(t: &TableRun, s: &TableState) -> Value {
     }
     if s.luck.len() >= 20 {
         j["luck"] = luck_estimate(&s.luck, 1).to_json();
+    }
+    if !s.score.is_null() {
+        j["score"] = s.score.clone();
     }
     j
 }
@@ -1390,6 +1417,12 @@ fn engines(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -> Res {
     Ok(())
 }
 
+/// Whether a POST /v1/sessions body requests observe (paper-trading) mode. Absent ⇒ false, so a
+/// session is never a silent dry run: observe must be asked for explicitly.
+fn session_observe(body: &Value) -> bool {
+    value_bool(body, "observe", false).unwrap_or(false)
+}
+
 fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let body = parse_body(req);
     let Some(body) = body.filter(|b| obj_get(b, "connector").is_some_and(Value::is_string)) else {
@@ -1498,6 +1531,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
     };
     // everything that can refuse the request comes before the table exists: a refusal leaves no table behind
     c.hub.prune_ended();
+    let observe = session_observe(&body);
     let t = c.hub.add(|id| {
         TableRun::new(
             id,
@@ -1508,6 +1542,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
             hands,
             spec.players,
             false,
+            observe,
         )
     });
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": name, "status": "starting", "model": model,
@@ -1542,6 +1577,10 @@ fn table_thread(
         plan.search_robust = t.solver == "search-robust";
         plan.search_exploit = t.solver == "search-exploit";
     }
+    plan.observe = t.observe;
+    if plan.observe {
+        lock(&t.st).scorer = Some(PaperTrade::new());
+    }
     let set_status = |s: &str| {
         lock(&t.st).status = s.to_string();
         c.hub.publish(
@@ -1559,7 +1598,7 @@ fn table_thread(
         } else {
             None
         };
-        {
+        let score_ev = {
             let mut s = lock(&t2.st);
             if let Some(lh) = lucky {
                 s.luck.push(lh);
@@ -1579,8 +1618,14 @@ fn table_thread(
                 }
             }
             s.state = ev.clone();
-        }
+            update_score(&mut s, &e)
+        };
         c2.hub.publish(ev);
+        if let Some(mut se) = score_ev {
+            se["table"] = json!(t2.id);
+            se["connector"] = json!(t2.spec.name);
+            c2.hub.publish(se);
+        }
     });
     let stop = Some(t.stop.clone());
     let r = match &engine {
@@ -1771,7 +1816,7 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     c.hub.prune_ended();
     let t = c.hub.add(|id| {
         TableRun::new(
-            id, "practice", spec, &model, "none", hands, pc.players, pc.human,
+            id, "practice", spec, &model, "none", hands, pc.players, pc.human, false,
         )
     });
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
@@ -2697,5 +2742,50 @@ mod tests {
         if std::env::var_os("CI").is_some() {
             assert!(!a.is_empty(), "no network address found on this runner");
         }
+    }
+
+    #[test]
+    fn score_slot_not_clobbered_by_state() {
+        let mut s = super::TableState {
+            scorer: Some(super::PaperTrade::new()),
+            state: serde_json::json!({"type": "decision", "sentinel": 1}),
+            ..Default::default()
+        };
+        // decision: scorer updates, no observe_score emitted, score stays null, state untouched
+        let out = super::update_score(
+            &mut s,
+            &serde_json::json!({"type": "decision", "observe": true, "hand": 1, "chose": "call",
+                                "to": 0.0, "value_bb": 1.0, "name": "H", "log": []}),
+        );
+        assert!(out.is_none());
+        assert!(s.score.is_null());
+        // hand close: an observe_score event is produced, s.score filled, and s.state is NOT clobbered
+        let out = super::update_score(
+            &mut s,
+            &serde_json::json!({"type": "hand", "hand": 1, "result_bb": 2.0,
+                                "table": {"me": "H", "actions": [["H", 0, "call"]]}}),
+        )
+        .expect("observe_score on hand close");
+        assert_eq!(out["type"], "observe_score");
+        assert_eq!(s.score["decisions"], 1);
+        assert_eq!(s.score["hands"], 1);
+        assert_eq!(
+            s.state["sentinel"], 1,
+            "the score must go to its own slot, not clobber state"
+        );
+    }
+
+    #[test]
+    fn sessions_observe_field() {
+        assert!(super::session_observe(
+            &serde_json::json!({"observe": true})
+        ));
+        assert!(
+            !super::session_observe(&serde_json::json!({})),
+            "absent must be false (no silent dry run)"
+        );
+        assert!(!super::session_observe(
+            &serde_json::json!({"observe": false})
+        ));
     }
 }

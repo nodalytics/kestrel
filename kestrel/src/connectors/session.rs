@@ -27,7 +27,9 @@ use crate::core::headsup::{HUBlueprint, HUOption};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
-use crate::core::ninemax_spot::{ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot};
+use crate::core::ninemax_spot::{
+    ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta,
+};
 use crate::core::play_rules::{open_bet_rate, postflop_aggression, shove_rate};
 use crate::core::random::{discrete, Mt64};
 
@@ -51,6 +53,9 @@ pub struct SessionPlan<'a> {
     pub search_samples: i32,
     pub search_robust: bool,
     pub search_exploit: bool,
+    /// observe-only / paper-trading: advise moves and log them to observe.jsonl, never execute them
+    /// (the desktop transport performs no mutating op; structured/live-table connectors only).
+    pub observe: bool,
 }
 
 impl Default for SessionPlan<'_> {
@@ -69,6 +74,7 @@ impl Default for SessionPlan<'_> {
             search_samples: 0,
             search_robust: false,
             search_exploit: false,
+            observe: false,
         }
     }
 }
@@ -398,6 +404,15 @@ fn get<'a>(j: &'a Value, k: &str) -> &'a Value {
     j.get(k).unwrap_or(&Value::Null)
 }
 
+/// true for the `{simulated:true,…}` marker the desktop transport returns in observe mode instead
+/// of performing a mutating op — the driver uses it to skip the execute-result handling.
+fn is_simulated(result: &Value) -> bool {
+    result
+        .get("simulated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 fn append(path: &str, line: &Value) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
@@ -441,7 +456,7 @@ fn patient_transport(
         }
     };
     Ok(patient(
-        make_transport(spec)?,
+        make_transport(spec, plan.observe)?,
         stop,
         plan.outage_limit_s,
         Some(Box::new(on_change)),
@@ -476,6 +491,15 @@ pub fn run_session(
     }
     if spec.players != 2 {
         return Err(format!("{}: the acpc codec is heads-up", spec.name));
+    }
+    if plan.observe {
+        // observe (paper-trading) is for live-table connectors (structured codec), where someone
+        // else advances the hand. An acpc session only advances when WE act, so with execution
+        // suppressed there is nothing to observe. Fail fast rather than stall.
+        return Err(format!(
+            "{}: observe mode runs on live-table (structured) connectors, not acpc",
+            spec.name
+        ));
     }
     let mut sum = SessionSummary::default(); // before the transport: it counts the outages
     let outages = Arc::new(AtomicI32::new(0));
@@ -891,6 +915,29 @@ fn split_last(p: &str) -> (String, String) {
             p[i + 1..].replace("~1", "/").replace("~0", "~"),
         ),
         None => (String::new(), String::new()),
+    }
+}
+
+/// Tag a decision event for observe (paper-trading) mode. No-op when not observing, so a
+/// normal (non-observe) stream is byte-identical. `key` is the decision's join key
+/// (`<hand>/<actions.len()>`), `searched` whether the advice was re-solved.
+fn tag_observe_decision(
+    ev: &mut Value,
+    observe: bool,
+    key: &str,
+    searched: bool,
+    delta: Option<&ResolveDelta>,
+) {
+    if !observe {
+        return;
+    }
+    ev["observe"] = json!(true);
+    ev["key"] = json!(key);
+    ev["searched"] = json!(searched);
+    if let Some(d) = delta {
+        ev["resolve_policy_shift"] = json!(d.policy_shift);
+        ev["resolve_top_changed"] = json!(d.top_changed);
+        ev["resolve_ev_delta_bb"] = json!(d.ev_delta_bb);
     }
 }
 
@@ -1622,30 +1669,42 @@ pub fn run_ninemax_session(
             tr.call(act_route, vars).map_err(err)
         };
         let think_ms = got.elapsed().as_secs_f64() * 1000.0;
+        // observe mode: never execute the move on ANY transport. Synthesize the simulated marker
+        // instead of calling the act route, so http/ws/replay connectors are covered too (not only
+        // the desktop transport, which also suppresses it). The desktop transport still suppresses
+        // navigation ops reached elsewhere (login/start/flows).
         let sent = std::time::Instant::now();
-        let mut ar = send(&pick, &mut tr, &mut vars, &mut nonce)?;
+        let mut ar = if plan.observe {
+            json!({"simulated": true, "would": {"action": amap_word(&pick.action)}})
+        } else {
+            send(&pick, &mut tr, &mut vars, &mut nonce)?
+        };
         let act_ms = sent.elapsed().as_secs_f64() * 1000.0;
         fallback_stage = if stream { 1 } else { 0 };
-        keep_token(&ar, &mut vars)?;
-        let why = platform_error(&ar)?;
-        if !why.is_empty() {
-            sum.fallbacks += 1;
-            append(
-                &format!("{}/refused.jsonl", plan.out_dir),
-                &json!({"sent": {"action": vars.get("action").cloned().unwrap_or_default(),
-                                 "amount": vars.get("amount").cloned().unwrap_or_default()},
-                        "why": why, "options": adv.to_json()["options"], "state": r}),
-            );
-            ar = send(&check(), &mut tr, &mut vars, &mut nonce)?;
+        // nothing was executed in observe mode (the marker), so there is no token to keep and no
+        // refusal to handle — skip straight to recording the decision.
+        if !is_simulated(&ar) {
             keep_token(&ar, &mut vars)?;
-            if !platform_error(&ar)?.is_empty() {
-                let fold = NMOption {
-                    action: "fold".into(),
-                    slot: 0,
-                    label: "fold".into(),
-                    ..check()
-                };
-                send(&fold, &mut tr, &mut vars, &mut nonce)?;
+            let why = platform_error(&ar)?;
+            if !why.is_empty() {
+                sum.fallbacks += 1;
+                append(
+                    &format!("{}/refused.jsonl", plan.out_dir),
+                    &json!({"sent": {"action": vars.get("action").cloned().unwrap_or_default(),
+                                     "amount": vars.get("amount").cloned().unwrap_or_default()},
+                            "why": why, "options": adv.to_json()["options"], "state": r}),
+                );
+                ar = send(&check(), &mut tr, &mut vars, &mut nonce)?;
+                keep_token(&ar, &mut vars)?;
+                if !platform_error(&ar)?.is_empty() {
+                    let fold = NMOption {
+                        action: "fold".into(),
+                        slot: 0,
+                        label: "fold".into(),
+                        ..check()
+                    };
+                    send(&fold, &mut tr, &mut vars, &mut nonce)?;
+                }
             }
         }
         acted_at = key;
@@ -1683,6 +1742,17 @@ pub fn run_ninemax_session(
             .as_array_mut()
             .expect("a list")
             .push(d);
+        if plan.observe {
+            // paper-trading log: the advised action + its options and the spot as the model saw it.
+            // The outcome is the subsequent decisions (next advancing `key`) and the hand's record
+            // in hands.jsonl, joined on `hand`.
+            append(
+                &format!("{}/observe.jsonl", plan.out_dir),
+                &json!({"type": "decision", "observe": true, "hand": hand, "key": acted_at.clone(),
+                        "street": street, "chose": chose, "options": opts, "hole": hole,
+                        "spot": adv.view, "model": plan.model}),
+            );
+        }
         if plan.store.is_some() && !adv.embedding.is_empty() {
             // the spot as the network saw it, for finding similar spots later
             st.cur_spots.push(Spot {
@@ -1733,6 +1803,13 @@ pub fn run_ninemax_session(
             ev["field_players"] = json!(adv.field_players);
         }
         ev["places"] = json!(places);
+        tag_observe_decision(
+            &mut ev,
+            plan.observe,
+            &acted_at,
+            adv.searched,
+            adv.resolve_delta.as_ref(),
+        );
         st.emit(ev);
     }
     sum.outages = outages.load(Ordering::Relaxed);
@@ -1755,4 +1832,58 @@ fn ptr_mut<'a>(j: &'a mut Value, p: &str) -> Option<&'a mut Value> {
         return Some(j);
     }
     j.pointer_mut(p)
+}
+
+#[cfg(test)]
+mod observe_tests {
+    use super::*;
+
+    #[test]
+    fn session_plan_defaults_observe_false() {
+        let plan = SessionPlan::default();
+        assert!(
+            !plan.observe,
+            "observe must default to false (no accidental dry-run)"
+        );
+    }
+
+    #[test]
+    fn is_simulated_detects_marker() {
+        assert!(is_simulated(&json!({"simulated": true})));
+        assert!(!is_simulated(&json!({"simulated": false})));
+        assert!(!is_simulated(&json!({"ok": true})));
+    }
+
+    #[test]
+    fn observe_decision_event_is_tagged() {
+        // not observing: the event is untouched (additive — a non-observe stream is unchanged)
+        let mut ev = json!({"type": "decision", "chose": "call"});
+        tag_observe_decision(&mut ev, false, "3/2", true, None);
+        assert!(ev.get("observe").is_none());
+        assert!(ev.get("key").is_none());
+        assert!(ev.get("searched").is_none());
+        assert!(ev.get("resolve_ev_delta_bb").is_none());
+
+        // observing, not re-solved: observe/key/searched added, no resolve_* fields, fields preserved
+        let mut ev = json!({"type": "decision", "chose": "call"});
+        tag_observe_decision(&mut ev, true, "3/2", false, None);
+        assert_eq!(ev["observe"], json!(true));
+        assert_eq!(ev["key"], json!("3/2"));
+        assert_eq!(ev["searched"], json!(false));
+        assert_eq!(ev["chose"], json!("call"));
+        assert!(ev.get("resolve_ev_delta_bb").is_none());
+
+        // observing + re-solved: the per-spot delta fields appear
+        let d = ResolveDelta {
+            policy_shift: 0.4,
+            top_changed: true,
+            ev_delta_bb: 1.5,
+        };
+        let mut ev = json!({"type": "decision"});
+        tag_observe_decision(&mut ev, true, "4/3", true, Some(&d));
+        assert_eq!(ev["searched"], json!(true));
+        assert_eq!(ev["resolve_policy_shift"], json!(0.4));
+        assert_eq!(ev["resolve_top_changed"], json!(true));
+        assert_eq!(ev["resolve_ev_delta_bb"], json!(1.5));
+    }
 }

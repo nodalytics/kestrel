@@ -123,8 +123,27 @@ CREATE TABLE IF NOT EXISTS spots (
 );
 CREATE INDEX IF NOT EXISTS spots_by_model ON spots(model, id);
 CREATE INDEX IF NOT EXISTS spots_by_hand ON spots(hand_id);
-INSERT OR IGNORE INTO meta VALUES ('schema', '2');
-UPDATE meta SET value = '2' WHERE key = 'schema';
+CREATE TABLE IF NOT EXISTS game_intents (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  format TEXT NOT NULL,        -- spin / cash / mtt / sng
+  name TEXT NOT NULL,
+  buyin REAL NOT NULL,
+  score REAL NOT NULL          -- growth score at selection time
+);
+CREATE INDEX IF NOT EXISTS game_intents_by_format ON game_intents(format, id);
+CREATE TABLE IF NOT EXISTS game_results (
+  id INTEGER PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  format TEXT NOT NULL,
+  name TEXT NOT NULL,
+  buyin REAL NOT NULL,
+  cashout REAL NOT NULL,       -- scraped-balance delta (real currency)
+  edge REAL NOT NULL           -- realized edge in ev units, for the prior
+);
+CREATE INDEX IF NOT EXISTS game_results_by_format ON game_results(format, id);
+INSERT OR IGNORE INTO meta VALUES ('schema', '3');
+UPDATE meta SET value = '3' WHERE key = 'schema';
 "#;
 
 fn begin_session_in(
@@ -290,6 +309,65 @@ impl Store {
     /// one line of hands.jsonl; returns its row id
     pub fn add_hand(&self, session: i64, hand: &Value) -> Result<i64, String> {
         add_hand_in(&self.conn(), session, hand)
+    }
+
+    /// record an intended game entry (the dry-run selector logs what it would buy)
+    pub fn add_game_intent(
+        &self,
+        format: &str,
+        name: &str,
+        buyin: f64,
+        score: f64,
+        ts: i64,
+    ) -> Result<(), String> {
+        self.conn()
+            .execute(
+                "INSERT INTO game_intents (ts, format, name, buyin, score) VALUES (?, ?, ?, ?, ?)",
+                params![ts, format, name, buyin, score],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// record a realized game result (Phase 1b): `net` is the scraped-balance
+    /// delta (→ `cashout`), `edge` the realized ev adjustment the prior reads.
+    pub fn add_game_result(
+        &self,
+        format: &str,
+        name: &str,
+        buyin: f64,
+        net: f64,
+        edge: f64,
+        ts: i64,
+    ) -> Result<(), String> {
+        self.conn()
+            .execute(
+                "INSERT INTO game_results (ts, format, name, buyin, cashout, edge) VALUES (?, ?, ?, ?, ?, ?)",
+                params![ts, format, name, buyin, net, edge],
+            )
+            .map_err(db)?;
+        Ok(())
+    }
+
+    /// how many intents have been logged (for tests / telemetry)
+    pub fn game_intent_count(&self) -> Result<i64, String> {
+        self.conn()
+            .query_row("SELECT COUNT(*) FROM game_intents", [], |r| r.get(0))
+            .map_err(db)
+    }
+
+    /// realized edges for a format, oldest first (empty until Phase 1b writes results)
+    pub fn game_result_edges(&self, format: &str) -> Result<Vec<f64>, String> {
+        let c = self.conn();
+        let mut s = c
+            .prepare("SELECT edge FROM game_results WHERE format = ? ORDER BY id")
+            .map_err(db)?;
+        let rows = s.query_map([format], |r| r.get::<_, f64>(0)).map_err(db)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(db)?);
+        }
+        Ok(out)
     }
 
     pub fn add_spots(&self, hand: i64, model: &str, spots: &[Spot]) -> Result<(), String> {
@@ -639,4 +717,18 @@ fn normal_absolute(p: &Path) -> String {
         s.push('/'); // lexically_normal keeps a trailing separator
     }
     s
+}
+
+#[cfg(test)]
+mod game_result_tests {
+    use super::*;
+
+    #[test]
+    fn add_game_result_roundtrips_edge() {
+        let dir = std::env::temp_dir().join(format!("kstore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        st.add_game_result("spin", "s", 5.0, 2.5, 0.123, 1).unwrap();
+        assert_eq!(st.game_result_edges("spin").unwrap(), vec![0.123]);
+    }
 }

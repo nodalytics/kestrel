@@ -104,6 +104,8 @@ pub struct NMAdvice {
     pub mined_rules: usize,
     pub shove_read: bool,
     pub searched: bool,
+    /// how re-solving changed the decision vs the blueprint policy (Some only on re-solved spots)
+    pub resolve_delta: Option<ResolveDelta>,
     pub samples: i32,
     pub ess: f64,
     pub ess_fallback: bool,
@@ -113,6 +115,48 @@ pub struct NMAdvice {
     pub embedding: Vec<f32>,
     /// the table as replayed: seats, positions, stacks and the pot in big blinds, the hand's log
     pub view: Value,
+}
+
+/// How re-solving a spot changed the decision, versus the blueprint (pre-search) policy.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResolveDelta {
+    /// total-variation distance between the blueprint and resolved policy (½·Σ|Δ|), in 0..=1
+    pub policy_shift: f64,
+    /// whether the top (argmax) action changed
+    pub top_changed: bool,
+    /// Σ(resolved[a] − blueprint[a])·q[a]: the EV the resolved policy captures over the blueprint,
+    /// both valued under the search's own per-action q (same units as value_bb)
+    pub ev_delta_bb: f64,
+}
+
+/// Compute the re-solve delta from the blueprint policy and the resolved policy (both `f32`,
+/// per-action) and the search's per-action values `q` (`f64`, same length).
+fn resolve_delta(blueprint: &[f32], resolved: &[f32], q: &[f64]) -> ResolveDelta {
+    let policy_shift = 0.5
+        * resolved
+            .iter()
+            .zip(blueprint)
+            .map(|(r, b)| (*r as f64 - *b as f64).abs())
+            .sum::<f64>();
+    let argmax = |v: &[f32]| -> Option<usize> {
+        v.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i)
+    };
+    let top_changed = argmax(blueprint) != argmax(resolved);
+    let ev_delta_bb = resolved
+        .iter()
+        .zip(blueprint)
+        .zip(q)
+        .filter(|((_, _), qa)| qa.is_finite()) // illegal slots carry NaN q (and zero policy)
+        .map(|((r, b), qa)| (*r as f64 - *b as f64) * qa)
+        .sum::<f64>();
+    ResolveDelta {
+        policy_shift,
+        top_changed,
+        ev_delta_bb,
+    }
 }
 
 /// get<std::vector<T>>(): an array, each element read by `one`
@@ -638,8 +682,11 @@ pub fn ninemax_decide(
             }
             // a spot search cannot deal: the network's own policy
             if let Ok(r) = ninemax_search(net, &t, &ctx, &hist, me, [cards[0], cards[1]], bd, &sc) {
-                p = r.policy;
+                // keep the blueprint (pre-search) policy to measure how much re-solving moved the
+                // decision; value both policies under the search's own per-action q
+                let blueprint = std::mem::replace(&mut p, r.policy);
                 q = r.q;
+                adv.resolve_delta = Some(resolve_delta(&blueprint, &p, &q));
                 adv.searched = true;
                 adv.samples = r.samples;
                 adv.ess = r.ess;
@@ -746,4 +793,43 @@ pub fn ninemax_decide(
         });
     }
     Ok(adv)
+}
+
+#[cfg(test)]
+mod resolve_delta_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_delta_math() {
+        // top action moves 0->1; policy fully shifts; EV gained is the q of the gained action
+        let d = resolve_delta(
+            &[1.0f32, 0.0, 0.0],
+            &[0.0f32, 1.0, 0.0],
+            &[0.0f64, 2.0, 0.0],
+        );
+        assert_eq!(d.policy_shift, 1.0);
+        assert!(d.top_changed);
+        assert_eq!(d.ev_delta_bb, 2.0);
+
+        // no change: zero shift, top unchanged, zero EV delta (even with non-zero q)
+        let same = resolve_delta(&[0.5f32, 0.5], &[0.5f32, 0.5], &[1.0f64, -1.0]);
+        assert_eq!(same.policy_shift, 0.0);
+        assert!(!same.top_changed);
+        assert_eq!(same.ev_delta_bb, 0.0);
+    }
+
+    #[test]
+    fn resolve_delta_ignores_illegal_nan_q() {
+        // illegal slots carry NaN q but zero policy on both sides — must not poison the EV delta
+        let d = resolve_delta(
+            &[1.0f32, 0.0, 0.0],
+            &[0.0f32, 1.0, 0.0],
+            &[f64::NAN, 2.0, f64::NAN],
+        );
+        assert!(
+            d.ev_delta_bb.is_finite(),
+            "NaN q on illegal slots must not poison ev_delta_bb"
+        );
+        assert_eq!(d.ev_delta_bb, 2.0);
+    }
 }

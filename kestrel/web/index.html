@@ -145,6 +145,8 @@ main { padding: 18px; max-width: 1400px; margin: 0 auto; }
 .moves { display: flex; flex-wrap: wrap; gap: 8px; }
 .moves .btn { flex: 1 1 auto; min-width: 92px; }
 .advice { margin-top: 12px; }
+.paper { margin: 0 0 10px; padding: 6px 10px; border-radius: 6px; background: var(--line); font-weight: 600; font-size: 13px; }
+.advice-badge { margin-top: 8px; display: inline-block; padding: 3px 8px; border-radius: 6px; background: var(--line); font-size: 12px; font-weight: 600; }
 .pseat .n { font-weight: 600; } .pseat .m { color: var(--muted); font-size: 11px; }
 .pseat .cards { display: flex; gap: 3px; justify-content: center; margin: 4px 0 2px; }
 .pseat .card { width: 26px; height: 36px; border-radius: 5px; padding: 2px 3px; } .pseat .card .r { font-size: 12px; } .pseat .card .u { font-size: 10px; }
@@ -198,6 +200,7 @@ select, input { width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px
   <label>Solver</label><select id="solver"></select>
   <div class="reach" id="about"></div>
   <div id="tourneyField" style="display:none"><label>Tournaments (within the hands below)</label><input id="tourneys" type="number" value="10" min="1"></div>
+  <div id="observeField" style="display:none"><label class="reach" style="display:flex;gap:6px;align-items:center"><input type="checkbox" id="observe" style="width:auto"> Observe (paper trading): advise on every spot, but don't act</label></div>
   </div>
   <div id="practiceFields" style="display:none">
     <label>Who plays</label><select id="pwho"><option value="watch">Kestrel in every seat (watch it decide)</option><option value="human">You against Kestrel</option><option value="match">Choose the table (models against each other, and you)</option></select>
@@ -437,6 +440,25 @@ async function act(id, slot) {
   render();
 }
 // a session at a 2-9 handed platform table: the table as Kestrel replayed it, its decision, and the tournaments
+function scoreboardPanel(s) {
+  const pct = v => v == null ? "–" : (v * 100).toFixed(0) + "%";
+  const f1 = v => v == null ? "–" : (+v).toFixed(2);
+  const ag = s.agreement || {}, ev = s.self_ev_bb || {}, rz = s.realized || {}, sd = s.solver_delta || {};
+  return `<div class="panel"><h3>Paper-trading scoreboard</h3>
+    <div class="engine mono">${s.hands || 0} hands · ${s.decisions || 0} decisions</div>
+    <div class="stats" style="margin-top:8px">
+      <div class="stat"><div class="v mono">${pct(ag.rate)}</div><div class="l">Agreement</div></div>
+      <div class="stat"><div class="v mono">${f1(ev.mean)} bb</div><div class="l">Kestrel's own EV estimate</div></div>
+    </div>
+    <div class="engine mono" style="margin-top:6px">agree ${ag.agree || 0} · disagree ${ag.disagree || 0} · unknown ${ag.unknown || 0} · type-only ${ag.type_only || 0}</div>
+    <div class="stats" style="margin-top:8px">
+      <div class="stat"><div class="v mono">${f1(rz.bb)} bb</div><div class="l">Realized · ${rz.concordant_hands || 0} concordant (${rz.exact_hands || 0} size-verified)</div></div>
+      <div class="stat"><div class="v mono">${pct(sd.resolved_rate)}</div><div class="l">Re-solved</div></div>
+    </div>
+    <div class="engine mono" style="margin-top:6px">re-solve vs blueprint: per-spot EV Δ ${f1(sd.per_spot_mean_bb)} bb (n=${sd.per_spot_n || 0}) · population EV ${f1(sd.population_ev_bb)} bb</div>
+    </div>`;
+}
+
 function table9View(t) {
   const e = t.state || {}, d = t.lastDecision;
   const bars = d ? d.options.map(o => `<div class="bar ${o.chosen ? "pick" : ""}"><span class="lab">${esc(o.label)}</span><div class="t"><div class="f" style="width:${(o.prob * 100).toFixed(1)}%"></div></div><span class="p mono">${(o.prob * 100).toFixed(0)}%</span></div>`).join("") : "";
@@ -449,7 +471,8 @@ function table9View(t) {
   return `<div class="screen">
     <div>${practiceTable(t)}<div class="panel" style="margin-top:18px"><h3>This hand</h3><div class="mono" style="font-size:13px;line-height:1.7">${log || "–"}</div></div></div>
     <div class="side">
-      <div class="panel"><h3>Kestrel's decision${d ? ` · ${esc(d.pos)}` : ""}</h3>${bars ? `<div class="bars">${bars}</div><div class="why">${esc(t.model)} · ${STREETS[d.street]} · value ${sign(d.value_bb)} bb${d.translated ? ` · ${d.translated} bet${d.translated > 1 ? "s" : ""} off the model's sizes` : ""}${d.error ? ` · could not replay: ${esc(d.error)}` : ""}</div>` : `<div class="why">Waiting for Kestrel's turn…</div>`}</div>
+      <div class="panel"><h3>Kestrel's decision${d ? ` · ${esc(d.pos)}` : ""}</h3>${d && d.observe ? `<div class="paper">● Paper trading — advice only; nothing is sent to the table</div>` : ""}${bars ? `<div class="bars">${bars}</div><div class="why">${esc(t.model)} · ${STREETS[d.street]} · value ${sign(d.value_bb)} bb${d.translated ? ` · ${d.translated} bet${d.translated > 1 ? "s" : ""} off the model's sizes` : ""}${d.error ? ` · could not replay: ${esc(d.error)}` : ""}</div>` : `<div class="why">Waiting for Kestrel's turn…</div>`}${d && d.observe ? `<div class="advice-badge">Advice — not executed</div>` : ""}</div>
+      ${t.score ? scoreboardPanel(t.score) : ""}
       <div class="panel"><h3>Session · ${esc(t.connector)}</h3><div class="engine mono">${esc(t.model || "")} · ${t.players || 9}-max tournament${t.tournament ? ` #${esc(String(t.tournament))}` : ""}</div>
         <div class="stats">
           <div class="stat"><div class="v mono">${hands}${t.target ? `<span style="color:var(--muted);font-size:13px"> / ${t.target}</span>` : ""}</div><div class="l">hands</div></div>
@@ -524,6 +547,7 @@ function upsert(id, connector) {
 function onEvent(e) {
   if (e.table == null) return;
   const t = upsert(e.table, e.connector);
+  if (e.type === "observe_score") { t.score = e; return schedule(); } // its own slot, never t.state
   if (e.kind === "practice") t.kind = "practice";
   if (e.table9) {
     t.table9 = true;
@@ -559,7 +583,7 @@ async function load() {
     if (x.kind === "practice" && x.summary) t.standings = x.summary;
     if (x.kind !== "practice" && x.players > 2) { t.table9 = true; if (x.summary?.tournaments) t.places = x.summary.tournaments.map(y => y.place); }
     const d = await api(`/v1/sessions/${x.id}`);
-    t.state = d.state; t.recent = d.recent || [];
+    t.state = d.state; t.recent = d.recent || []; if (d.score) t.score = d.score;
     let c = 0; t.curve = [0, ...t.recent.map(h => c += h.result_bb)];
     if (d.state?.type === "decision") t.lastDecision = d.state;
     if (t.table9 && d.state?.type !== "decision") t.state = t.lastDecision || null;
@@ -617,7 +641,8 @@ function fillEngines() {
   $("#model").innerHTML = byFamily(engines.models, m => `<option value="${esc(m.name)}" ${m.available && m.players === c.players ? "" : "disabled"}>${esc(m.name)} · ${esc(m.game)}</option>`);
   const first = fits.find(m => m.available); if (first) $("#model").value = first.name;
   $("#solver").innerHTML = engines.solvers.map(x => `<option value="${esc(x.name)}" ${x.available && (x.name === "none" || (x.players || 2) === (c.players > 2 ? 9 : 2)) ? "" : "disabled"}>${esc(x.name)}</option>`).join("");
-  $("#solver").value = "none"; $("#tourneyField").style.display = c.players > 2 ? "" : "none"; showAbout();
+  $("#solver").value = "none"; $("#tourneyField").style.display = c.players > 2 ? "" : "none";
+  $("#observeField").style.display = c.players > 2 ? "" : "none"; showAbout();
 }
 function showAbout() {
   const m = engines.models.find(x => x.name === $("#model").value), v = engines.solvers.find(x => x.name === $("#solver").value);
@@ -708,7 +733,7 @@ $("#start").onclick = async () => {
     return;
   }
   const r = await api("/v1/sessions", { method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ connector: $("#conn").value, hands: +$("#hands").value, model: $("#model").value, solver: $("#solver").value, tournaments: +$("#tourneys").value }) });
+    body: JSON.stringify({ connector: $("#conn").value, hands: +$("#hands").value, model: $("#model").value, solver: $("#solver").value, tournaments: +$("#tourneys").value, observe: $("#observe").checked }) });
   $("#dlg").close();
   if (r.id) { const t = upsert(r.id, $("#conn").value); Object.assign(t, { target: +$("#hands").value, model: $("#model").value, solver: $("#solver").value }); current = r.id; setView("screen"); }
   else toast(r.error || "could not start");
