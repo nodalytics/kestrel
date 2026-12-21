@@ -1,0 +1,133 @@
+# ACR 6-max TOURNAMENT — desktop read + operate spec   ***DRAFT — NOT YET CALIBRATED***
+#
+# Recognition geometry is PORTED from glance's live-validated 6-max VM mapping
+# (glance/packages/acr/mappings/6max_vm.json, maximized 1280x800) — board, hero hole cards, the six
+# seat stacks, and the pot. That mapping is 6-max *cash*, so it carries NONE of the tournament HUD
+# (blinds / ante / place / players-left / prize ladder) and NO per-seat bets — those are the TODO
+# blocks below and are what the tournament phase must calibrate against live frames.
+#
+# Validate / re-tune against real captures with the gate until it reports zero wrong (same workflow
+# as spin3max.yaml):
+#   1. on the VM:  cargo run -p kestrel-poker --example read_capture -- connectors/acr-desktop/tourney6max.yaml <out>
+#   2. on the lab: cargo run -p kestrel-poker --example read_eval    -- connectors/acr-desktop/tourney6max.yaml <fixtures>
+# Frames/fixtures hold other players' data — keep them under .secrets, never commit them.
+#
+# Coordinates are [x, y, w, h]; the glance source rect (its [x0,y0,x1,y1] convention) is noted beside
+# each slot. Seat labels use the F-seat convention "1".."6" (hero = "1").
+#
+# DRAFT CAVEATS (resolve during the tournament phase):
+#  - SEAT ID -> PHYSICAL POSITION is PROVISIONAL. Hero (bottom-centre) = "1" is solid; the rest are
+#    assigned going round the ring but the button / to_act / action order depends on the real
+#    seating, so confirm the id<->position map against a live frame that shows the button.
+#  - CARD TEMPLATES: reuse the committed Rust-normalized templates (ranks/suits) — the SAME set
+#    spin3max uses. They were harvested from the larger 9-max cards, so they should fit these larger
+#    6-max cards (board ~86x116) at least as well as the small spin cards, maybe better. Verify on
+#    the gate; harvest any missing glyph live if a read is null (never let a wrong read through).
+#  - 9-max tournaments (the common MTT size) need their own analogous geometry; this spec is 6-max.
+
+name: acr-tourney-6max
+
+transport:
+  type: desktop
+  poll_ms: 250
+
+  # --- card recognition (committed Rust-normalized templates; shared with spin3max) ---
+  cards:
+    ranks_dir: connectors/acr-desktop/templates/ranks
+    suits_dir: connectors/acr-desktop/templates/suits
+    slots:
+      # hero hole cards (glance my1 [594,550,660,620], my2 [656,548,728,620] — identical to spin,
+      # hero sits bottom-centre at this resolution regardless of table type; already proven in spin3max)
+      hole1: [594, 550, 66, 70]
+      hole2: [656, 548, 72, 72]
+      # community cards, left to right (glance board1..5 [x0,y0,x1,y1]; 6-max cards are a touch
+      # larger/higher than spin — y 314, h 116)
+      board1: [428, 314, 86, 116]
+      board2: [518, 314, 88, 116]
+      board3: [610, 314, 90, 116]
+      board4: [683, 314, 84, 116]
+      board5: [768, 314, 84, 116]
+
+  # --- number recognition (committed digit templates; money-safe: a bad read is null) ---
+  numbers:
+    digits_dir: connectors/acr-desktop/templates/digits
+    slots:
+      # per-seat stacks. Hero = seat "1" = glance p6 (bottom-centre). The rest go round the ring;
+      # id<->position is PROVISIONAL (see header). glance source rect noted beside each.
+      p1_stack: [642, 653, 72, 23]   # hero,          glance p6 [642,653,714,676]
+      p2_stack: [869, 594, 90, 22]   # bottom-right,  glance p5 [869,594,959,616]
+      p3_stack: [963, 242, 90, 22]   # top-right,     glance p4 [963,242,1053,264]
+      p4_stack: [596, 181, 90, 22]   # top-centre,    glance p3 [596,181,686,203]
+      p5_stack: [224, 242, 90, 22]   # top-left,      glance p2 [224,242,314,264]
+      p6_stack: [321, 594, 90, 22]   # bottom-left,   glance p1 [321,594,411,616]
+      # pot (glance pot [600,431,688,449])
+      pot: [600, 431, 88, 18]
+      #
+      # TODO(calibrate from a live 6-max tournament frame) — NOT in the 6-max cash mapping:
+      #
+      # per-seat current bets (chips each seat has pushed toward the pot centre ~[644,440]). The
+      # structured codec's action log needs these; estimate the rect between each seat and centre,
+      # then tune on the gate.
+      # p1_bet: [0,0,10,10]  p2_bet: [0,0,10,10]  p3_bet: [0,0,10,10]
+      # p4_bet: [0,0,10,10]  p5_bet: [0,0,10,10]  p6_bet: [0,0,10,10]
+      #
+      # tournament HUD (field_icm inputs — Kestrel turns ICM on with players_left + average_stack).
+      # These live in the HUD, not at a felt slot; if individual digit slots prove unreliable, a
+      # whole-HUD-text parser (cf. the C++ core/tournament_hud) is the fallback — a tournament-phase
+      # decision. Field names below match connectors/testplatform-mtt.yaml.
+      # sb:            [0,0,10,10]   # small blind
+      # bb:            [0,0,10,10]   # big blind
+      # ante:          [0,0,10,10]   # (big-blind) ante
+      # players_left:  [0,0,10,10]   # players remaining in the whole field
+      # average_stack: [0,0,10,10]   # average stack across the field (or field_stacks if the HUD lists them)
+      # place:         [0,0,10,10]   # our current finishing position
+      # prize ladder (payouts): a LIST, usually behind a payouts popup — advanced; OCR the ladder
+      # region or the popup. Leave for the tournament phase.
+
+  # --- semantic shaping ---
+  seats:
+    - { id: "1", stack: p1_stack }   # hero  (+ bet: p1_bet once the bet slots are calibrated)
+    - { id: "2", stack: p2_stack }
+    - { id: "3", stack: p3_stack }
+    - { id: "4", stack: p4_stack }
+    - { id: "5", stack: p5_stack }
+    - { id: "6", stack: p6_stack }
+  hole: [hole1, hole2]
+  board: [board1, board2, board3, board4, board5]
+
+  # --- OPERATE (write half): STARTING POINT ported from spin3max's proven maximized-1280x800 action
+  #     geometry. The ACR action bar sits bottom-right across table types at this resolution, so these
+  #     are a reasonable first guess — but CONFIRM against a live 6-max tournament table before any
+  #     live money (live-smoke only; the offline read gate does not cover clicks). The `act` op
+  #     re-reads after every move and errors on any move it cannot confirm (money-safety).
+  control:
+    hero: "1"
+    verify_tol: 0.5
+    targets:
+      fold:      [718, 699, 187, 45]   # TODO(confirm on 6-max tournament table)
+      check:     [910, 699, 178, 45]
+      call:      [908, 699, 180, 45]
+      raise:     [1096, 699, 180, 45]
+      bet_field: [1176, 666, 90, 28]
+
+# Field mapping Kestrel reads. me/players/hole/board are offline-gated (recognition, ported above).
+# The tournament field state (sb/bb/ante/players_left/average_stack/place/payouts) uses the names from
+# connectors/testplatform-mtt.yaml and is COMMENTED until its HUD slots above are calibrated.
+# button/to_act/finished are template-derived (live-smoke) and await the UI templates (as in spin3max).
+fields:
+  me: { value: "1" }
+  players: { at: /players, items: { id: /id, stack: /stack } }
+  hole: /hole
+  board: /board
+  # --- tournament field state (uncomment as each HUD slot above is calibrated) ---
+  # sb: /numbers/sb/value
+  # bb: /numbers/bb/value
+  # ante: /numbers/ante/value
+  # players_left: /numbers/players_left/value
+  # average_stack: /numbers/average_stack/value
+  # place: /numbers/place/value
+  # payouts: ...   # prize ladder (list) — advanced, see TODO above
+  # --- template-derived (await the templates block, as in spin3max) ---
+  # button: /button
+  # to_act: /templates/action_bar/found
+  # finished: /templates/finished/found
