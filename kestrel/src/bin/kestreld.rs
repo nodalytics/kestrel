@@ -697,11 +697,16 @@ fn read_balance_via_state(
 }
 
 /// build the Spin EV model from the connector's configured spin payout table
-/// (`grind.spin`): `{multipliers:[[prob,mult],…], rake, avg_secs}` — data, not scraped.
-fn spin_ev_from_spec(
+/// (`grind.spin`): `{multipliers:[[prob,mult],…], rake, avg_secs}` — data, not
+/// scraped. Returns `None` when `grind.spin` is absent (a tournament-only
+/// connector), errors when it is present but malformed.
+fn spin_ev_from_spec_opt(
     spec: &kestrel::connectors::connector::ConnectorSpec,
-) -> Result<kestrel::core::game_select::edge::SpinEv, String> {
+) -> Result<Option<kestrel::core::game_select::edge::SpinEv>, String> {
     let g = &spec.raw["grind"]["spin"];
+    if g.is_null() {
+        return Ok(None);
+    }
     let arr = g["multipliers"]
         .as_array()
         .ok_or_else(|| format!("{}: grind.spin.multipliers missing", spec.name))?;
@@ -721,11 +726,31 @@ fn spin_ev_from_spec(
             .ok_or_else(|| format!("{}: spin mult not a number", spec.name))?;
         multipliers.push((p, m));
     }
-    Ok(kestrel::core::game_select::edge::SpinEv {
+    Ok(Some(kestrel::core::game_select::edge::SpinEv {
         multipliers,
         rake: g["rake"].as_f64().unwrap_or(0.0),
         avg_secs: g["avg_secs"].as_f64().unwrap_or(180.0),
-    })
+    }))
+}
+
+/// build the Tournament EV model (MTT + SNG) from `grind.tournament`:
+/// `{base_roi?, fee?, variance?, avg_secs?}` — data, not scraped. `base_roi` is
+/// the sim/ICM-seeded net ROI at prior 0 (defaults to `-fee`, fail-closed).
+/// Returns `None` when `grind.tournament` is absent. The live field-ICM ROI
+/// (from the tournament HUD prize ladder, via `core::icm`) is the next increment.
+fn tournament_ev_from_spec_opt(
+    spec: &kestrel::connectors::connector::ConnectorSpec,
+) -> Result<Option<kestrel::core::game_select::edge::TournamentEv>, String> {
+    let g = &spec.raw["grind"]["tournament"];
+    if g.is_null() {
+        return Ok(None);
+    }
+    let fee = g["fee"].as_f64().unwrap_or(0.0);
+    Ok(Some(kestrel::core::game_select::edge::TournamentEv {
+        base_roi: g["base_roi"].as_f64().unwrap_or(-fee),
+        variance: g["variance"].as_f64().unwrap_or(1.0),
+        avg_secs: g["avg_secs"].as_f64().unwrap_or(1800.0),
+    }))
 }
 
 /// one `Outcome` as a JSON line for the `grind` CLI.
@@ -751,6 +776,22 @@ fn live_outcome_json(o: &kestrel::connectors::grind::director::LiveOutcome) -> S
         Idle => serde_json::json!({"outcome": "idle"}).to_string(),
         Halted { reason } => serde_json::json!({"outcome": "halted", "reason": reason}).to_string(),
     }
+}
+
+/// print each `LiveOutcome` as a JSON line; exit non-zero on any `Halted`.
+fn report_live(
+    outcomes: &[kestrel::connectors::grind::director::LiveOutcome],
+) -> Result<i32, String> {
+    use kestrel::connectors::grind::director::LiveOutcome;
+    let mut halted = false;
+    for o in outcomes {
+        println!("{}", live_outcome_json(o));
+        if matches!(o, LiveOutcome::Halted { .. }) {
+            halted = true;
+        }
+    }
+    let _ = std::io::stdout().flush();
+    Ok(if halted { 1 } else { 0 })
 }
 
 /// kestreld check CONNECTOR, and kestreld play CONNECTOR ...: a session against a platform
@@ -779,16 +820,43 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             use kestrel::connectors::desktop::RunMode;
             use kestrel::connectors::grind::cli::parse_grind_args;
             use kestrel::connectors::grind::director::{
-                run_dry, run_live, Breaker, DirectorCfg, LiveOutcome, Outcome,
+                run_dry, run_live, Breaker, DirectorCfg, Outcome,
             };
             use kestrel::connectors::grind::ledger::GameLedger;
+            use kestrel::connectors::grind::play::{resolve_seat_routes, seat_play_leave};
+            use kestrel::connectors::grind::policy::{
+                GrindRiskPolicy, DEFAULT_BANKROLL_FLOOR, DEFAULT_MAX_BUYIN,
+            };
             use kestrel::connectors::grind::scan::LobbyCfg;
             use kestrel::core::game_select::bankroll::{Balance, BankrollPolicy};
-            use kestrel::core::game_select::candidate::GameCandidate;
+            use kestrel::core::game_select::candidate::{Format, GameCandidate};
+            use kestrel::core::game_select::edge::EdgeBook;
 
             let ga = parse_grind_args(&args[1..])?;
-            // dry-run reads + scroll-to-scan only (commits suppressed); live drives real input.
-            let mode = if ga.live {
+
+            // Per-format EV models (owned here so the EdgeBook can borrow them): spins
+            // and/or tournaments (MTT + SNG), whichever the connector configures.
+            let spin = spin_ev_from_spec_opt(&spec)?;
+            let tourney = tournament_ev_from_spec_opt(&spec)?;
+            let mut edges = EdgeBook::new();
+            if let Some(ref s_) = spin {
+                edges = edges.with(Format::Spin, s_);
+            }
+            if let Some(ref t_) = tourney {
+                edges = edges.with(Format::Mtt, t_).with(Format::Sng, t_);
+            }
+            if edges.is_empty() {
+                return Err(format!(
+                    "{}: grind needs grind.spin and/or grind.tournament EV config",
+                    spec.name
+                ));
+            }
+
+            // Money arming: `--live --arm` performs real seat/play/leave; `--live`
+            // alone (and `--dry-run`) commit nothing — the transport runs in a mode
+            // that suppresses commits, so money never fires without the explicit flag.
+            let armed = ga.live && ga.arm;
+            let mode = if armed {
                 RunMode::Live
             } else {
                 RunMode::DryRun
@@ -800,41 +868,135 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 .unwrap_or_else(|| s(&data_dir().join("kestrel.db")));
             let store = Store::open(&db_path)?;
             let ledger = GameLedger { store: &store };
-            let edge = spin_ev_from_spec(&spec)?;
+
+            // Bankroll gate + session risk: conservative real-money defaults for live
+            // (overridable by flag), permissive for the no-money dry-run.
+            let (policy, risk) = if ga.live {
+                let floor = if ga.floor > 0.0 {
+                    ga.floor
+                } else {
+                    DEFAULT_BANKROLL_FLOOR
+                };
+                let policy = BankrollPolicy {
+                    floor,
+                    max_buyin_abs: ga.max_buyin.unwrap_or(DEFAULT_MAX_BUYIN),
+                    ..Default::default()
+                };
+                let mut risk = GrindRiskPolicy::conservative();
+                if let Some(v) = ga.stop_loss {
+                    risk.stop_loss = v;
+                }
+                if let Some(v) = ga.take_profit {
+                    risk.take_profit = Some(v);
+                }
+                if let Some(v) = ga.max_entries {
+                    risk.max_entries = v;
+                }
+                (policy, risk)
+            } else {
+                (
+                    BankrollPolicy {
+                        floor: ga.floor,
+                        ..Default::default()
+                    },
+                    GrindRiskPolicy::default(),
+                )
+            };
             let cfg = DirectorCfg {
                 lobby: LobbyCfg {
                     rows_per_page: 1,
                     max_pages: 8,
                     action_budget: 64,
                 },
-                policy: BankrollPolicy {
-                    floor: ga.floor,
-                    ..Default::default()
-                },
+                policy,
                 breaker: Breaker {
                     max_cycles: ga.max_cycles,
                     max_session_secs: 3600,
                 },
-                edge: &edge,
+                edges,
+                risk,
             };
             let start = std::time::Instant::now();
             let clock = move || start.elapsed().as_secs();
             let read_balance = |t: &mut dyn kestrel::connectors::connector::Transport| -> Balance {
                 read_balance_via_state(t)
             };
+
             if ga.live {
-                // Phase 1b-i wires the live DISPATCH; the play itself (run_ninemax_session +
-                // buy-in/leave routes) lands in 1b-ii, where the live table and routes are defined.
-                // Until then a picked entry logs its intent (trace) and the loop Halts BEFORE any
-                // buy-in — fail-safe: never spends on a live table from the loop yet.
-                let play_entry = |_t: &mut dyn kestrel::connectors::connector::Transport,
-                                  c: &GameCandidate|
-                 -> Result<(), String> {
-                    Err(format!(
-                            "live play for '{}' lands in Phase 1b-ii (run_ninemax_session + \
-                             buy-in/leave routes); the loop, ledger and money-safety guards are ready",
+                if !armed {
+                    // fail-safe loop-proof: logs the intent for a pick, then Halts BEFORE
+                    // any buy-in. Real money requires `--arm` + `--model`/`--pack`.
+                    eprintln!(
+                        "grind --live is NOT armed: this run logs intents and halts before any \
+                         buy-in (no money). To play for real add --arm with --model <9-max folder> \
+                         and --pack <data pack>."
+                    );
+                    eprintln!(
+                        "  risk limits (conservative defaults; override by flag): floor ${:.2}, \
+                         max buy-in ${:.2}, stop-loss ${:.2}, session entry cap {}, take-profit {}",
+                        cfg.policy.floor,
+                        cfg.policy.max_buyin_abs,
+                        cfg.risk.stop_loss,
+                        cfg.risk.max_entries,
+                        cfg.risk
+                            .take_profit
+                            .map_or("off".to_string(), |v| format!("${v:.2}"))
+                    );
+                    let play_entry = |_t: &mut dyn kestrel::connectors::connector::Transport,
+                                      c: &GameCandidate|
+                     -> Result<(), String> {
+                        Err(format!(
+                            "'{}' not played: grind --live is unarmed (add --arm to buy in for real)",
                             c.name
                         ))
+                    };
+                    let outcomes = run_live(
+                        &mut *transport,
+                        &cfg,
+                        &ledger,
+                        play_entry,
+                        read_balance,
+                        &clock,
+                    )?;
+                    return report_live(&outcomes);
+                }
+
+                // ARMED real-money play: structured connector + 9-max model + pack +
+                // the operate half's seat/leave routes are all required (fail-closed).
+                if spec.codec != "structured" {
+                    return Err("grind --live --arm needs a structured connector".into());
+                }
+                let model = ga
+                    .model
+                    .clone()
+                    .ok_or("grind --live --arm needs --model <9-max model folder>")?;
+                let pack = ga
+                    .pack
+                    .clone()
+                    .ok_or("grind --live --arm needs --pack <data pack>")?;
+                let seat_routes = resolve_seat_routes(&spec.raw)?;
+                buckets_init(Path::new(&pack))?;
+                let net = Net::load(&model)?;
+                let base_out = s(&data_dir().join("grind-live"));
+                let entry_no = std::cell::Cell::new(0u32);
+                // one entry = seat (buy-in) → one tournament/spin → leave, each entry in
+                // its own out_dir so repeated cycles never clobber a prior hands log.
+                let play_entry = |t: &mut dyn kestrel::connectors::connector::Transport,
+                                  c: &GameCandidate|
+                 -> Result<(), String> {
+                    seat_play_leave(t, c, &seat_routes, |cand| {
+                        let n = entry_no.get();
+                        entry_no.set(n + 1);
+                        let plan = SessionPlan {
+                            hands: 2000,
+                            out_dir: format!("{base_out}/{}-{}", cand.format.tag(), n),
+                            tournaments: 1,
+                            model: model.clone(),
+                            solver: "none".into(),
+                            ..SessionPlan::default()
+                        };
+                        run_ninemax_session(&spec, &plan, &net, None, None, None).map(|_| ())
+                    })
                 };
                 let outcomes = run_live(
                     &mut *transport,
@@ -844,16 +1006,9 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                     read_balance,
                     &clock,
                 )?;
-                let mut halted = false;
-                for o in &outcomes {
-                    println!("{}", live_outcome_json(o));
-                    if matches!(o, LiveOutcome::Halted { .. }) {
-                        halted = true;
-                    }
-                }
-                let _ = std::io::stdout().flush();
-                return Ok(if halted { 1 } else { 0 });
+                return report_live(&outcomes);
             }
+
             let outcomes = run_dry(&mut *transport, &cfg, &ledger, read_balance, &clock)?;
             let mut halted = false;
             for o in &outcomes {

@@ -8,4 +8,6 @@ pub mod balance;
 pub mod cli;
 pub mod director;
 pub mod ledger;
+pub mod play;
+pub mod policy;
 pub mod scan;

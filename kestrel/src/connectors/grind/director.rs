@@ -5,10 +5,11 @@
 
 use crate::connectors::connector::Transport;
 use crate::connectors::grind::ledger::GameLedger;
+use crate::connectors::grind::policy::GrindRiskPolicy;
 use crate::connectors::grind::scan::{scan_lobby, LobbyCfg};
 use crate::core::game_select::bankroll::{gate, Balance, BankrollPolicy, Gate};
 use crate::core::game_select::candidate::GameCandidate;
-use crate::core::game_select::edge::EdgeModel;
+use crate::core::game_select::edge::EdgeBook;
 use crate::core::game_select::score::growth_score;
 
 /// The hard circuit breaker: the loop runs at most `max_cycles` and stops once
@@ -18,12 +19,17 @@ pub struct Breaker {
     pub max_session_secs: u64,
 }
 
-/// Everything one dry-run needs besides the transport, ledger, balance source and clock.
+/// Everything one director run needs besides the transport, ledger, balance
+/// source and clock. `edges` prices each candidate by its game format (spin /
+/// MTT / SNG / …), `policy` is the per-entry bankroll gate, `breaker` the
+/// cycle/time circuit breaker, and `risk` the session-level money limits
+/// enforced across cycles by `run_live` (ignored by the no-commit `run_dry`).
 pub struct DirectorCfg<'a> {
     pub lobby: LobbyCfg,
     pub policy: BankrollPolicy,
     pub breaker: Breaker,
-    pub edge: &'a dyn EdgeModel,
+    pub edges: EdgeBook<'a>,
+    pub risk: GrindRiskPolicy,
 }
 
 /// What one cycle decided.
@@ -121,8 +127,14 @@ fn pick_entry<'c>(
     let mut best: Option<Pick<'c>> = None;
     let mut best_score = f64::NEG_INFINITY;
     for c in candidates {
+        // price each candidate with its format's model; a format with no model is
+        // left unpriced and skipped (fail-closed — never play what we can't price).
+        let model = match cfg.edges.model_for(c.format) {
+            Some(m) => m,
+            None => continue,
+        };
         let prior = ledger.prior_edge(c.format);
-        let eval = cfg.edge.evaluate(c, prior);
+        let eval = model.evaluate(c, prior);
         match gate(&eval, bal, &cfg.policy) {
             Gate::Enter { buyin } => {
                 let score = growth_score(&eval, bankroll);
@@ -172,11 +184,22 @@ where
 {
     let start = now_secs();
     let mut outcomes = Vec::new();
+    // session-level money-safety state, enforced across cycles (stop-loss /
+    // take-profit / entry cap). `session_net` is cumulative realized net this
+    // session; `entries` is how many games have been played.
+    let mut session_net = 0.0f64;
+    let mut entries = 0u32;
     for _cycle in 0..cfg.breaker.max_cycles {
         if now_secs().saturating_sub(start) >= cfg.breaker.max_session_secs {
             outcomes.push(LiveOutcome::Halted {
                 reason: format!("session time cap {}s reached", cfg.breaker.max_session_secs),
             });
+            break;
+        }
+        // session risk gate: stop before committing another entry once a limit is
+        // hit. Checked here so the trip is a surfaced `Halted`, never a silent stop.
+        if let Some(reason) = cfg.risk.trip(session_net, entries) {
+            outcomes.push(LiveOutcome::Halted { reason });
             break;
         }
         let bal0 = read_balance(&mut *t);
@@ -233,6 +256,10 @@ where
                     base_ev,
                     now_secs() as i64,
                 )?;
+                // fold the realized result into the session risk state for the next
+                // cycle's stop-loss / take-profit / entry-cap check.
+                session_net += net;
+                entries += 1;
                 outcomes.push(LiveOutcome::Entered {
                     name: cand.name.clone(),
                     buyin,
@@ -250,7 +277,7 @@ mod tests {
     use crate::connectors::connector::{CallError, Vars};
     use crate::connectors::store::Store;
     use crate::core::game_select::candidate::Format;
-    use crate::core::game_select::edge::SpinEv;
+    use crate::core::game_select::edge::{EdgeBook, SpinEv, TournamentEv};
     use serde_json::{json, Value};
 
     /// a fake lobby transport: `list` returns canned rows; `scroll` is a no-op;
@@ -312,7 +339,16 @@ mod tests {
                 max_cycles,
                 max_session_secs: 3600,
             },
-            edge,
+            edges: EdgeBook::new().with(Format::Spin, edge),
+            risk: GrindRiskPolicy::default(),
+        }
+    }
+
+    /// `cfg` with an explicit session risk policy (for the stop-loss / cap tests).
+    fn cfg_risk<'a>(edge: &'a SpinEv, max_cycles: u32, risk: GrindRiskPolicy) -> DirectorCfg<'a> {
+        DirectorCfg {
+            risk,
+            ..cfg(edge, max_cycles)
         }
     }
 
@@ -414,7 +450,8 @@ mod tests {
                 max_cycles: 5,
                 max_session_secs: 3600,
             },
-            edge: &edge,
+            edges: EdgeBook::new().with(Format::Spin, &edge),
+            risk: GrindRiskPolicy::default(),
         };
         let out = run_dry(
             &mut t,
@@ -656,5 +693,172 @@ mod tests {
             LiveOutcome::Halted { reason } => assert!(reason.contains("time cap"), "{reason}"),
             other => panic!("expected a time-cap Halt, got {other:?}"),
         }
+    }
+
+    // --- session risk gates (stop-loss / entry cap / take-profit) ---
+
+    fn entered_count(out: &[LiveOutcome]) -> usize {
+        out.iter()
+            .filter(|o| matches!(o, LiveOutcome::Entered { .. }))
+            .count()
+    }
+
+    #[test]
+    fn run_live_stop_loss_halts_before_next_entry() {
+        let edge = profitable_spin();
+        let mut t = FakeTable::with(json!({"rows":[{"name":"spin-5","buyin":5.0,"field":3}]}));
+        let st = temp_store("live-stoploss");
+        let ledger = GameLedger { store: &st };
+        let bal = std::cell::Cell::new(1000.0);
+        let read = |_t: &mut dyn Transport| Balance::Known(bal.get());
+        let play = |_t: &mut dyn Transport, _c: &GameCandidate| {
+            bal.set(bal.get() - 5.0); // every entry loses 5
+            Ok(())
+        };
+        let clock = || 0u64;
+        // stop-loss 7.0: two 5.0 losses (net −10) trip the 3rd cycle's top-of-loop check.
+        let risk = GrindRiskPolicy {
+            stop_loss: 7.0,
+            take_profit: None,
+            max_entries: u32::MAX,
+        };
+        let out = run_live(
+            &mut t,
+            &cfg_risk(&edge, 5, risk),
+            &ledger,
+            play,
+            read,
+            &clock,
+        )
+        .unwrap();
+        assert!(
+            matches!(out.last(), Some(LiveOutcome::Halted { reason }) if reason.contains("stop-loss")),
+            "{out:?}"
+        );
+        assert_eq!(entered_count(&out), 2); // halted BEFORE committing a third entry
+    }
+
+    #[test]
+    fn run_live_entry_cap_halts() {
+        let edge = profitable_spin();
+        let mut t = FakeTable::with(json!({"rows":[{"name":"spin-5","buyin":5.0,"field":3}]}));
+        let st = temp_store("live-cap");
+        let ledger = GameLedger { store: &st };
+        let bal = std::cell::Cell::new(1000.0);
+        let read = |_t: &mut dyn Transport| Balance::Known(bal.get());
+        let play = |_t: &mut dyn Transport, _c: &GameCandidate| {
+            bal.set(bal.get() + 5.0);
+            Ok(())
+        };
+        let clock = || 0u64;
+        let risk = GrindRiskPolicy {
+            stop_loss: f64::INFINITY,
+            take_profit: None,
+            max_entries: 2,
+        };
+        let out = run_live(
+            &mut t,
+            &cfg_risk(&edge, 10, risk),
+            &ledger,
+            play,
+            read,
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(entered_count(&out), 2);
+        assert!(
+            matches!(out.last(), Some(LiveOutcome::Halted { reason }) if reason.contains("entry cap")),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn run_live_take_profit_halts() {
+        let edge = profitable_spin();
+        let mut t = FakeTable::with(json!({"rows":[{"name":"spin-5","buyin":5.0,"field":3}]}));
+        let st = temp_store("live-tp");
+        let ledger = GameLedger { store: &st };
+        let bal = std::cell::Cell::new(1000.0);
+        let read = |_t: &mut dyn Transport| Balance::Known(bal.get());
+        let play = |_t: &mut dyn Transport, _c: &GameCandidate| {
+            bal.set(bal.get() + 5.0);
+            Ok(())
+        };
+        let clock = || 0u64;
+        // take-profit 8.0: two +5 wins (net +10) trip the 3rd cycle.
+        let risk = GrindRiskPolicy {
+            stop_loss: f64::INFINITY,
+            take_profit: Some(8.0),
+            max_entries: u32::MAX,
+        };
+        let out = run_live(
+            &mut t,
+            &cfg_risk(&edge, 5, risk),
+            &ledger,
+            play,
+            read,
+            &clock,
+        )
+        .unwrap();
+        assert!(
+            matches!(out.last(), Some(LiveOutcome::Halted { reason }) if reason.contains("take-profit")),
+            "{out:?}"
+        );
+        assert_eq!(entered_count(&out), 2);
+    }
+
+    #[test]
+    fn director_selects_a_tournament_when_its_model_is_best() {
+        // mixed lobby: a −EV fair spin and a +EV tournament. The director must pick
+        // the tournament — proof of per-format dispatch, not a spin-only pilot.
+        let fair_spin = SpinEv {
+            multipliers: vec![(0.5, 2.0), (0.5, 0.0)], // ev −0.05 → Skip
+            rake: 0.05,
+            avg_secs: 180.0,
+        };
+        let good_tourney = TournamentEv {
+            base_roi: 0.20,
+            variance: 1.0,
+            avg_secs: 600.0,
+        };
+        let mut t = FakeTable::with(json!({"rows":[
+            {"name":"Spin & Go","buyin":5.0,"field":3},
+            {"name":"Daily MTT","buyin":5.0,"field":500}
+        ]}));
+        let st = temp_store("mix");
+        let ledger = GameLedger { store: &st };
+        let edges = EdgeBook::new()
+            .with(Format::Spin, &fair_spin)
+            .with(Format::Mtt, &good_tourney);
+        let cfg = DirectorCfg {
+            lobby: LobbyCfg {
+                rows_per_page: 1,
+                max_pages: 1,
+                action_budget: 10,
+            },
+            policy: BankrollPolicy::default(),
+            breaker: Breaker {
+                max_cycles: 1,
+                max_session_secs: 3600,
+            },
+            edges,
+            risk: GrindRiskPolicy::default(),
+        };
+        let clock = || 0u64;
+        let out = run_dry(
+            &mut t,
+            &cfg,
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Known(1000.0),
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![Outcome::WouldEnter {
+                name: "Daily MTT".into(),
+                buyin: 5.0
+            }]
+        );
     }
 }

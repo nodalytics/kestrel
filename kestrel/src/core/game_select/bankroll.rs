@@ -18,11 +18,18 @@ pub enum Balance {
 /// Buy-in cap as a fraction of bankroll (design default; tunable).
 pub const MAX_BUYIN_FRAC: f64 = 0.02;
 
-/// The bankroll rules an entry must satisfy.
+/// The bankroll rules an entry must satisfy. Both a relative cap
+/// (`max_buyin_frac` of bankroll) and an absolute cap (`max_buyin_abs`, account
+/// currency) apply; a candidate over either is Skipped. The absolute cap is the
+/// live-grind money-safety ceiling (e.g. "smallest tier only"), and it gates
+/// tournament buy-ins exactly as it gates spins.
 #[derive(Clone, Copy, Debug)]
 pub struct BankrollPolicy {
     pub kelly_fraction: f64,
     pub max_buyin_frac: f64,
+    /// absolute per-entry buy-in ceiling (account currency); `INFINITY` = no
+    /// absolute cap (the default; the live CLI sets a conservative value).
+    pub max_buyin_abs: f64,
     pub floor: f64,
 }
 
@@ -31,6 +38,7 @@ impl Default for BankrollPolicy {
         BankrollPolicy {
             kelly_fraction: KELLY_FRACTION,
             max_buyin_frac: MAX_BUYIN_FRAC,
+            max_buyin_abs: f64::INFINITY,
             floor: 0.0,
         }
     }
@@ -68,6 +76,11 @@ pub fn gate(e: &Eval, bal: &Balance, p: &BankrollPolicy) -> Gate {
         return Gate::Skip;
     }
     if e.buyin > p.max_buyin_frac * bankroll {
+        return Gate::Skip;
+    }
+    // absolute buy-in ceiling (the live-grind money-safety cap): applies to every
+    // format, so a tournament buy-in above it is refused exactly like a spin.
+    if e.buyin > p.max_buyin_abs {
         return Gate::Skip;
     }
     Gate::Enter { buyin: e.buyin }
@@ -123,6 +136,29 @@ mod tests {
             gate(&e, &Balance::Known(1000.0), &BankrollPolicy::default()),
             Gate::Skip
         );
+    }
+
+    #[test]
+    fn buyin_over_abs_cap_skips_even_when_affordable() {
+        // a +EV, bankroll-affordable buy-in (5 < 2% of 10000 = 200) is still Skipped
+        // when it exceeds the absolute ceiling — the "smallest tier only" money cap.
+        let e = Eval {
+            ev_per_entry: 0.1,
+            variance: 1.0,
+            buyin: 5.0,
+            duration_secs: 180.0,
+        };
+        let p = BankrollPolicy {
+            max_buyin_abs: 0.25,
+            ..Default::default()
+        };
+        assert_eq!(gate(&e, &Balance::Known(10000.0), &p), Gate::Skip);
+        // at/under the cap it Enters.
+        let small = Eval { buyin: 0.25, ..e };
+        assert!(matches!(
+            gate(&small, &Balance::Known(10000.0), &p),
+            Gate::Enter { .. }
+        ));
     }
 
     #[test]
