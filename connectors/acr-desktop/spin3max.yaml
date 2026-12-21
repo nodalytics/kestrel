@@ -87,19 +87,32 @@ transport:
       raise:     [1096, 699, 180, 45]  # glance [1096, 699, 1276, 744]
       bet_field: [1176, 666, 90, 28]   # glance [1176, 666, 1266, 694]
 
-  # --- LIVE-SMOKE ONLY (templates are matched against the live screen, not saved frames, so the
-  #     offline gate does not cover them; validated in Milestone 1's live smoke). These template
-  #     images are NOT yet captured — add them, then uncomment this block and the fields below.
-  # templates:
-  #   dealer:     { file: connectors/acr-desktop/templates/ui/dealer.png,     precision: 0.9 }
-  #   action_bar: { file: connectors/acr-desktop/templates/ui/action_bar.png, precision: 0.9 }
-  #   finished:   { file: connectors/acr-desktop/templates/ui/finished.png,   precision: 0.9 }
-  # button_puck: dealer
-  # seat_anchors: { "1": [0, 0], "2": [0, 0], "3": [0, 0] }   # TODO(calibrate)
-  # button_max_dist: 120
+  # --- UI state (button / to_act / finished), now OFFLINE-GRADEABLE. These three fields are matched
+  #     by normalized cross-correlation of a small template at a FIXED, calibrated slot on the SAME
+  #     saved frame the cards/numbers are read from (connectors/ui_vision.rs), so the offline accuracy
+  #     gate grades them under the zero-wrong contract — a slot it cannot see, or no clear puck, reads
+  #     null (a safe reject), never a fabricated value. The template images are NOT yet captured;
+  #     capture them, drop them in templates/ui/, then uncomment this block and the fields below and
+  #     calibrate the slots with the read gate until it reports zero wrong.
+  #     (The transport also supports a LIVE rustautogui full-screen search for the button via
+  #      `button_puck` / `seat_anchors`; that path is live-only, so the offline gate cannot cover it —
+  #      prefer the `ui:` slots below for anything the regression gate must grade.)
+  # ui:
+  #   dir: connectors/acr-desktop/templates/ui   # grayscale UI templates (label = filename up to '_')
+  #   threshold: 0.6          # NCC acceptance (calibrate per skin)
+  #   button_margin: 0.05     # how far the best seat must beat the runner-up to be unambiguous
+  #   to_act:   { template: action_bar, slot: [0, 0, 10, 10] }   # TODO(calibrate): action-bar region
+  #   finished: { template: finished,   slot: [0, 0, 10, 10] }   # TODO(calibrate): hand-finished banner
+  #   button:
+  #     template: dealer
+  #     seats:                # TODO(calibrate): the dealer-puck slot near each seat
+  #       "1": [0, 0, 10, 10]
+  #       "2": [0, 0, 10, 10]
+  #       "3": [0, 0, 10, 10]
 
 # Field mapping Kestrel reads. me/players/hole/board/sb/bb/ante are offline-gated (recognition);
-# button/to_act/finished are template-derived (live-smoke only — uncomment with the templates block).
+# button/to_act/finished are frame-matched by the `ui:` block above (also offline-gradeable once its
+# templates are captured and slots calibrated).
 fields:
   me: { value: "1" }
   players: { at: /players, items: { id: /id, stack: /stack } }
@@ -109,6 +122,6 @@ fields:
   # sb: /numbers/sb/value
   # bb: /numbers/bb/value
   # ante: /numbers/ante/value
-  # button: /button
-  # to_act: /templates/action_bar/found
-  # finished: /templates/finished/found
+  # button: /button      # seat id of the dealer button (from ui.button)
+  # to_act: /to_act      # true when the action bar shows it is hero's turn (from ui.to_act)
+  # finished: /finished  # true when the hand-finished banner shows (from ui.finished)
