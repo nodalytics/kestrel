@@ -46,6 +46,10 @@ jobs:
           gh release download headsup-pack-run10 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run10.tar.zst' \
             --dir pack-download
           zstd -dc pack-download/headsup-pack-run10.tar.zst | tar -x  # into pack/, where the tests look
+          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
+            --dir pack-download
+          mkdir -p packs/run2  # the previous pack, packaged as hu-blueprint-run2
+          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x -C packs/run2 --strip-components=1
       - name: version
         id: v
         run: |

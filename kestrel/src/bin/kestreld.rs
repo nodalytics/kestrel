@@ -16,7 +16,7 @@ use kestrel::connectors::connector::{
 };
 use kestrel::connectors::json_util::dump_indent1;
 use kestrel::connectors::opponents::OpponentBook;
-use kestrel::connectors::server::{serve, ServeOptions};
+use kestrel::connectors::server::{hu_packs, serve, ServeOptions};
 use kestrel::connectors::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use kestrel::connectors::store::Store;
 use kestrel::core::buckets::buckets_init;
@@ -47,6 +47,7 @@ fn usage() -> i32 {
        kestreld db [--db FILE] stats|sessions|import DIR...|collusion [CONNECTOR]   the database (default
                      ~/.local/share/kestrel/kestrel.db); import: session folders' hands.jsonl
        kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]
+                     heads-up: --model hu-blueprint (the pack, the default) or hu-blueprint-NAME (packs/NAME)
                      [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]
                      (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)
                      [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]
@@ -1099,7 +1100,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
         };
         if spec.codec == "structured" {
             // a 2-9 handed table: --model is a 9-max model folder (net.json, net.bin)
-            if plan.model == "hu-blueprint" {
+            if plan.model.starts_with("hu-blueprint") {
                 return Err("this connector needs --model <9-max model folder>".into());
             }
             if !["none", "search", "search-robust", "search-exploit"]
@@ -1142,16 +1143,19 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             println!("{}", sum.to_json());
             return Ok(0);
         }
-        if plan.model != "hu-blueprint" {
+        let Some((_, hu_dir, _)) = hu_packs(&pack)
+            .into_iter()
+            .find(|p| p.0 == plan.model && p.2)
+        else {
             return Err(format!("model {} cannot play this connector", plan.model));
-        }
+        };
         if plan.solver == "texassolver" {
             ts.usable()?;
         }
         if !["none", "kestrel-river", "texassolver"].contains(&plan.solver.as_str()) {
             return Err(format!("solver {} is not available", plan.solver));
         }
-        let mut engine = HUBlueprint::new(Path::new(&pack), 0.05, 0.9, None)?;
+        let mut engine = HUBlueprint::new(&hu_dir, 0.05, 0.9, None)?;
         if let Some(x) = salt {
             engine.set_salt(x);
         }

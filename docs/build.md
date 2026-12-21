@@ -22,6 +22,11 @@ The data it reads is the networks in `models/` (`models/ninemax/nm17/net.bin`) a
 pack is not in the repository; download it with `gh release download headsup-pack-run10`. Set `KESTREL_DATA` to read
 `models/` and `pack/` from another folder.
 
+`pack/` is the default heads-up model, `hu-blueprint` (run 10 since 0.6.1). Earlier packs unpacked into `packs/NAME/`
+beside it are offered too, as `hu-blueprint-NAME`: the packages ship run 2 as `hu-blueprint-run2`. Choose one with
+`model` when starting a table or asking for advice, or `kestreld play --model`. An extra pack must use the default's card
+abstraction (run 2 and run 10 share it); one that does not is listed as unavailable.
+
 The pack stores the heads-up strategy in 8 bits (`avg.u8`). Against training's 32-bit `avg.f32` that moves a decision
 by at most about 1% (0.94% for run2's pack, 1.07% for run10's), below the 5% under which Kestrel drops an action
 anyway, so releases ship the 8-bit file. Put `avg.f32` in the pack folder and Kestrel reads it instead.

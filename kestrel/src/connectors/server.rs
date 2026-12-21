@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -197,7 +197,10 @@ impl Engines {
         if let Some(e) = g.0.get(&key) {
             return Ok(e.clone());
         }
-        let mut e = HUBlueprint::new(Path::new(&o.pack), 0.05, 0.9, None)?;
+        let Some((_, dir, _)) = hu_packs(&o.pack).into_iter().find(|p| p.0 == model && p.2) else {
+            return Err(format!("no heads-up pack {model}"));
+        };
+        let mut e = HUBlueprint::new(&dir, 0.05, 0.9, None)?;
         if let Some(s) = o.salt {
             e.set_salt(s);
         }
@@ -221,6 +224,41 @@ impl Engines {
         g.1.insert(dir.to_string(), n.clone());
         Ok(n)
     }
+}
+
+/// The heads-up packs: the default (--pack) as hu-blueprint, and each folder in `packs/` beside it as
+/// hu-blueprint-<folder> (for example packs/run2). Each: (name, folder, usable). An extra pack is usable only with the
+/// default's card abstraction, since the bucket tables load once per process.
+pub fn hu_packs(pack: &str) -> Vec<(String, PathBuf, bool)> {
+    let main = PathBuf::from(pack);
+    let has = |d: &Path| d.join("tree.tsv").exists();
+    let mut out = vec![("hu-blueprint".to_string(), main.clone(), has(&main))];
+    let Some(parent) = main.parent() else {
+        return out;
+    };
+    let mut extra: Vec<PathBuf> = std::fs::read_dir(parent.join("packs"))
+        .map(|r| r.flatten().map(|e| e.path()).filter(|d| has(d)).collect())
+        .unwrap_or_default();
+    extra.sort();
+    for d in extra {
+        let name = d
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let same = has(&main) && same_abstraction(&main, &d);
+        out.push((format!("hu-blueprint-{name}"), d, same));
+    }
+    out
+}
+
+fn same_abstraction(a: &Path, b: &Path) -> bool {
+    let bytes = |d: &Path, f: &str| std::fs::read(d.join(f)).ok();
+    let len = |d: &Path, f: &str| std::fs::metadata(d.join(f)).map(|m| m.len()).ok();
+    ["meta.txt", "river_cuts.f32"]
+        .iter()
+        .all(|f| bytes(a, f).is_some() && bytes(a, f) == bytes(b, f))
+        && ["flop_buckets.u8", "turn_buckets.u8"]
+            .iter()
+            .all(|f| len(a, f).is_some() && len(a, f) == len(b, f))
 }
 
 /// where installed model packages are: --models' folder, else the default
@@ -278,10 +316,26 @@ fn obj_get<'a>(j: &'a Value, k: &str) -> Option<&'a Value> {
 
 fn models_json(o: &ServeOptions) -> Result<Value, String> {
     let mut a = vec![];
-    let pack = Path::new(&o.pack).join("tree.tsv").exists();
-    a.push(json!({"name": "hu-blueprint", "game": "heads-up", "players": 2, "available": pack, "practice": false,
-                  "about": if pack { "heads-up blueprint, 200bb (the data pack)".to_string() }
-                           else { format!("heads-up blueprint: the data pack is not installed ({})", o.pack) }}));
+    let pack = Path::new(&o.pack).join("tree.tsv").exists(); // the 9-max models need its buckets too
+    for (name, dir, ok) in hu_packs(&o.pack) {
+        let about = if name == "hu-blueprint" && ok {
+            "heads-up blueprint, 200bb (the data pack; the default)".to_string()
+        } else if name == "hu-blueprint" {
+            format!(
+                "heads-up blueprint: the data pack is not installed ({})",
+                o.pack
+            )
+        } else if ok {
+            format!("heads-up blueprint, 200bb ({})", dir.display())
+        } else {
+            format!(
+                "heads-up blueprint: {} needs the default pack's card abstraction",
+                dir.display()
+            )
+        };
+        a.push(json!({"name": name, "game": "heads-up", "players": 2, "available": ok, "practice": false,
+                      "about": about}));
+    }
     for (name, dir) in nine_max_models(o) {
         // the game it was trained for, from its net.json: tournament (ICM), bounty tournament (PKO) or cash
         let nj: Value = std::fs::read(Path::new(&dir).join("net.json"))
@@ -1481,7 +1535,8 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
         }
         net_dir = m.1.clone();
     } else {
-        if model != "hu-blueprint" {
+        // the default model is left to the pack check below, which says what is missing
+        if model != "hu-blueprint" && !hu_packs(&c.o.pack).iter().any(|p| p.0 == model && p.2) {
             reply(
                 res,
                 json!({"error": format!("model {model} cannot play this connector")}),
@@ -2215,7 +2270,8 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
                 400,
             ));
         }
-        let eng = c.engines.get(&c.o, "hu-blueprint", &solver)?;
+        let model = value_str(&b, "model", "hu-blueprint")?;
+        let eng = c.engines.get(&c.o, &model, &solver)?;
         let g = Game {
             big: value_int(&b, "big", 100)? as i64,
             stack: value_int(&b, "stack", 20000)? as i64,
@@ -2730,6 +2786,39 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn extra_heads_up_packs_need_the_default_abstraction() {
+        let root = std::env::temp_dir().join(format!("kestrel-packs-{}", std::process::id()));
+        let write = |d: &std::path::Path, river: &[u8]| {
+            std::fs::create_dir_all(d).unwrap();
+            for (f, b) in [
+                ("tree.tsv", &b"id"[..]),
+                ("meta.txt", b"200"),
+                ("river_cuts.f32", river),
+                ("flop_buckets.u8", b"ab"),
+                ("turn_buckets.u8", b"cd"),
+            ] {
+                std::fs::write(d.join(f), b).unwrap();
+            }
+        };
+        write(&root.join("pack"), b"r1");
+        write(&root.join("packs/run2"), b"r1");
+        write(&root.join("packs/other"), b"r9");
+        let got: Vec<(String, bool)> = super::hu_packs(&root.join("pack").to_string_lossy())
+            .into_iter()
+            .map(|p| (p.0, p.2))
+            .collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            got,
+            vec![
+                ("hu-blueprint".to_string(), true),
+                ("hu-blueprint-other".to_string(), false),
+                ("hu-blueprint-run2".to_string(), true)
+            ]
+        );
+    }
     /// the "On your network" links: IPv4 only, never loopback or link-local, and on a CI runner (which has a network,
     /// on Linux, macOS and Windows alike) at least one
     #[test]
