@@ -97,6 +97,66 @@ pub fn classify_row(row: &Value) -> Option<Format> {
         .and_then(format_from_name)
 }
 
+/// Normalise a lobby row's SNG economics into the `extra` keys [`SngEv`] reads:
+/// `payouts` (a clean numeric prize ladder), `seats`, `fee_frac` and `speed`.
+/// The whole row is kept (as for every format) and the canonical keys are merged
+/// in; a column that is absent or malformed is simply NOT synthesised, so a row
+/// without a readable ladder leaves `payouts` absent and `SngEv` fail-closes
+/// (prices the −fee seed, Skips). The lobby `buyin` column is the TOTAL entry
+/// cost (buy-in + fee) per the selection design, so a separately listed `fee` is
+/// the fraction `fee/buyin` of it.
+///
+/// [`SngEv`]: crate::core::game_select::edge::SngEv
+fn sng_economics(row: &Value) -> Value {
+    let mut extra = match row {
+        Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    // seats: the explicit `seats` column, else the `field` entrant count.
+    if let Some(s) = row
+        .get("seats")
+        .or_else(|| row.get("field"))
+        .and_then(Value::as_u64)
+    {
+        extra.insert("seats".into(), json!(s));
+    }
+    // fee as a fraction of the total buy-in: an explicit `fee_frac` wins; else
+    // derive `fee/buyin` (both finite, 0 ≤ fee < buyin). Anything else is left
+    // absent ⇒ SngEv treats it as a 0 seed (fail-closed, Skip).
+    let fee_frac = row
+        .get("fee_frac")
+        .and_then(Value::as_f64)
+        .filter(|f| f.is_finite() && (0.0..1.0).contains(f))
+        .or_else(|| {
+            let fee = row.get("fee").and_then(Value::as_f64)?;
+            let buyin = row.get("buyin").and_then(Value::as_f64)?;
+            (fee.is_finite() && buyin.is_finite() && buyin > 0.0 && (0.0..buyin).contains(&fee))
+                .then_some(fee / buyin)
+        });
+    if let Some(f) = fee_frac {
+        extra.insert("fee_frac".into(), json!(f));
+    }
+    // a clean prize ladder: a non-empty array of finite, non-negative numbers.
+    // A single bad entry drops the whole ladder (fail-closed), matching
+    // `SngEv::payouts_from`, so a garbled ladder never prices a game.
+    if let Some(arr) = row.get("payouts").and_then(Value::as_array) {
+        let clean: Option<Vec<f64>> = arr
+            .iter()
+            .map(|v| v.as_f64().filter(|x| x.is_finite() && *x >= 0.0))
+            .collect();
+        match clean {
+            Some(c) if !c.is_empty() => {
+                extra.insert("payouts".into(), json!(c));
+            }
+            // malformed/empty: drop any original so nothing garbled is carried.
+            _ => {
+                extra.remove("payouts");
+            }
+        }
+    }
+    Value::Object(extra)
+}
+
 /// Map a `list` op's `{rows:[{name,buyin,field,...}]}` to candidates, each
 /// classified to its game format (spin / MTT / SNG / cash) so tournaments are
 /// enumerated alongside spins. A row whose buy-in is missing/unreadable (null)
@@ -130,13 +190,19 @@ pub fn parse_lobby_rows(raw: &Value) -> Vec<GameCandidate> {
             None => continue,
         };
         let field = row.get("field").and_then(Value::as_u64).unwrap_or(0) as u32;
+        // enrich `extra` with per-format economics the EV model reads; other
+        // formats keep the whole row unchanged (no schema change here).
+        let extra = match format {
+            Format::Sng => sng_economics(row),
+            _ => row.clone(),
+        };
         out.push(GameCandidate {
             format,
             name,
             buyin,
             field,
             speed: row.get("speed").and_then(Value::as_str).map(str::to_string),
-            extra: row.clone(),
+            extra,
         });
     }
     out
@@ -329,6 +395,40 @@ mod tests {
                 ("NLHE Cash", Format::Cash),
             ]
         );
+    }
+
+    #[test]
+    fn parse_sng_row_carries_ladder_and_fee() {
+        // an SNG row with a prize ladder, entrant count (as `field`) and a `fee`
+        // ⇒ the candidate's extra carries the normalised SngEv keys (payouts,
+        // seats, fee_frac). `buyin` is the total entry cost, so fee_frac=fee/buyin.
+        let raw = json!({"rows":[
+            {"name":"Hyper SNG","kind":"sng","buyin":1.0,"field":6,"fee":0.09,
+             "payouts":[2.73,1.638,1.092],"speed":"hyper"},
+            {"name":"Mystery SNG","kind":"sng","buyin":1.0,"field":6}  // no ladder
+        ]});
+        let got = parse_lobby_rows(&raw);
+        assert_eq!(got.len(), 2);
+
+        let a = &got[0];
+        assert_eq!(a.format, Format::Sng);
+        assert_eq!(
+            a.extra["payouts"].as_array().unwrap().len(),
+            3,
+            "ladder carried into extra"
+        );
+        assert_eq!(a.extra["payouts"][0].as_f64().unwrap(), 2.73);
+        assert_eq!(a.extra["seats"].as_u64().unwrap(), 6); // derived from `field`
+        assert!(
+            (a.extra["fee_frac"].as_f64().unwrap() - 0.09).abs() < 1e-9,
+            "fee_frac = fee/buyin"
+        );
+
+        // a ladderless SNG stays classified Sng but carries NO payouts ⇒ SngEv
+        // fail-closes downstream (never a priced guess).
+        let b = &got[1];
+        assert_eq!(b.format, Format::Sng);
+        assert!(b.extra.get("payouts").is_none(), "no synthesised ladder");
     }
 
     #[test]
