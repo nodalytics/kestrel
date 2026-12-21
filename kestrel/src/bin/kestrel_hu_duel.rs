@@ -154,24 +154,19 @@ fn play(
         put[0] += matched;
         put[1] += matched;
     }
-    let r0 = evaluate(
-        &[&hole[0][..], board_all]
-            .concat()
-            .iter()
-            .map(|&c| c as u8)
-            .collect::<Vec<_>>(),
-    );
-    let r1 = evaluate(
-        &[&hole[1][..], board_all]
-            .concat()
-            .iter()
-            .map(|&c| c as u8)
-            .collect::<Vec<_>>(),
-    );
-    let won = put[0].min(put[1]);
-    match r0.cmp(&r1) {
-        std::cmp::Ordering::Greater => won,
-        std::cmp::Ordering::Less => -won,
+    put[0].min(put[1]) * showdown(hole, board_all)
+}
+
+/// +1 when seat 0's hand is stronger, -1 when seat 1's, 0 for a split. evaluate() gives the stronger hand the
+/// smaller number (as luck.rs and the bucket strengths read it)
+fn showdown(hole: [[i32; 2]; 2], board: &[i32]) -> i64 {
+    let rank = |h: [i32; 2]| {
+        let cs: Vec<u8> = h.iter().chain(board).map(|&c| c as u8).collect();
+        evaluate(&cs)
+    };
+    match rank(hole[0]).cmp(&rank(hole[1])) {
+        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Greater => -1,
         std::cmp::Ordering::Equal => 0,
     }
 }
@@ -304,4 +299,32 @@ fn main() {
         "note": "positive = A wins from B; each pair is one deal played twice with the seats swapped",
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::showdown;
+    use kestrel::core::headsup::card_from;
+
+    fn c(s: &str) -> i32 {
+        card_from(s).unwrap()
+    }
+
+    #[test]
+    fn the_stronger_hand_wins_the_showdown() {
+        let board = [c("2c"), c("7d"), c("9h"), c("Js"), c("3c")];
+        let aces = [c("As"), c("Ah")];
+        let high = [c("Kd"), c("Qh")];
+        assert_eq!(showdown([aces, high], &board), 1);
+        assert_eq!(showdown([high, aces], &board), -1);
+        let flush = [c("Ac"), c("5c")];
+        let set = [c("9s"), c("9d")];
+        let board = [c("9c"), c("7c"), c("2h"), c("Kc"), c("4d")];
+        assert_eq!(showdown([set, flush], &board), -1);
+        let board = [c("As"), c("Ks"), c("Qs"), c("Js"), c("Ts")];
+        assert_eq!(
+            showdown([[c("2d"), c("3d")], [c("4h"), c("5h")]], &board),
+            0
+        );
+    }
 }
