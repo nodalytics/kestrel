@@ -30,6 +30,207 @@ impl Default for OpponentTilt {
     }
 }
 
+/// one opponent's moves seen so far, by group (pre/post-flop x facing a bet or not) and kind (fold, check-call,
+/// bet-raise): the counts, and what the network would have done in the same spots (counts_from_cells)
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpponentCounts {
+    pub obs: [[f64; 3]; 4],
+    pub exp: [[f64; 3]; 4],
+}
+
+/// pseudo-decisions pulling a player's observed/expected ratio to 1 (prereg 2026-12-21-profile-prediction)
+pub const COUNT_PRIOR: f64 = 20.0;
+/// search-posterior's draws a decision: a move is valued at the worst of them, at robust search's cost
+pub const POSTERIOR_DRAWS: usize = 4;
+
+/// the group of a decision: post-flop 2, facing a bet 1
+pub fn count_group(street: i32, facing: bool) -> usize {
+    (street > 0) as usize * 2 + facing as usize
+}
+
+/// spots by street, facing a bet, raises this street (0, 1, 2+) and players left (2, 3+); before the flop every
+/// move but a check faces the blind
+pub const CELLS: usize = 48;
+
+pub fn cell_index(street: i32, facing: bool, raises: usize, live: usize) -> usize {
+    ((street.clamp(0, 3) as usize * 2 + facing as usize) * 3 + raises.min(2)) * 2
+        + (live >= 3) as usize
+}
+
+fn cell_group(c: usize) -> usize {
+    let (street, facing) = (c / 12, (c / 6) % 2);
+    count_group(street as i32, facing == 1)
+}
+
+/// a player's moves by cell against the network's shares in each cell (reference_shares): observed and expected
+/// moves by group and kind
+pub fn counts_from_cells(cells: &[[f64; 3]], reference: &[[f64; 3]]) -> OpponentCounts {
+    let mut c = OpponentCounts::default();
+    for (k, (m, r)) in cells.iter().zip(reference).enumerate() {
+        let g = cell_group(k);
+        let n: f64 = m.iter().sum();
+        for a in 0..3 {
+            c.obs[g][a] += m[a];
+            c.exp[g][a] += n * r[a];
+        }
+    }
+    c
+}
+
+/// the network's move shares by cell in its own play (add-one): what an opponent's moves are compared with. Hands
+/// at a full table, stacks 10 to 50 big blinds, a three-place payout
+pub fn reference_shares(net: &Net, hands: usize, seed: u64) -> Result<Vec<[f64; 3]>, String> {
+    let mut cnt = observe_play(net, hands, seed, NET, 1.0)?;
+    let mut pooled = vec![[1.0f64; 3]; CELLS];
+    for c in cnt.iter_mut() {
+        for (k, m) in c.iter().enumerate() {
+            for a in 0..3 {
+                pooled[k][a] += m[a];
+            }
+        }
+    }
+    for c in pooled.iter_mut() {
+        let z: f64 = c.iter().sum();
+        for x in c.iter_mut() {
+            *x /= z;
+        }
+    }
+    Ok(pooled)
+}
+
+/// nine players' moves by cell over hands of the network tilted towards kind (tilt()), each player moving one seat a
+/// hand: what a table of such opponents would show
+pub fn observe_play(
+    net: &Net,
+    hands: usize,
+    seed: u64,
+    kind: usize,
+    factor: f64,
+) -> Result<Vec<Vec<[f64; 3]>>, String> {
+    let info = net.info();
+    let menu = super::table::Menu::named(&info.menu)?;
+    let mut g = Mt64::new(seed);
+    let mut cnt = vec![vec![[0.0f64; 3]; CELLS]; 9];
+    for h in 0..hands {
+        let stacks: Vec<i64> = (0..9)
+            .map(|_| BB * (10 + g.uniform_int(40) as i64))
+            .collect();
+        let mut ctx = TourneyCtx {
+            pay: vec![0.5, 0.3, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            bounty: vec![],
+            eq0: vec![],
+        };
+        let st0: Vec<f64> = stacks.iter().map(|&x| x as f64).collect();
+        ctx.eq0 = start_equity(&st0, &ctx)?;
+        let mut deck: Vec<i32> = (0..52).collect();
+        g.shuffle(&mut deck);
+        let mut t = Table::new(&stacks, &menu, &info.rules)?;
+        let bk: Vec<[i32; 4]> = (0..9)
+            .map(|s| {
+                let c = [
+                    deck[2 * s],
+                    deck[2 * s + 1],
+                    deck[18],
+                    deck[19],
+                    deck[20],
+                    deck[21],
+                    deck[22],
+                ];
+                [
+                    bucket_of(&c[..2]),
+                    bucket_of(&c[..5]),
+                    bucket_of(&c[..6]),
+                    bucket_of(&c),
+                ]
+            })
+            .collect();
+        let (mut street, mut raises) = (-1, 0usize);
+        while !t.done() {
+            let (i, st) = (t.actor() as usize, t.street());
+            if st != street {
+                street = st;
+                raises = 0;
+            }
+            let (l, _) = t.legal();
+            let f = features(&t, info, Some(&ctx))?;
+            let mut lg = vec![];
+            net.forward(
+                &f,
+                &bk[i],
+                st,
+                strength(info, st, bk[i][st as usize]),
+                &mut lg,
+                None,
+            );
+            let mut p = net.policy(&lg, &l);
+            tilt(&mut p, kind, factor);
+            let x = g.canonical();
+            let (mut acc, mut act) = (0.0f64, (0..p.len()).find(|&a| l[a]).unwrap_or(0));
+            for a in 0..p.len() {
+                if l[a] {
+                    acc += p[a] as f64;
+                    if acc >= x {
+                        act = a;
+                        break;
+                    }
+                }
+            }
+            let to_call = t.bet > t.contrib[i];
+            let mk = act.min(2);
+            // as the book labels a move: before the flop, all but a check faces the blind
+            let facing = if st == 0 {
+                !(mk == 1 && !to_call)
+            } else {
+                to_call
+            };
+            let live = (0..9).filter(|&s| t.seated[s] && !t.folded[s]).count();
+            cnt[(i + h) % 9][cell_index(st, facing, raises, live)][mk] += 1.0;
+            raises += (mk == 2) as usize;
+            t.step(act)?;
+        }
+    }
+    Ok(cnt)
+}
+
+/// a Gamma(shape, 1) draw (Marsaglia and Tsang; shape below 1 boosted by u^(1/shape))
+fn gamma(g: &mut Mt64, n: &mut super::random::Normal, shape: f64) -> f64 {
+    if shape < 1.0 {
+        return gamma(g, n, shape + 1.0) * g.canonical().max(1e-300).powf(1.0 / shape);
+    }
+    let d = shape - 1.0 / 3.0;
+    let c = 1.0 / (9.0 * d).sqrt();
+    loop {
+        let x = n.sample(g);
+        let v = (1.0 + c * x).powi(3);
+        if v <= 0.0 {
+            continue;
+        }
+        let u = g.canonical();
+        if u.ln() < 0.5 * x * x + d - d * v + d * v.ln() {
+            return d * v;
+        }
+    }
+}
+
+/// one posterior draw of a player's ratios to the population, per group and kind: Gamma(obs + S q) / (exp + S q),
+/// q the population's share; with no moves seen every ratio is about 1 and the draws spread widely
+fn ratio_draw(c: &OpponentCounts, g: &mut Mt64, n: &mut super::random::Normal) -> [[f64; 3]; 4] {
+    let mut r = [[1.0; 3]; 4];
+    for k in 0..4 {
+        let tot: f64 = c.exp[k].iter().sum();
+        for a in 0..3 {
+            let q = if tot > 0.0 {
+                c.exp[k][a] / tot
+            } else {
+                1.0 / 3.0
+            };
+            let prior = COUNT_PRIOR * q.max(1e-3);
+            r[k][a] = gamma(g, n, c.obs[k][a] + prior) / (c.exp[k][a] + prior);
+        }
+    }
+    r
+}
+
 /// the search's settings, as the C++ SearchConfig (ninemax_search.hpp explains each)
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
@@ -44,6 +245,10 @@ pub struct SearchConfig {
     /// safe exploitation: each Kestrel seat's tilt, and the weight of the result against them
     pub tilts: Vec<OpponentTilt>,
     pub exploit_weight: f64,
+    /// each seat's counts (None: plays as the network); with draws > 0 the opponents continue as that many draws
+    /// from each one's posterior, and a move is valued at its worst draw (replaces robust's four tilts)
+    pub posterior: Vec<Option<OpponentCounts>>,
+    pub draws: usize,
     /// common random numbers: one uniform per deal and rollout step, shared by every move and continuation
     pub crn: bool,
     /// the effective deals' floor, as a share of the samples: below it, the network's own policy
@@ -62,6 +267,8 @@ impl Default for SearchConfig {
             bias: 5.0,
             tilts: Vec::new(),
             exploit_weight: 0.0,
+            posterior: Vec::new(),
+            draws: 0,
             crn: true,
             min_ess: 0.02,
             seed: 1,
@@ -318,9 +525,30 @@ pub fn ninemax_search(
     // 3. every legal move on every deal (four times with continuation strategies), played out in lockstep
     let (l, _) = t.legal();
     let moves: Vec<usize> = (0..a_n).filter(|&a| l[a]).collect();
-    let c0 = if cfg.robust { 4 } else { 1 };
+    let post = cfg.draws > 0 && cfg.posterior.len() >= p_n;
+    let c0 = if post {
+        cfg.draws
+    } else if cfg.robust {
+        4
+    } else {
+        1
+    };
     let m_n = moves.len();
-    let exploit = cfg.exploit_weight > 0.0 && cfg.tilts.len() >= p_n;
+    let exploit = !post && cfg.exploit_weight > 0.0 && cfg.tilts.len() >= p_n;
+    // the draws, from their own generator so the deals and rollouts match the other solvers'
+    let mut ratios: Vec<Vec<Option<[[f64; 3]; 4]>>> = Vec::new();
+    if post {
+        let mut g = Mt64::new(cfg.seed ^ 0x9e37_79b9_7f4a_7c15);
+        let mut nrm = super::random::Normal::default();
+        for _ in 0..c0 {
+            ratios.push(
+                cfg.posterior[..p_n]
+                    .iter()
+                    .map(|c| c.as_ref().map(|c| ratio_draw(c, &mut g, &mut nrm)))
+                    .collect(),
+            );
+        }
+    }
     let c_n = c0 + exploit as usize; // continuation c0: the opponents as their profiles say
     let r_n = m_n * c_n * n_s; // row r: move r / (C N), continuation (r / N) % C, deal r % N
     let mut tabs: Vec<Table> = Vec::with_capacity(r_n);
@@ -397,7 +625,21 @@ pub fn ninemax_search(
                 softmax_legal(p, &legal[i]);
                 let cont = (r / n_s) % c_n;
                 let actor = u.actor() as usize;
-                if actor != hero && cont < c0 {
+                if actor != hero && post {
+                    if let Some(rt) = ratios[cont][actor] {
+                        let k = count_group(u.street(), u.bet > u.contrib[actor]);
+                        let mut z = 0.0f64;
+                        for (a, x) in p.iter_mut().enumerate() {
+                            *x = (*x as f64 * rt[k][a.min(2)]) as f32;
+                            z += *x as f64;
+                        }
+                        if z > 0.0 {
+                            for x in p.iter_mut() {
+                                *x = (*x as f64 / z) as f32;
+                            }
+                        }
+                    }
+                } else if actor != hero && cont < c0 {
                     tilt(p, cont, cfg.bias);
                 }
                 if actor != hero && cont == c0 {

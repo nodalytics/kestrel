@@ -51,7 +51,7 @@ fn usage() -> i32 {
                      (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)
                      [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]
                      table connectors (codec structured): --model <9-max model folder> [--tournaments N]
-                     [--solver none|search|search-robust|search-exploit] [--search-samples 1024]
+                     [--solver none|search|search-robust|search-exploit|search-posterior] [--search-samples 1024]
                      [--db FILE|off]   (every hand also goes into kestrel.db)
        kestreld                         (no arguments: start the app and open it, as a double-click does)
        kestreld start                   the same without opening the browser (the desktop app runs it)
@@ -776,11 +776,17 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             if plan.model == "hu-blueprint" {
                 return Err("this connector needs --model <9-max model folder>".into());
             }
-            if !["none", "search", "search-robust", "search-exploit"]
-                .contains(&plan.solver.as_str())
+            if ![
+                "none",
+                "search",
+                "search-robust",
+                "search-exploit",
+                "search-posterior",
+            ]
+            .contains(&plan.solver.as_str())
             {
                 return Err(
-                    "9-max tables take --solver none, search, search-robust or search-exploit"
+                    "9-max tables take --solver none, search, search-robust, search-exploit or search-posterior"
                         .into(),
                 );
             }
@@ -788,6 +794,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 plan.search_samples = samples;
                 plan.search_robust = plan.solver == "search-robust";
                 plan.search_exploit = plan.solver == "search-exploit";
+                plan.search_posterior = plan.solver == "search-posterior";
             }
             buckets_init(Path::new(&pack))?;
             let net = Net::load(&plan.model)?;

@@ -30,7 +30,7 @@ use crate::core::icm::{icm, icm_mw};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::models::{default_models_dir, list_models, verify_model};
 use crate::core::net::Net;
-use crate::core::ninemax_search::SearchConfig;
+use crate::core::ninemax_search::{SearchConfig, POSTERIOR_DRAWS};
 use crate::core::ninemax_spot::{ninemax_decide, NMSpot};
 use crate::core::practice::{practice_mismatch, PracticeConfig, PracticeSeat, PracticeTournament};
 use crate::core::random::std_sort;
@@ -166,12 +166,24 @@ fn solvers_json(o: &ServeOptions) -> Value {
         {"name": "search-exploit",
          "about": "9-max: search that also plays each opponent as its profile says (fold, call and raise tendencies \
                    from its statistics), weighted by the evidence: safe exploitation",
+         "available": true, "players": 9},
+        {"name": "search-posterior",
+         "about": "9-max: search where each opponent plays as draws from what its own moves say (folds, calls and \
+                   raises against the players here), each move valued at its worst draw: the fewer hands seen, the \
+                   more cautious; about 4x slower than search",
          "available": true, "players": 9}
     ])
 }
 
 fn nine_max_solver(s: &str) -> bool {
-    ["none", "search", "search-robust", "search-exploit"].contains(&s)
+    [
+        "none",
+        "search",
+        "search-robust",
+        "search-exploit",
+        "search-posterior",
+    ]
+    .contains(&s)
 }
 
 /// the heads-up engines by model+solver, shared by tables (one decision at a time each)
@@ -1441,7 +1453,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
         if !nine_max_solver(&solver) {
             reply(
                 res,
-                json!({"error": "9-max tables take solver none, search, search-robust or search-exploit"}),
+                json!({"error": "9-max tables take solver none, search, search-robust, search-exploit or search-posterior"}),
                 400,
             );
             return Ok(());
@@ -1456,7 +1468,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
             );
             return Ok(());
         }
-        if ["search", "search-robust", "search-exploit"].contains(&solver.as_str()) {
+        if solver.starts_with("search") {
             reply(res, json!({"error": "search is for 9-max tables"}), 400);
             return Ok(());
         }
@@ -1537,10 +1549,11 @@ fn table_thread(
         seed: (t.id as u64).wrapping_mul(7919),
         ..Default::default()
     };
-    if ["search", "search-robust", "search-exploit"].contains(&t.solver.as_str()) {
+    if t.solver.starts_with("search") {
         plan.search_samples = c.o.search_samples;
         plan.search_robust = t.solver == "search-robust";
         plan.search_exploit = t.solver == "search-exploit";
+        plan.search_posterior = t.solver == "search-posterior";
     }
     let set_status = |s: &str| {
         lock(&t.st).status = s.to_string();
@@ -2122,7 +2135,7 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
             let solver = value_str(&b, "solver", "none")?;
             if !nine_max_solver(&solver) {
                 return Ok((
-                    json!({"error": "solver is none, search, search-robust or search-exploit"}),
+                    json!({"error": "solver is none, search, search-robust, search-exploit or search-posterior"}),
                     400,
                 ));
             }
@@ -2133,6 +2146,9 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
             };
             if solver == "search-exploit" {
                 sc.exploit_weight = 0.5;
+            }
+            if solver == "search-posterior" {
+                sc.draws = POSTERIOR_DRAWS; // the spot's "posterior" counts; players without any play as the network
             }
             sc.seed = u64::from_str_radix(&os_hex(8)?, 16).unwrap_or(0); // std::random_device: 32 bits
             buckets_init(Path::new(&c.o.pack))?;

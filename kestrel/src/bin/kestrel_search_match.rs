@@ -3,7 +3,8 @@
 //! other seats the network (optionally tilted towards folding, calling or raising). A research check, not shipped.
 //!   kestrel_search_match --model DIR --pack DIR [--deals 2000] [--samples 1024] [--robust] [--opp-bias net|fold|call|raise]
 //!                        [--depths 10,25] [--short 0.5] [--seed 1] [--no-crn] [--min-ess 0.02] [--oversample 1]
-//!                        [--per-deal FILE] [--gate-unsure CUT]
+//!                        [--per-deal FILE] [--gate-unsure CUT] [--posterior HANDS]
+//! --posterior: search-posterior, each opponent seat known from HANDS hands of its own play (0: never seen)
 //! --gate-unsure: search only where 1 - the network's largest probability is at least CUT, else play its policy
 
 use std::io::Write;
@@ -18,7 +19,10 @@ use kestrel::core::buckets::{bucket_of, buckets_init};
 use kestrel::core::cfmt;
 use kestrel::core::icm::{end_stacks, icm};
 use kestrel::core::net::{features, start_equity, strength, Net, TourneyCtx};
-use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
+use kestrel::core::ninemax_search::{
+    counts_from_cells, ninemax_search, observe_play, reference_shares, OppDecision, SearchConfig,
+    POSTERIOR_DRAWS,
+};
 use kestrel::core::random::{Mt64, Normal};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -278,6 +282,7 @@ fn run() -> Result<i32, String> {
     let (mut lo, mut hi, mut short_share) = (10.0f64, 25.0f64, 0.5f64);
     let mut seed = 1u64;
     let mut gate = 0.0f64;
+    let mut posterior: i64 = -1;
     let mut sc = SearchConfig::default();
     let num = |v: &str| v.trim().parse::<f64>().map_err(|_| "stod".to_string());
     let int = |v: &str| v.trim().parse::<i64>().map_err(|_| "stoi".to_string());
@@ -305,6 +310,7 @@ fn run() -> Result<i32, String> {
             "--oversample" => sc.oversample = int(&v)? as i32,
             "--per-deal" => per_deal = v,
             "--gate-unsure" => gate = num(&v)?,
+            "--posterior" => posterior = int(&v)?,
             "--min-ess" => sc.min_ess = num(&v)?,
             "--seed" => seed = v.trim().parse().map_err(|_| "stoull".to_string())?,
             "--short" => short_share = num(&v)?,
@@ -334,6 +340,16 @@ fn run() -> Result<i32, String> {
     buckets_init(Path::new(&pack))?;
     let net = Net::load(&model)?;
     let p_n = net.info().players;
+    if posterior >= 0 {
+        // every seat's player as Kestrel's book would know it after that many hands of its play
+        let reference = reference_shares(&net, 2000, 1)?;
+        let cells = observe_play(&net, posterior as usize, seed ^ 0x5eed, opp as usize, 5.0)?;
+        sc.draws = POSTERIOR_DRAWS;
+        sc.posterior = cells
+            .iter()
+            .map(|c| Some(counts_from_cells(c, &reference)))
+            .collect();
+    }
     let t0 = Instant::now();
     let done = AtomicUsize::new(0);
     type Deal = (f64, f64, f64, f64, i32, i32, i32);
@@ -411,7 +427,7 @@ fn run() -> Result<i32, String> {
          \"plain_bb100\": [{:.2}, {:.2}, {:.2}], \"search_bb100\": [{:.2}, {:.2}, {:.2}], \
          \"gain_bb100\": [{:.2}, {:.2}, {:.2}], \"searched\": {s}, \"ms_per_search\": {:.1}, \"ess_mean\": {:.1}, \
          \"crn\": {}, \"min_ess\": {}, \"ess_fallback\": {fb}, \"threads\": {}, \"reached\": {reached}, \
-         \"gate_unsure\": {gate}, \"search_ms_total\": {:.1}}}",
+         \"gate_unsure\": {gate}, \"posterior_hands\": {posterior}, \"search_ms_total\": {:.1}}}",
         sc.samples,
         sc.robust,
         kinds[opp as usize],

@@ -19,14 +19,14 @@ use super::json_util::{
     contains, dump_indent1, get_f64, get_int, get_str, id_of, json_eq, pairs, pointer_tokens, ptr,
     set_key, value_bool, value_f64, value_i64, value_int, value_str,
 };
-use super::opponents::{OpponentBook, SeenAction};
+use super::opponents::{opponent_counts, OpponentBook, SeenAction};
 use super::profile::opponent_tilt;
 use super::store::{Spot, Store};
 use super::yaml::stod;
 use crate::core::headsup::{HUBlueprint, HUOption};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::net::Net;
-use crate::core::ninemax_search::SearchConfig;
+use crate::core::ninemax_search::{reference_shares, SearchConfig, POSTERIOR_DRAWS};
 use crate::core::ninemax_spot::{ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot};
 use crate::core::play_rules::{open_bet_rate, postflop_aggression, shove_rate};
 use crate::core::random::{discrete, Mt64};
@@ -51,6 +51,7 @@ pub struct SessionPlan<'a> {
     pub search_samples: i32,
     pub search_robust: bool,
     pub search_exploit: bool,
+    pub search_posterior: bool,
 }
 
 impl Default for SessionPlan<'_> {
@@ -69,6 +70,7 @@ impl Default for SessionPlan<'_> {
             search_samples: 0,
             search_robust: false,
             search_exploit: false,
+            search_posterior: false,
         }
     }
 }
@@ -909,6 +911,12 @@ pub fn run_ninemax_session(
             spec.name
         ));
     }
+    // search-posterior compares each opponent's moves with the network's own in the same spots
+    let reference = if plan.search_posterior {
+        reference_shares(net, 2000, 1)?
+    } else {
+        Vec::new()
+    };
     let routes = &spec.raw["routes"];
     let flow = &spec.raw["flow"];
     let mut sum = SessionSummary::default(); // before the transport: it counts the outages
@@ -1522,6 +1530,19 @@ pub fn run_ninemax_session(
             ..Default::default()
         };
         sc.seed = plan.seed.wrapping_mul(1000003).wrapping_add(rng.next_u64());
+        if let (true, Some(book)) = (plan.search_posterior, plan.opponents) {
+            // each opponent continues as draws from what its moves say (prereg 2026-12-21-posterior-search)
+            sc.draws = POSTERIOR_DRAWS;
+            for p in &sp.players {
+                let u = username(&p.id);
+                if u == st.seen_me {
+                    continue;
+                }
+                if let Some(c) = opponent_counts(&book.player(&spec.name, &u), &reference) {
+                    sp.posterior.insert(p.id.clone(), c);
+                }
+            }
+        }
         if let (true, Some(book)) = (plan.search_exploit, plan.opponents) {
             // each opponent as its profile says, weighted by the evidence
             sc.exploit_weight = 0.5;

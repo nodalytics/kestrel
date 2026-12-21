@@ -14,6 +14,7 @@ use super::profile::{
 use super::store::Store;
 use crate::cards::eval::evaluate_7cards;
 use crate::core::headsup::card_from;
+use crate::core::ninemax_search::{cell_index, counts_from_cells, OpponentCounts, CELLS};
 use crate::core::random::std_sort;
 
 #[derive(Clone, Debug, Default)]
@@ -58,6 +59,25 @@ pub struct OpponentStats {
     pub recent_n: [f64; 6],
     /// the last hands shown: cards and board
     pub shown: VecDeque<Value>,
+    /// moves (fold, check-call, bet-raise) by spot (ninemax_search::cell_index): the search-posterior solver's
+    /// evidence, empty until the first move
+    pub act_cells: Vec<[f64; 3]>,
+}
+
+fn read_cells(j: &Value) -> Vec<[f64; 3]> {
+    match j.get("act_cells") {
+        Some(Value::Array(a)) if a.len() == CELLS * 3 => {
+            let f: Vec<f64> = a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
+            f.chunks(3).map(|c| [c[0], c[1], c[2]]).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// a player's moves against the network's in the same spots (None before any move was seen)
+pub fn opponent_counts(j: &Value, reference: &[[f64; 3]]) -> Option<OpponentCounts> {
+    let cells = read_cells(j);
+    (!cells.is_empty()).then(|| counts_from_cells(&cells, reference))
 }
 
 fn pct(a: i64, b: i64) -> f64 {
@@ -99,7 +119,8 @@ fn from_json(j: &Value) -> OpponentStats {
     if let Some(Value::Array(a)) = j.get("shown") {
         s.shown = a.iter().cloned().collect();
     }
-    // the forgetting counts (books written before 2026-11-17 have none: start empty)
+    s.act_cells = read_cells(j); // books before 2026-12-21: empty
+                                 // the forgetting counts (books written before 2026-11-17 have none: start empty)
     for (key, dst) in [("recent_x", &mut s.recent_x), ("recent_n", &mut s.recent_n)] {
         if let Some(Value::Array(a)) = j.get(key) {
             if a.len() == 6 {
@@ -138,6 +159,7 @@ impl OpponentStats {
                "aggressive": self.aggressive, "passive": self.passive, "saw_flop": self.saw_flop,
                "showdown": self.showdown, "shown": self.shown.iter().cloned().collect::<Vec<_>>(),
                "recent_x": self.recent_x, "recent_n": self.recent_n,
+               "act_cells": self.act_cells.iter().flatten().copied().collect::<Vec<f64>>(),
                "profile": profile_json(self, None)}) // the closest player type; not read back
     }
 }
@@ -184,6 +206,14 @@ pub fn merge_stats(list: &[&Value]) -> Value {
         t.bluff_shown += s.bluff_shown;
         t.open_chances += s.open_chances;
         t.open_bets += s.open_bets;
+        if !s.act_cells.is_empty() {
+            t.act_cells.resize(CELLS, [0.0; 3]);
+            for (k, c) in s.act_cells.iter().enumerate() {
+                for a in 0..3 {
+                    t.act_cells[k][a] += c[a];
+                }
+            }
+        }
         t.shown.extend(s.shown);
     }
     while t.shown.len() > 20 {
@@ -195,6 +225,42 @@ pub fn merge_stats(list: &[&Value]) -> Value {
         o.remove("recent_n");
     }
     j
+}
+
+/// every opponent move of a hand: player, kind (0 fold, 1 check-call, 2 bet-raise) and spot
+fn hand_moves(players: &[String], acts: &[SeenAction], me: &str) -> Vec<(String, usize, usize)> {
+    let mut live = players.len();
+    let (mut street, mut raises, mut bet) = (-1, 0usize, false);
+    let mut out = Vec::new();
+    for a in acts {
+        if a.street != street {
+            street = a.street;
+            raises = 0;
+            bet = false;
+        }
+        let kind = match a.kind.as_str() {
+            "fold" => 0,
+            "check" | "call" => 1,
+            "bet" | "raise" | "allin" => 2,
+            _ => continue,
+        };
+        // before the flop every player but the big blind's check faces the blind
+        let facing = if street == 0 { a.kind != "check" } else { bet };
+        if a.player != me && (0..4).contains(&street) {
+            out.push((
+                a.player.clone(),
+                kind,
+                cell_index(street, facing, raises, live),
+            ));
+        }
+        if kind == 0 {
+            live = live.saturating_sub(1);
+        } else if kind == 2 {
+            raises += 1;
+            bet = true;
+        }
+    }
+    out
 }
 
 fn prior_of(players: &BTreeMap<String, OpponentStats>) -> RatePrior {
@@ -355,7 +421,13 @@ impl OpponentBook {
                 }
             }
         }
+        let moves = hand_moves(players, acts, me);
         let plat = g.book.entry(platform.to_string()).or_default();
+        for (name, a, cell) in &moves {
+            let s = plat.entry(name.clone()).or_default();
+            s.act_cells.resize(CELLS, [0.0; 3]);
+            s.act_cells[*cell][*a] += 1.0;
+        }
         for &name in &in_hand {
             let s = plat.entry(name.to_string()).or_default();
             let (x0, n0) = profile_counts(s, false); // before this hand, for the forgetting counts below

@@ -53,6 +53,9 @@ BOTS = ["limper", "station", "odd", "tag", "minraiser", "odd", "limper", "tag"]
 #   ally      tag, but never bets or raises into another live ally and folds to an ally's bet unless strong
 #             (soft play between colluders)
 #   bluffer   weak hands bet or raise the pot 85% of the time, medium ones check and call (2026-12-02)
+#   adapter   tag that reads the player it is watching (2026-12-21, influence): after that player is shown down as
+#             the last bettor with a weak hand, it calls their bets with much less for 40 hands; after a strong hand,
+#             it folds to them with much more for 40 hands. Every adapter sees the same showdowns
 #   net       a Kestrel network: the spot goes to $KESTREL_BOT_URL's /v1/decide, the move is drawn by its
 #             probabilities (2026-12-02; the field's payouts but not the field, as a single table shows them)
 
@@ -156,6 +159,18 @@ class Tournament:
                 and self.start[p] - self.chips[p] >= 15 * self.bb_
             ):
                 m["tilt"] = 25
+        img = self.memory.setdefault("@image", {"loose": 0, "tight": 0})  # the watched player's image
+        img["loose"], img["tight"] = max(0, img["loose"] - 1), max(0, img["tight"] - 1)
+        cards = [c for cs in self.state.board_cards for c in cs]
+        folded = {a["player"] for a in self.actions if a["type"] == "fold"}
+        bettor = next((a["player"] for a in reversed(self.actions)
+                       if a["street"] >= 1 and a["type"] in ("raise", "bet", "allin")), None)  # fmt: skip
+        if bettor == self.me and len(self.order) - len(folded) > 1 and len(cards) == 5:
+            s = strength(self.state.hole_cards[self.order.index(self.me)], cards)
+            if s < 0.35:
+                img["loose"], img["tight"] = 40, 0
+            elif s > 0.75:
+                img["tight"], img["loose"] = 40, 0
         # the finished hand's history, as platforms give it: every action, the board, and the cards shown down
         board = [repr(c) for cs in self.state.board_cards for c in cs]
         live = [
@@ -283,6 +298,14 @@ class Tournament:
         r = self.rng.random()
         can_raise = st.can_complete_bet_or_raise_to()
         mem = self.memory.setdefault(name, {"hands": 0, "tilt": 0})
+        if kind == "adapter":
+            img = self.memory.get("@image", {"loose": 0, "tight": 0})
+            last_aggr = next((a["player"] for a in reversed(self.actions) if a["type"] in ("raise", "bet", "allin")),
+                             None)  # fmt: skip
+            if to_call and last_aggr == self.me and (img["loose"] or img["tight"]):
+                need = 0.25 if img["loose"] else 0.75  # a caught bluffer is called light, a shown value bettor respected
+                return ("call", 0) if s > need else ("fold", 0)
+            kind = "tag"
         if kind == "switcher":
             kind = "tag" if mem["hands"] < 150 else "station"
         if kind == "tilter":

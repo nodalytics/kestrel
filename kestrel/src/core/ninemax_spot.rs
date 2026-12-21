@@ -14,7 +14,9 @@ use super::buckets::bucket_of;
 use super::headsup::card_from;
 use super::icm::{field_icm, FieldIcm};
 use super::net::{embed_hidden, features, start_equity, strength, Net, TourneyCtx};
-use super::ninemax_search::{ninemax_search, OppDecision, OpponentTilt, SearchConfig};
+use super::ninemax_search::{
+    ninemax_search, OppDecision, OpponentCounts, OpponentTilt, SearchConfig,
+};
 use super::play_rules::{
     apply_bluffer_read, apply_mined_rules, apply_play_rules, apply_shove_read, apply_station_read,
     is_bluffer, is_station,
@@ -69,6 +71,8 @@ pub struct NMSpot {
     pub average_stack: f64,
     /// by player id: how each opponent plays (for search), and the reads (play_rules.rs)
     pub tilts: BTreeMap<String, OpponentTilt>,
+    /// by player id: the moves seen and the population's in the same spots (search-posterior)
+    pub posterior: BTreeMap<String, OpponentCounts>,
     pub shove_rates: BTreeMap<String, f64>,
     pub aggression: BTreeMap<String, f64>,
     pub open_bet: BTreeMap<String, f64>,
@@ -190,6 +194,27 @@ impl NMSpot {
         s.players_left = value_int(j, "players_left", 0)?;
         s.field_stacks = value_vec(j, "field_stacks", get_f64)?;
         s.average_stack = value_f64(j, "average_stack", 0.0)?;
+        if let Some(o) = j.get("posterior").and_then(Value::as_object) {
+            // {player id: {obs: 12 numbers, exp: 12 numbers}}, by group then kind
+            for (id, t) in o {
+                let g = |k: &str| -> Result<[[f64; 3]; 4], String> {
+                    let v = value_vec(t, k, get_f64)?;
+                    if v.len() != 12 || v.iter().any(|x| !x.is_finite() || *x < 0.0) {
+                        return Err(format!("posterior {id}: {k} needs 12 counts"));
+                    }
+                    Ok(std::array::from_fn(|i| {
+                        [v[3 * i], v[3 * i + 1], v[3 * i + 2]]
+                    }))
+                };
+                s.posterior.insert(
+                    id.clone(),
+                    OpponentCounts {
+                        obs: g("obs")?,
+                        exp: g("exp")?,
+                    },
+                );
+            }
+        }
         if let Some(o) = j.get("exploit").and_then(Value::as_object) {
             // {player id: {fold, call, raise}}
             for (id, t) in o {
@@ -625,6 +650,16 @@ pub fn ninemax_decide(
         if cfg.samples > 0 && (st == 0 || live <= 3) {
             let bd = &cards[2..2 + nb[st as usize]]; // the street's board only
             let mut sc = cfg.clone();
+            if sc.draws > 0 {
+                // each opponent's counts at its Kestrel seat; one never seen has none, so its draws spread widest
+                sc.posterior = vec![None; 9];
+                for s in 0..9 {
+                    if who[s] >= 0 {
+                        sc.posterior[s] =
+                            Some(sp.posterior.get(&player(s).id).copied().unwrap_or_default());
+                    }
+                }
+            }
             if sc.exploit_weight > 0.0 {
                 // each opponent's tilt at its Kestrel seat
                 sc.tilts = vec![OpponentTilt::default(); 9];
