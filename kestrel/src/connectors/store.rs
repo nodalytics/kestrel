@@ -146,6 +146,9 @@ INSERT OR IGNORE INTO meta VALUES ('schema', '3');
 UPDATE meta SET value = '3' WHERE key = 'schema';
 "#;
 
+/// the schema this build writes; a database from a newer build is refused, not relabelled (a rollback after a deploy)
+const SCHEMA_VERSION: i64 = 3;
+
 fn begin_session_in(
     c: &Connection,
     kind: &str,
@@ -275,6 +278,29 @@ impl Store {
             .map_err(db)?;
         c.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")
             .map_err(db)?;
+        let has_meta: bool = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .map_err(db)?
+            > 0;
+        if has_meta {
+            let v: Option<String> = c
+                .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(db)?;
+            let v = v.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            if v > SCHEMA_VERSION {
+                return Err(format!(
+                    "database {path} has schema {v}, newer than this Kestrel's {SCHEMA_VERSION}: use a newer \
+                     Kestrel, or a backup made before the upgrade"
+                ));
+            }
+        }
         c.execute_batch(SCHEMA).map_err(db)?;
         Ok(Store {
             path: path.to_string(),
@@ -284,6 +310,21 @@ impl Store {
 
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// a consistent copy of the whole database at `dest` (a new file), safe while the server writes to it
+    pub fn backup(&self, dest: &str) -> Result<(), String> {
+        if Path::new(dest).exists() {
+            return Err(format!("{dest} exists"));
+        }
+        if let Some(dir) = Path::new(dest)
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        self.conn().execute("VACUUM INTO ?", [dest]).map_err(db)?;
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {

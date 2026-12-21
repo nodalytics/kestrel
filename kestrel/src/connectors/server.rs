@@ -226,6 +226,21 @@ impl Engines {
     }
 }
 
+/// The first table id no session folder in `out` uses (folders are `<id>-<connector>`). Ids continue across restarts:
+/// starting again at 1 appended new tables to old folders and to their database rows.
+fn first_free_id(out: &str) -> i32 {
+    let used = std::fs::read_dir(out).map(|r| {
+        r.flatten()
+            .filter_map(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.split_once('-').and_then(|(id, _)| id.parse::<i32>().ok())
+            })
+            .max()
+            .unwrap_or(0)
+    });
+    used.unwrap_or(0).max(0) + 1
+}
+
 /// The heads-up packs: the default (--pack) as hu-blueprint, and each folder in `packs/` beside it as
 /// hu-blueprint-<folder> (for example packs/run2). Each: (name, folder, usable). An extra pack is usable only with the
 /// default's card abstraction, since the bucket tables load once per process.
@@ -2576,7 +2591,7 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         o: o.clone(),
         hub: Hub {
             m: Mutex::new(HubInner {
-                next_id: 1,
+                next_id: first_free_id(&o.out),
                 ..Default::default()
             }),
             cv: Condvar::new(),
@@ -2786,6 +2801,19 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn table_ids_continue_after_the_session_folders() {
+        let root = std::env::temp_dir().join(format!("kestrel-ids-{}", std::process::id()));
+        let out = root.to_string_lossy().into_owned();
+        assert_eq!(super::first_free_id(&out), 1, "no folder yet");
+        for d in ["1-practice", "12-slumbot", "3-practice", "notes", "x-y"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let got = super::first_free_id(&out);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got, 13);
+    }
 
     #[test]
     fn extra_heads_up_packs_need_the_default_abstraction() {
