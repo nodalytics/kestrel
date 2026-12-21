@@ -307,6 +307,91 @@ fn a_decision_is_published_and_kept() {
 }
 
 #[test]
+fn a_future_dated_claim_does_not_block_or_persist() {
+    let d = tmp();
+    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
+    a.claim_table("acr", "vidalia", 3).unwrap();
+    let recs = a.missing(&[], 10).unwrap();
+    b.accept(&recs, false).unwrap();
+    let at = recs[0].at;
+    // the checker's clock is far behind the claim's time (equivalently, the claim is far in the future to it): a peer
+    // that future-dates its claim must NOT be able to block the table forever
+    let far_future = at - CLAIM_TTL_MS;
+    assert!(
+        b.table_claimants_at("acr", "vidalia", far_future)
+            .unwrap()
+            .is_empty(),
+        "a far-future claim must not block seating"
+    );
+    assert!(b.may_seat_at("acr", "vidalia", far_future).unwrap());
+    // and it must be prunable, not immortal
+    assert_eq!(b.prune_claims(far_future).unwrap(), 1);
+    assert!(b.records("claim", "", 10).unwrap().is_empty());
+    // a claim only a little ahead (ordinary clock jitter) still counts
+    let (c, e) = (open(&d, "c", FLEET, "", &[]), open(&d, "e", FLEET, "", &[]));
+    c.claim_table("acr", "t", 1).unwrap();
+    let r2 = c.missing(&[], 10).unwrap();
+    e.accept(&r2, false).unwrap();
+    assert_eq!(
+        e.table_claimants_at("acr", "t", r2[0].at - 1000)
+            .unwrap()
+            .len(),
+        1,
+        "a claim within the skew bound still counts"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_claim_flood_cannot_evict_the_real_claimant() {
+    let d = tmp();
+    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
+    // the real claimant sits acr/vidalia
+    a.claim_table("acr", "vidalia", 7).unwrap();
+    // then floods many DISTINCT tables whose keys all share that prefix, published later (newer `at`)
+    std::thread::sleep(Duration::from_millis(3));
+    for i in 0..120 {
+        a.claim_table("acr", &format!("vidalia-{i}"), 0).unwrap();
+    }
+    b.accept(&a.missing(&[], 100_000).unwrap(), false).unwrap();
+    // matched by EXACT key, not prefix + a scan limit: the flood cannot push the real claimant out of view
+    let now = now_ms();
+    let seated = b.table_claimants_at("acr", "vidalia", now).unwrap();
+    assert_eq!(
+        seated.len(),
+        1,
+        "the real claimant must still be seen through the flood"
+    );
+    assert_eq!(seated[0].1, 7);
+    assert!(
+        !b.may_seat_at("acr", "vidalia", now).unwrap(),
+        "b must not co-seat a flooded-but-claimed table"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn one_node_cannot_flood_claims_past_the_cap() {
+    let d = tmp();
+    let a = open(&d, "a", FLEET, "", &[]);
+    for i in 0..MAX_CLAIM_KEYS {
+        a.claim_table("acr", &format!("t{i}"), 0).unwrap();
+    }
+    let n = a.records("claim", "", 1_000_000).unwrap().len();
+    assert_eq!(n, MAX_CLAIM_KEYS as usize);
+    // one more DISTINCT table is refused
+    assert!(
+        a.claim_table("acr", "overflow", 0).is_err(),
+        "past the per-node claim cap"
+    );
+    assert_eq!(a.records("claim", "", 1_000_000).unwrap().len(), n);
+    // refreshing or releasing an EXISTING claim is always allowed (it adds no distinct key)
+    assert!(a.claim_table("acr", "t0", 1).is_ok());
+    assert!(a.release_table("acr", "t0").is_ok());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_member_cannot_speak_for_another() {
     let d = tmp();
     let (a, b, c) = (

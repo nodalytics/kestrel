@@ -40,6 +40,14 @@ const LIVE_HOPS: u8 = 6;
 const LIVE_SKEW_MS: i64 = 300_000;
 /// a table claim counts as active only this long after it is made (ms); older or released claims never block seating
 pub const CLAIM_TTL_MS: i64 = 90_000;
+/// how far ahead of our clock a claim's time may be (clock skew). A claim dated further in the future is treated as
+/// invalid — a peer must not be able to future-date a claim so it never ages out and blocks a table forever
+const CLAIM_SKEW_MS: i64 = 5_000;
+/// claimants scanned for one table before seating. By EXACT key, so this bounds distinct nodes claiming the SAME
+/// table (de-confliction keeps that ~1); even if it were exceeded the gate stays fail-closed (non-empty = occupied)
+const CLAIM_SCAN: i64 = 100;
+/// the most distinct tables one node may claim at once; a flood past this is refused, bounding the claim store
+const MAX_CLAIM_KEYS: i64 = 128;
 
 pub struct Config {
     /// the fleet key's bytes (the key file's text)
@@ -376,6 +384,21 @@ impl Gossip {
             )
             .map_err(db_err)?;
         }
+        // one node may claim only so many distinct tables at once; its same-key row (a refresh/release) was just
+        // deleted above, so this counts the OTHER tables it holds. The seq is already acknowledged in the digest, so
+        // a flood is dropped without being re-fetched. Refusing here keeps a flood from bloating the claim store.
+        if kind == "claim" {
+            let others: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM records WHERE origin = ?1 AND kind = 'claim'",
+                    params![&r.origin[..]],
+                    |x| x.get(0),
+                )
+                .map_err(db_err)?;
+            if others >= MAX_CLAIM_KEYS {
+                return Err("a node claiming too many tables at once".into());
+            }
+        }
         let blob = postcard::to_stdvec(r).map_err(|e| e.to_string())?;
         db.execute(
             "INSERT INTO records (origin, seq, kind, key, at, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -504,6 +527,28 @@ impl Gossip {
         Ok(out)
     }
 
+    /// records of a kind with an EXACT key (not a prefix), newest first. Used by the seating gate so a flood of
+    /// prefix-sharing keys can never push the real claim out of the scan window (the records_kind index covers it).
+    fn query_key(&self, kind: &str, key: &str, limit: i64) -> Result<Vec<Record>, String> {
+        let g = self.lock();
+        let mut st =
+            g.db.prepare(
+                "SELECT record FROM records WHERE kind = ?1 AND key = ?2 \
+                 ORDER BY at DESC, origin, seq DESC LIMIT ?3",
+            )
+            .map_err(db_err)?;
+        let rows = st
+            .query_map(params![kind, key, limit], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(db_err)?;
+        let mut out = vec![];
+        for b in rows {
+            if let Ok(r) = postcard::from_bytes::<Record>(&b.map_err(db_err)?) {
+                out.push(r);
+            }
+        }
+        Ok(out)
+    }
+
     /// the records of a kind (and key prefix), newest first, as JSON: [{origin, seq, kind, key, at, body}]
     pub fn records(&self, kind: &str, key_prefix: &str, limit: i64) -> Result<Vec<Value>, String> {
         Ok(self
@@ -555,7 +600,8 @@ impl Gossip {
         )
     }
 
-    /// other nodes holding a fresh (within CLAIM_TTL_MS of `now`), non-released claim on this exact table: (node, seat)
+    /// other nodes holding a fresh, non-released claim on this EXACT table: (node, seat). Fresh = `at` within
+    /// [-CLAIM_SKEW_MS, CLAIM_TTL_MS) of `now`, so neither an expired nor a future-dated claim counts.
     pub fn table_claimants_at(
         &self,
         platform: &str,
@@ -564,9 +610,13 @@ impl Gossip {
     ) -> Result<Vec<(Node, u8)>, String> {
         let key = format!("{platform}/{table}");
         let mut out = vec![];
-        for r in self.query("claim", &key, 10_000)? {
-            if r.key != key || r.origin == self.node || now - r.at >= CLAIM_TTL_MS {
-                continue; // a different table (prefix, not exact), our own claim, or an expired one
+        for r in self.query_key("claim", &key, CLAIM_SCAN)? {
+            if r.origin == self.node {
+                continue; // our own claim never blocks us
+            }
+            let age = now - r.at;
+            if !(-CLAIM_SKEW_MS..CLAIM_TTL_MS).contains(&age) {
+                continue; // future-dated past the skew bound (invalid), or expired
             }
             if let Body::Claim(c) = &r.body {
                 if !c.released {
@@ -598,7 +648,10 @@ impl Gossip {
             .query("claim", "", 1_000_000)?
             .into_iter()
             .filter(|r| match &r.body {
-                Body::Claim(c) => c.released || now - r.at >= CLAIM_TTL_MS,
+                Body::Claim(c) => {
+                    let age = now - r.at;
+                    c.released || !(-CLAIM_SKEW_MS..CLAIM_TTL_MS).contains(&age)
+                }
                 _ => false,
             })
             .map(|r| (r.origin, r.seq))
