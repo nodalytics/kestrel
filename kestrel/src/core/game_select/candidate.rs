@@ -2,8 +2,10 @@
 
 use serde_json::Value;
 
-/// The game formats the selector can rank.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The game formats (game kinds) the selector can rank. `Hash` so a per-format
+/// `EdgeModel` registry (`edge::EdgeBook`) can dispatch spin / MTT / SNG / cash
+/// each to its own EV model.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Format {
     Spin,
     Cash,
