@@ -38,13 +38,13 @@ const MAX_LIVE: usize = 16 * 1024;
 const LIVE_HOPS: u8 = 6;
 /// how far a live event's time may be from ours, in ms
 const LIVE_SKEW_MS: i64 = 300_000;
-/// a table claim counts as active only this long after it is made (ms); older or released claims never block seating
+/// a table claim counts as active only this long (ms) after we received it; older or released claims never block
+/// seating. Freshness is measured from our own clock (the stored `at` is clamped to receipt), so a peer cannot
+/// future-date a claim to keep it alive longer.
 pub const CLAIM_TTL_MS: i64 = 90_000;
-/// how far ahead of our clock a claim's time may be (clock skew). A claim dated further in the future is treated as
-/// invalid — a peer must not be able to future-date a claim so it never ages out and blocks a table forever
-const CLAIM_SKEW_MS: i64 = 5_000;
-/// claimants scanned for one table before seating. By EXACT key, so this bounds distinct nodes claiming the SAME
-/// table (de-confliction keeps that ~1); even if it were exceeded the gate stays fail-closed (non-empty = occupied)
+/// fresh claimants scanned for one table before seating, by EXACT key, freshness filtered in SQL BEFORE this limit.
+/// It bounds distinct nodes claiming the SAME table (de-confliction keeps that ~1); if it is ever hit the gate
+/// fails CLOSED (treats the table as occupied), never open.
 const CLAIM_SCAN: i64 = 100;
 /// the most distinct tables one node may claim at once; a flood past this is refused, bounding the claim store
 const MAX_CLAIM_KEYS: i64 = 128;
@@ -70,6 +70,9 @@ pub struct Config {
 }
 
 pub type EventSink = Box<dyn Fn(Value) + Send + Sync>;
+
+/// fresh claimants for a table — (origin, seat, released) per claim — and whether the scan limit was hit
+type FreshClaims = (Vec<(Node, u8, bool)>, bool);
 
 struct Store {
     db: Connection,
@@ -399,10 +402,18 @@ impl Gossip {
                 return Err("a node claiming too many tables at once".into());
             }
         }
+        // for a claim, the stored `at` is clamped to no later than our own clock on receipt, so a peer cannot
+        // future-date a claim past our clock: it then ages out a full TTL from when WE saw it, never later. The
+        // signed record (and its original `at`) is untouched in the blob; only this local index column is clamped.
+        let at = if kind == "claim" {
+            r.at.min(now_ms())
+        } else {
+            r.at
+        };
         let blob = postcard::to_stdvec(r).map_err(|e| e.to_string())?;
         db.execute(
             "INSERT INTO records (origin, seq, kind, key, at, record) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![&r.origin[..], r.seq as i64, kind, r.key, r.at, blob],
+            params![&r.origin[..], r.seq as i64, kind, r.key, at, blob],
         )
         .map_err(db_err)?;
         Ok(true)
@@ -527,26 +538,33 @@ impl Gossip {
         Ok(out)
     }
 
-    /// records of a kind with an EXACT key (not a prefix), newest first. Used by the seating gate so a flood of
-    /// prefix-sharing keys can never push the real claim out of the scan window (the records_kind index covers it).
-    fn query_key(&self, kind: &str, key: &str, limit: i64) -> Result<Vec<Record>, String> {
+    /// fresh (non-expired) claims on an EXACT table key as (origin, seat, released), plus whether the scan limit was
+    /// hit. Freshness (`at > now - CLAIM_TTL_MS`, on the receipt-clamped column) is applied in SQL BEFORE the limit,
+    /// so a flood of claims — stale, future-dated or on prefix-sharing keys — can never push the real claimant out
+    /// of the scanned window. A hit limit means "too many to be sure": the caller fails closed.
+    fn fresh_claims(&self, key: &str, now: i64) -> Result<FreshClaims, String> {
         let g = self.lock();
         let mut st =
             g.db.prepare(
-                "SELECT record FROM records WHERE kind = ?1 AND key = ?2 \
+                "SELECT record FROM records WHERE kind = 'claim' AND key = ?1 AND at > ?2 \
                  ORDER BY at DESC, origin, seq DESC LIMIT ?3",
             )
             .map_err(db_err)?;
         let rows = st
-            .query_map(params![kind, key, limit], |r| r.get::<_, Vec<u8>>(0))
+            .query_map(params![key, now - CLAIM_TTL_MS, CLAIM_SCAN], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
             .map_err(db_err)?;
         let mut out = vec![];
         for b in rows {
             if let Ok(r) = postcard::from_bytes::<Record>(&b.map_err(db_err)?) {
-                out.push(r);
+                if let Body::Claim(c) = r.body {
+                    out.push((r.origin, c.seat, c.released));
+                }
             }
         }
-        Ok(out)
+        let limit_hit = out.len() as i64 >= CLAIM_SCAN;
+        Ok((out, limit_hit))
     }
 
     /// the records of a kind (and key prefix), newest first, as JSON: [{origin, seq, kind, key, at, body}]
@@ -600,8 +618,9 @@ impl Gossip {
         )
     }
 
-    /// other nodes holding a fresh, non-released claim on this EXACT table: (node, seat). Fresh = `at` within
-    /// [-CLAIM_SKEW_MS, CLAIM_TTL_MS) of `now`, so neither an expired nor a future-dated claim counts.
+    /// other nodes holding a fresh, non-released claim on this EXACT table: (node, seat). Fresh = received within
+    /// CLAIM_TTL_MS of `now` (the stored `at` is receipt-clamped). This is a best-effort list; the authoritative
+    /// gate is `may_seat_at`, which also fails closed when the claimant scan limit is hit.
     pub fn table_claimants_at(
         &self,
         platform: &str,
@@ -609,53 +628,71 @@ impl Gossip {
         now: i64,
     ) -> Result<Vec<(Node, u8)>, String> {
         let key = format!("{platform}/{table}");
-        let mut out = vec![];
-        for r in self.query_key("claim", &key, CLAIM_SCAN)? {
-            if r.origin == self.node {
-                continue; // our own claim never blocks us
-            }
-            let age = now - r.at;
-            if !(-CLAIM_SKEW_MS..CLAIM_TTL_MS).contains(&age) {
-                continue; // future-dated past the skew bound (invalid), or expired
-            }
-            if let Body::Claim(c) = &r.body {
-                if !c.released {
-                    out.push((r.origin, c.seat));
-                }
-            }
-        }
-        Ok(out)
+        let (rows, _) = self.fresh_claims(&key, now)?;
+        Ok(rows
+            .into_iter()
+            .filter(|(origin, _, released)| *origin != self.node && !*released)
+            .map(|(origin, seat, _)| (origin, seat))
+            .collect())
     }
 
     pub fn table_claimants(&self, platform: &str, table: &str) -> Result<Vec<(Node, u8)>, String> {
         self.table_claimants_at(platform, table, now_ms())
     }
 
-    /// whether this node may seat the table at `now`: no OTHER node currently claims it. The race-safe seat
+    /// whether this node may seat the table at `now`: no OTHER node holds a fresh, non-released claim. A future-dated
+    /// claim still blocks (it is clamped to our clock, never ignored), and if the fresh-claimant scan limit is hit we
+    /// cannot be sure we saw the real claimant, so we fail CLOSED (treat the table as occupied). The race-safe seat
     /// handshake (claim, re-check, lower node id wins) is wired at the live seat path (docs/gossip.md).
     pub fn may_seat_at(&self, platform: &str, table: &str, now: i64) -> Result<bool, String> {
-        Ok(self.table_claimants_at(platform, table, now)?.is_empty())
+        let key = format!("{platform}/{table}");
+        let (rows, limit_hit) = self.fresh_claims(&key, now)?;
+        if limit_hit {
+            return Ok(false); // too many fresh claims to be sure: fail closed
+        }
+        Ok(!rows
+            .iter()
+            .any(|(origin, _, released)| *origin != self.node && !*released))
     }
 
     pub fn may_seat(&self, platform: &str, table: &str) -> Result<bool, String> {
         self.may_seat_at(platform, table, now_ms())
     }
 
-    /// drop this node's claim records that are released or expired at `now`; returns how many were removed. Just
-    /// housekeeping — the seating gate already ignores released and expired claims at read time.
+    /// drop claim records that are released or expired at `now`; returns how many were removed. Expiry is measured
+    /// from the receipt-clamped `at` column (never from a peer's raw timestamp), so a future-dated claim is neither
+    /// deleted while still fresh nor kept forever. Just housekeeping — the gate already ignores these at read time.
     pub fn prune_claims(&self, now: i64) -> Result<usize, String> {
-        let stale: Vec<(Node, u64)> = self
-            .query("claim", "", 1_000_000)?
-            .into_iter()
-            .filter(|r| match &r.body {
-                Body::Claim(c) => {
-                    let age = now - r.at;
-                    c.released || !(-CLAIM_SKEW_MS..CLAIM_TTL_MS).contains(&age)
+        let stale: Vec<(Node, u64)> = {
+            let g = self.lock();
+            let mut st =
+                g.db.prepare("SELECT origin, seq, at, record FROM records WHERE kind = 'claim'")
+                    .map_err(db_err)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })
+                .map_err(db_err)?;
+            let mut v = vec![];
+            for row in rows {
+                let (origin, seq, at, blob) = row.map_err(db_err)?;
+                let released = matches!(
+                    postcard::from_bytes::<Record>(&blob).map(|r| r.body),
+                    Ok(Body::Claim(c)) if c.released
+                );
+                if (released || now - at >= CLAIM_TTL_MS) && seq >= 0 {
+                    if let Ok(n) = <Node>::try_from(origin.as_slice()) {
+                        v.push((n, seq as u64));
+                    }
                 }
-                _ => false,
-            })
-            .map(|r| (r.origin, r.seq))
-            .collect();
+            }
+            v
+        };
         if stale.is_empty() {
             return Ok(0);
         }

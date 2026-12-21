@@ -306,38 +306,88 @@ fn a_decision_is_published_and_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// a claim record on `key` from a synthetic node (its own key pair), with a chosen on-the-wire timestamp
+fn synth_claim(seed: u8, key: &str, at: i64, released: bool) -> Record {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("a key");
+    let mut public = [0u8; 32];
+    public.copy_from_slice(kp.public_key().as_ref());
+    let (platform, table) = key.split_once('/').unwrap();
+    let body = Body::from_json(
+        "claim",
+        key,
+        &json!({"platform": platform, "table": table, "seat": 1, "released": released}),
+    )
+    .unwrap();
+    let mut r = Record {
+        origin: node_of(&public),
+        seq: 1,
+        at,
+        key: key.into(),
+        body,
+        public,
+        sig: vec![],
+    };
+    r.sig = kp.sign(&r.signed_bytes()).as_ref().to_vec();
+    r
+}
+
 #[test]
-fn a_future_dated_claim_does_not_block_or_persist() {
+fn a_future_dated_claim_blocks_and_ages_out_from_receipt() {
     let d = tmp();
     let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
-    a.claim_table("acr", "vidalia", 3).unwrap();
-    let recs = a.missing(&[], 10).unwrap();
-    b.accept(&recs, false).unwrap();
-    let at = recs[0].at;
-    // the checker's clock is far behind the claim's time (equivalently, the claim is far in the future to it): a peer
-    // that future-dates its claim must NOT be able to block the table forever
-    let far_future = at - CLAIM_TTL_MS;
+    // a claim from a whose on-the-wire timestamp is far in the FUTURE, signed by a, delivered to b
+    let future = now_ms() + 10 * CLAIM_TTL_MS;
+    let mut r = synth_claim(200, "acr/vidalia", future, false);
+    r.origin = a.node;
+    r.public = a.public;
+    r.sig = a.signer.sign(&r.signed_bytes()).as_ref().to_vec();
+    let recv = now_ms();
+    assert_eq!(b.accept(std::slice::from_ref(&r), false).unwrap().len(), 1);
+    // a future-dated claim must still BLOCK seating (fail closed), not be ignored as "over-skew"
     assert!(
-        b.table_claimants_at("acr", "vidalia", far_future)
-            .unwrap()
-            .is_empty(),
-        "a far-future claim must not block seating"
+        !b.may_seat_at("acr", "vidalia", recv).unwrap(),
+        "a future-dated claim must still block"
     );
-    assert!(b.may_seat_at("acr", "vidalia", far_future).unwrap());
-    // and it must be prunable, not immortal
-    assert_eq!(b.prune_claims(far_future).unwrap(), 1);
-    assert!(b.records("claim", "", 10).unwrap().is_empty());
-    // a claim only a little ahead (ordinary clock jitter) still counts
-    let (c, e) = (open(&d, "c", FLEET, "", &[]), open(&d, "e", FLEET, "", &[]));
-    c.claim_table("acr", "t", 1).unwrap();
-    let r2 = c.missing(&[], 10).unwrap();
-    e.accept(&r2, false).unwrap();
     assert_eq!(
-        e.table_claimants_at("acr", "t", r2[0].at - 1000)
-            .unwrap()
-            .len(),
-        1,
-        "a claim within the skew bound still counts"
+        b.table_claimants_at("acr", "vidalia", recv).unwrap().len(),
+        1
+    );
+    // but it ages out a TTL after RECEIPT, not from its inflated timestamp — never immortal
+    let after = recv + CLAIM_TTL_MS + 2000;
+    assert!(
+        b.may_seat_at("acr", "vidalia", after).unwrap(),
+        "must age out from receipt, not block forever"
+    );
+    // it is not deleted while still fresh, but is pruned once it has aged out from receipt
+    assert_eq!(
+        b.prune_claims(recv).unwrap(),
+        0,
+        "a fresh claim is not deleted"
+    );
+    assert_eq!(b.prune_claims(after).unwrap(), 1);
+    assert!(b.records("claim", "", 10).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_same_key_flood_cannot_open_the_gate() {
+    let d = tmp();
+    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
+    // a genuine claimant on the exact table
+    a.claim_table("acr", "vidalia", 5).unwrap();
+    b.accept(&a.missing(&[], 10).unwrap(), false).unwrap();
+    // a flood of FUTURE-dated claims on the SAME exact key from many distinct nodes: if freshness were filtered in
+    // Rust after a SQL LIMIT, these (newest `at`) would fill the window and the real claimant would be evicted
+    let now = now_ms();
+    for seed in 1..=130u8 {
+        let r = synth_claim(seed, "acr/vidalia", now + 10 * CLAIM_TTL_MS, false);
+        b.accept(std::slice::from_ref(&r), false).unwrap();
+    }
+    // the gate must stay CLOSED (fail closed when the fresh-claimant scan limit is hit)
+    assert!(
+        !b.may_seat_at("acr", "vidalia", now).unwrap(),
+        "a same-key flood must not open the seating gate"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
