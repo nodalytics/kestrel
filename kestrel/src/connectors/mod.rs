@@ -1,14 +1,20 @@
 //! The connectors, ported from the C++ `connectors/` (research/kestrel-cpp/PORTING.md lists what is ported).
 
 pub mod behaviour;
+pub mod card_vision;
 pub mod codec_acpc;
 pub mod connector;
+pub mod desktop;
+pub mod digit_vision;
 pub mod gateway;
 pub mod gossip;
+pub mod grind;
 pub mod http;
 pub use crate::core::json_util;
+pub mod observe_score;
 pub mod opponents;
 pub mod profile;
+pub mod read_eval;
 pub mod server;
 pub mod session;
 pub mod store;

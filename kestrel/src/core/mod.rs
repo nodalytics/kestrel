@@ -6,6 +6,7 @@
 //! head, which no shipped model uses and which are refused.
 
 pub mod buckets;
+pub mod game_select;
 pub mod headsup;
 pub mod icm;
 pub mod json_util;
