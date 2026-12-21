@@ -38,8 +38,9 @@ pub struct SeatRoutes {
 }
 
 /// Resolve the seat/buy-in and leave route bodies from a connector spec's `raw`
-/// (`{flow:{seat|buyin, leave, …}, routes:{…}}`). The seat step accepts either
-/// `flow.seat` or `flow.buyin` (the operate half may name it either way).
+/// (`{flow:{seat|register|buyin, leave, …}, routes:{…}}`). The seat step accepts
+/// `flow.seat`, `flow.register` (the SNG/MTT name for sit-down + buy-in) or
+/// `flow.buyin` (the operate half may name it any of these).
 /// Fail-closed: a missing flow step or an unknown route name errors — never a
 /// silent no-op seat that would let the loop "play" without sitting down.
 pub fn resolve_seat_routes(raw: &Value) -> Result<SeatRoutes, String> {
@@ -58,7 +59,7 @@ pub fn resolve_seat_routes(raw: &Value) -> Result<SeatRoutes, String> {
         ))
     };
     Ok(SeatRoutes {
-        seat: resolve(&["seat", "buyin"])?,
+        seat: resolve(&["seat", "register", "buyin"])?,
         leave: resolve(&["leave"])?,
     })
 }
@@ -282,5 +283,67 @@ mod tests {
             json!({"flow": {"seat": "nope", "leave": "stand"}, "routes": {"stand": {"op": "x"}}});
         let e = resolve_seat_routes(&raw).unwrap_err();
         assert!(e.contains("nope"), "{e}");
+    }
+
+    // --- SNG lifecycle (Phase 2a / Task 5): register → play-to-bust → leave ---
+
+    fn sng_cand() -> GameCandidate {
+        GameCandidate {
+            format: Format::Sng,
+            name: "Hyper SNG 6-max".into(),
+            buyin: 1.0,
+            field: 6,
+            speed: Some("hyper".into()),
+            extra: Value::Null,
+        }
+    }
+
+    #[test]
+    fn resolve_seat_routes_accepts_register_alias() {
+        // an SNG connector names the seat step `flow.register` (sit down =
+        // register + buy-in); it must resolve exactly like `flow.seat`/`flow.buyin`.
+        let raw = json!({
+            "flow": {"register": "reg", "leave": "stand"},
+            "routes": {"reg": {"op": "register"}, "stand": {"op": "leave"}}
+        });
+        let r = resolve_seat_routes(&raw).unwrap();
+        assert_eq!(r.seat["op"], json!("register"));
+        assert_eq!(r.leave["op"], json!("leave"));
+    }
+
+    #[test]
+    fn sng_register_play_leave_in_order() {
+        // the SNG lifecycle reuses the SAME fail-closed bracket as a spin:
+        // register(seat) is issued, the session plays (to bust), then leave — in
+        // order, with no new engine code (the session already plays to bust).
+        let mut t = MockTable::new();
+        let routes = SeatRoutes {
+            seat: json!({"op": "register"}),
+            leave: json!({"op": "leave"}),
+        };
+        let mut played = false;
+        let r = seat_play_leave(&mut t, &sng_cand(), &routes, |_c| {
+            played = true;
+            Ok(())
+        });
+        assert!(r.is_ok());
+        assert!(played);
+        assert_eq!(t.ops, vec!["register", "leave"]);
+    }
+
+    #[test]
+    fn sng_register_failure_aborts_before_play() {
+        // a failed registration aborts before any play — nothing is committed to
+        // measure, so no fabricated SNG result can follow.
+        let mut t = MockTable::failing("register");
+        let routes = SeatRoutes {
+            seat: json!({"op": "register"}),
+            leave: json!({"op": "leave"}),
+        };
+        let r = seat_play_leave(&mut t, &sng_cand(), &routes, |_c| {
+            panic!("play must not run after a failed register")
+        });
+        assert!(r.unwrap_err().contains("seat"));
+        assert_eq!(t.ops, vec!["register"]); // no leave: never registered
     }
 }
