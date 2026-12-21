@@ -23,8 +23,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: heads-up data pack (for the self-test; not in the image)
         run: |
-          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' --dir pack-download
-          mkdir -p pack-root && zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x -C pack-root
+          gh release download headsup-pack-run10 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run10.tar.zst' --dir pack-download
+          mkdir -p pack-root && zstd -dc pack-download/headsup-pack-run10.tar.zst | tar -x -C pack-root
           echo "PACK=$(dirname "$(find "$PWD/pack-root" -name tree.tsv | head -1)")" >> "$GITHUB_ENV"
       - name: build
         run: |

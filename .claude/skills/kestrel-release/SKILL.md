@@ -9,7 +9,7 @@ Kestrel builds are GitHub releases named `kestrel-v<version>`, holding the Linux
 Model releases (`model-<name>-v<version>`) are made from the private kestrel-research repository, which has the gate,
 package and publish steps. Kestrel is not published to crates.io.
 
-The heads-up data pack (`headsup-pack-run2`) is a release that the builds download; locally it is `pack/` (a link to
+The heads-up data pack (`headsup-pack-run10`) is a release that the builds download; locally it is `pack/` (a link to
 the research run's pack).
 
 Kestrel is a Cargo workspace: `kestrel/` (the library, kestreld and the check programs) and `kestrel/app/` (the desktop

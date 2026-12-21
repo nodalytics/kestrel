@@ -43,9 +43,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2  # cache ~/.cargo + target/ so dependencies compile once, not on every run
       - name: heads-up data pack (for the self-test and the package)
         run: |
-          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
+          gh release download headsup-pack-run10 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run10.tar.zst' \
             --dir pack-download
-          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x  # into pack/, where the tests look
+          zstd -dc pack-download/headsup-pack-run10.tar.zst | tar -x  # into pack/, where the tests look
       - name: version
         id: v
         run: |
@@ -112,9 +112,9 @@ jobs:
           prefix-key: asan  # keep the sanitizer cache separate from the normal build (different RUSTFLAGS / nightly)
       - name: heads-up data pack
         run: |
-          gh release download headsup-pack-run2 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run2.tar.zst' \
+          gh release download headsup-pack-run10 --repo "$GITHUB_REPOSITORY" --pattern 'headsup-pack-run10.tar.zst' \
             --dir pack-download
-          zstd -dc pack-download/headsup-pack-run2.tar.zst | tar -x
+          zstd -dc pack-download/headsup-pack-run10.tar.zst | tar -x
       - name: test
         run: cargo test --release --locked -p kestrel-poker --target x86_64-unknown-linux-gnu
 
