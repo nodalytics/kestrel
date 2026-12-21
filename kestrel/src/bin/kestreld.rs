@@ -753,6 +753,15 @@ fn tournament_ev_from_spec_opt(
     }))
 }
 
+/// Build the per-format bankroll `PolicyBook` from the global `default` policy.
+/// A format with no override gates exactly as `default` (the current behaviour);
+/// per-format tighter caps (e.g. SNG/MTT) are registered here as they ship.
+fn policies_from(
+    default: kestrel::core::game_select::bankroll::BankrollPolicy,
+) -> kestrel::core::game_select::bankroll::PolicyBook {
+    kestrel::core::game_select::bankroll::PolicyBook::new(default)
+}
+
 /// one `Outcome` as a JSON line for the `grind` CLI.
 fn outcome_json(o: &kestrel::connectors::grind::director::Outcome) -> String {
     use kestrel::connectors::grind::director::Outcome::*;
@@ -909,6 +918,9 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                     action_budget: 64,
                 },
                 policy,
+                // per-format bankroll policies (default = the global `policy`);
+                // the SNG policy is registered in `policies_from` once SNG ships.
+                policies: policies_from(policy),
                 breaker: Breaker {
                     max_cycles: ga.max_cycles,
                     max_session_secs: 3600,

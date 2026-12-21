@@ -7,7 +7,7 @@ use crate::connectors::connector::Transport;
 use crate::connectors::grind::ledger::GameLedger;
 use crate::connectors::grind::policy::GrindRiskPolicy;
 use crate::connectors::grind::scan::{scan_lobby, LobbyCfg};
-use crate::core::game_select::bankroll::{gate, Balance, BankrollPolicy, Gate};
+use crate::core::game_select::bankroll::{gate, Balance, BankrollPolicy, Gate, PolicyBook};
 use crate::core::game_select::candidate::GameCandidate;
 use crate::core::game_select::edge::EdgeBook;
 use crate::core::game_select::score::growth_score;
@@ -26,7 +26,12 @@ pub struct Breaker {
 /// enforced across cycles by `run_live` (ignored by the no-commit `run_dry`).
 pub struct DirectorCfg<'a> {
     pub lobby: LobbyCfg,
+    /// the default/global bankroll policy: gates the pre-scan bankroll floor and
+    /// is the fallback for any format with no per-format override in `policies`.
     pub policy: BankrollPolicy,
+    /// per-format bankroll policies (a high-variance format can carry a tighter
+    /// cap than spin without loosening spin); falls back to `policy`.
+    pub policies: PolicyBook,
     pub breaker: Breaker,
     pub edges: EdgeBook<'a>,
     pub risk: GrindRiskPolicy,
@@ -135,7 +140,9 @@ fn pick_entry<'c>(
         };
         let prior = ledger.prior_edge(c.format);
         let eval = model.evaluate(c, prior);
-        match gate(&eval, bal, &cfg.policy) {
+        // gate each candidate with ITS format's bankroll policy (a tighter cap
+        // for a high-variance format), falling back to the default policy.
+        match gate(&eval, bal, cfg.policies.policy_for(c.format)) {
             Gate::Enter { buyin } => {
                 let score = growth_score(&eval, bankroll);
                 if score > best_score {
@@ -335,6 +342,7 @@ mod tests {
                 action_budget: 10,
             },
             policy: BankrollPolicy::default(),
+            policies: PolicyBook::default(),
             breaker: Breaker {
                 max_cycles,
                 max_session_secs: 3600,
@@ -446,6 +454,7 @@ mod tests {
                 action_budget: 10,
             },
             policy: BankrollPolicy::default(),
+            policies: PolicyBook::default(),
             breaker: Breaker {
                 max_cycles: 5,
                 max_session_secs: 3600,
@@ -837,6 +846,7 @@ mod tests {
                 action_budget: 10,
             },
             policy: BankrollPolicy::default(),
+            policies: PolicyBook::default(),
             breaker: Breaker {
                 max_cycles: 1,
                 max_session_secs: 3600,
@@ -859,6 +869,66 @@ mod tests {
                 name: "Daily MTT".into(),
                 buyin: 5.0
             }]
+        );
+    }
+
+    #[test]
+    fn director_applies_tighter_mtt_cap() {
+        // a spin and an MTT, both +EV and both under the default (spin) cap; the
+        // MTT would out-score the spin, BUT a tighter per-format MTT policy caps
+        // its buy-in below the MTT's 15.0 ⇒ the MTT is gated out and the director
+        // picks the spin. Proof the per-format PolicyBook gate is consulted.
+        let spin = profitable_spin();
+        let good_tourney = TournamentEv {
+            base_roi: 0.20,
+            variance: 1.0,
+            avg_secs: 300.0, // short + big stake ⇒ higher growth score than the spin
+        };
+        let mut t = FakeTable::with(json!({"rows":[
+            {"name":"Spin & Go","buyin":5.0,"field":3},
+            {"name":"Daily MTT","buyin":15.0,"field":500}
+        ]}));
+        let st = temp_store("mtt-cap");
+        let ledger = GameLedger { store: &st };
+        let edges = EdgeBook::new()
+            .with(Format::Spin, &spin)
+            .with(Format::Mtt, &good_tourney);
+        // tighter MTT cap: 0.5% of 1000 = 5.0 < the MTT's 15.0 buy-in ⇒ Skip.
+        let mtt_policy = BankrollPolicy {
+            max_buyin_frac: 0.005,
+            ..Default::default()
+        };
+        let cfg = DirectorCfg {
+            lobby: LobbyCfg {
+                rows_per_page: 1,
+                max_pages: 1,
+                action_budget: 10,
+            },
+            policy: BankrollPolicy::default(),
+            policies: PolicyBook::default().with(Format::Mtt, mtt_policy),
+            breaker: Breaker {
+                max_cycles: 1,
+                max_session_secs: 3600,
+            },
+            edges,
+            risk: GrindRiskPolicy::default(),
+        };
+        let clock = || 0u64;
+        let out = run_dry(
+            &mut t,
+            &cfg,
+            &ledger,
+            |_t: &mut dyn Transport| Balance::Known(1000.0),
+            &clock,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![Outcome::WouldEnter {
+                name: "Spin & Go".into(),
+                buyin: 5.0
+            }],
+            "the MTT must be gated out by its tighter cap, leaving the spin"
         );
     }
 }
