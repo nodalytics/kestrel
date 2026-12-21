@@ -16,6 +16,7 @@ services:
       OMP_NUM_THREADS: "16"
       KESTREL_PUBLIC_HOSTS: kestrel.stbfarm.org  # served there through the lab's nginx, with the token only
     cpus: 16                            # search uses every thread it gets; the lab is shared
+    stop_grace_period: 60s              # a stop lets each table finish its hand and write its summary
     mem_limit: 8g
   testplatform:
     image: ${KESTREL_TESTPLATFORM_IMAGE:-kestrel-testplatform:local}

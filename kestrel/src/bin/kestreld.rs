@@ -44,7 +44,7 @@ fn usage() -> i32 {
        kestreld check CONNECTOR
        kestreld connectors list | add FILE [--replace] | remove NAME   the connectors (yours are kept in
                      ~/.config/kestrel/connectors; add checks a file before copying it there)
-       kestreld db [--db FILE] stats|sessions|import DIR...|collusion [CONNECTOR]   the database (default
+       kestreld db [--db FILE] stats|sessions|backup FILE|import DIR...|collusion [CONNECTOR]   the database (default
                      ~/.local/share/kestrel/kestrel.db); import: session folders' hands.jsonl
        kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]
                      heads-up: --model hu-blueprint (the pack, the default) or hu-blueprint-NAME (packs/NAME)
@@ -555,6 +555,10 @@ fn db_command(args: &[String]) -> Result<i32, String> {
                         if r.holm < 0.05 { "  COLLUSION?" } else { "" }
                     );
                 }
+            }
+            "backup" if dirs.len() == 1 => {
+                st.backup(&dirs[0])?;
+                println!("{}: a copy of {path}", dirs[0]);
             }
             "import" if !dirs.is_empty() => {
                 let (mut total, mut folders) = (0usize, 0);
