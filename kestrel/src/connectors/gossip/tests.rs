@@ -493,11 +493,15 @@ fn population_pools_across_origins_with_decay() {
     b.publish_population(bucket, &cb).unwrap();
     me.accept(&a.missing(&[], 10).unwrap(), false).unwrap();
     me.accept(&b.missing(&[], 10).unwrap(), false).unwrap();
-    // fresh: the fleet value is the full sum over origins
+    // fresh: the fleet value is the full sum over origins. Each origin's record is stamped at
+    // publish and read a moment later, so the value has already decayed by the test's own elapsed
+    // time; the tolerance covers that (even seconds of CI jitter stay well under it) while still
+    // distinguishing the summed 140 from max(100) or mean(70). A tight 1e-6 here flaked on slow
+    // runners (>~27 ms elapsed exceeds it).
     let now = now_ms();
     let pooled = me.pooled_population(bucket, now).unwrap();
     assert_eq!(pooled.len(), n);
-    assert!((pooled[0] - 140.0).abs() < 1e-6, "fresh = full sum");
+    assert!((pooled[0] - 140.0).abs() < 1e-2, "fresh = full sum");
     // read one half-life later: every origin's weight is exp(-1), so the sum decays with it
     let later = now + super::POOL_HALF_LIFE_MS as i64;
     let decayed = me.pooled_population(bucket, later).unwrap();
