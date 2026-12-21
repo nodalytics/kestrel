@@ -8,6 +8,9 @@
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
+# rustautogui (the desktop connector) links X11 + Xtst + Xext on Linux
+RUN apt-get update && apt-get install -y --no-install-recommends libx11-dev libxtst-dev libxext-dev \
+    && rm -rf /var/lib/apt/lists/*
 # portable x86-64 code (no target-cpu=native): CI builds the image on one machine and the lab runs it on another
 RUN cargo build --release --locked --bin kestreld --bin kestrel_selftest \
     && mkdir -p /opt/kestrel/bin /opt/kestrel/share/kestrel/connectors \
@@ -20,8 +23,10 @@ RUN cargo build --release --locked --bin kestreld --bin kestrel_selftest \
        done
 
 FROM ubuntu:24.04
-# rustls and a bundled SQLite: no libssl, no libgomp
+# rustls and a bundled SQLite: no libssl, no libgomp. The X libraries are kestreld's runtime links (the desktop
+# connector's screen capture and input go through X11/Xtst/Xext)
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    libx11-6 libxtst6 libxext6 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 kestrel \
     && mkdir -p /data && chown kestrel /data
