@@ -13,9 +13,15 @@ knowledge, without a central server.
 | `model` | the model's name | name, version, sha256 of its `model.json`, size | the latest per Kestrel and model |
 | `calibration` | the platform | one finished hand: players, public actions, cards shown at showdown, board | up to 100,000 per Kestrel |
 | `idea` | a random id | title, text, tags, author | up to 100,000 per Kestrel |
+| `claim` | `<platform>/<table>` | which real table a Kestrel is sitting, and the seat (de-confliction, below) | the latest per Kestrel and table, for 90 s |
+| `decision` | `<model>/<version>/<bucket>` | one of this Kestrel's **own** decisions as a training signal: legal options, the chosen action, the model's EV/mix, think/act times, realized outcome — an opaque spot bucket, never cards and never an opponent | up to 100,000 per Kestrel |
+| `population` | `<site>/<stake>/<format>/<pool>` | pooled tendencies for a **coarse** player pool (the same counts as `profile`), never a single live opponent | the latest per Kestrel and bucket |
+| `range_set` | `<bucket>@<version>` | a versioned range-calibration set for a population bucket (aggregate per-combo weights), pooled fleet-wide | the latest per Kestrel and bucket@version |
+| `selfplay` | `<platform>/<table>` | a **full-information** self-play hand — every seat's hole cards, actions, board, per-seat model — emitted **only** when every seat is a proven Kestrel (below) | up to 100,000 per Kestrel |
 
-**Never shared: cards that were not shown, hands in play, or decisions.** Two Kestrels at the same table that told
-each other their cards would be colluding, which cheats the other players. So:
+**Never shared: cards that were not shown at a table that seats anyone but Kestrels, hands in play against a human, or
+opponents' decisions.** Two Kestrels at the same live table that told each other their cards would be colluding, which
+cheats the other players. So:
 
 - every record is made after its hand has finished, from what every player at the table saw: the public actions and
   the cards the platform showed at showdown;
@@ -24,6 +30,57 @@ each other their cards would be colluding, which cheats the other players. So:
 
 Profiles from several Kestrels are added together. Two Kestrels at the same table both count that table's hands, so
 the fleet's sample size for such a player is overstated; the rates are not biased by it.
+
+A `decision` record is a Kestrel sharing its **own** play, not an opponent's: the spot as an opaque abstraction
+bucket (never the cards, never a seat), the legal options, the action it chose, the model's EV and mix over those
+options, how long it thought and acted, and the realized outcome. It feeds model training and routes the solver at
+the spots the net is unsure about. It is our own play, so there is no fairness constraint on it.
+
+## De-confliction: never two Kestrels at one table
+
+Pooling what the fleet has learned about a population is only safe if no two Kestrels ever sit the **same live
+table** — that would be collusion against the other players. The `claim` record makes that impossible by
+construction: a Kestrel announces the table it is sitting (`platform/table`) and its seat, and before taking a seat
+it checks the fleet for a claim on that table. A claim is short-lived — it counts only for 90 seconds unless
+refreshed, and a Kestrel releases it on leaving — so a crashed node frees its table quickly. A claim holds no cards
+and no hand state: it exists only to keep Kestrels **off** each other's tables, the opposite of collusion.
+
+The race-safe seat handshake (announce, re-check, and the lower node id wins a tie) is run at the seat path before a
+buy-in. The gossip layer provides it as one enforced call, `seat_table`: it claims the table, lets the fleet settle,
+re-checks, and either returns `Won` (this Kestrel holds the table) or releases its claim and returns `Taken` (another
+Kestrel has it). Routing every seat decision through `seat_table` — not the bare pre-seat check — is what makes
+co-seating impossible, not merely detectable. A claim whose scan window overflows, or whose timestamp is ahead of the
+receiver's clock, fails **closed** (the table is treated as occupied) and a future-dated claim ages out from when it
+was received, never later.
+
+## Pooling what the fleet has learned (population, ranges)
+
+With co-seating ruled out, two Kestrels never watch the same live table, so their observations never double-count and
+can be pooled. A `population` record is a Kestrel's cumulative tendency counts for a **coarse** pool bucket
+(`site/stake/format/pool`) — coarse enough that the bucket is never one identifiable live seat. The counts are a
+grow-only counter: the fleet value for a bucket is the **sum** over Kestrels, each weighted at read time by
+`exp(-age / 30 days)` so a Kestrel that goes quiet fades on its own, with no coordinator. A `range_set` pools range
+calibration the same way: each Kestrel publishes a versioned set per bucket, and the fleet's current calibration is
+the decayed-weighted mean of the highest version anyone has published, so a fresh Kestrel inherits it. Neither kind
+holds a card or a per-opponent id.
+
+## Self-play: full information only when every seat is a Kestrel
+
+When **every** seat at a table is a Kestrel, nobody is cheated, so the fairness constraint does not apply and the
+whole hand can be shared as a labelled training corpus — all hole cards, every action, the board, each seat's model —
+as a `selfplay` record. This is the one place hole cards that were never shown are written down, and it is gated hard:
+
+- a `selfplay` body can be built **only** by `publish_selfplay`, which demands an `AllKestrelProof`;
+- that proof can be minted **only** by `prove_all_kestrel`, which succeeds only when every seat resolves to a fleet
+  Kestrel that both holds a fresh `claim` on this exact table and seat **and** answers a fresh signed seat-challenge
+  (a nonce over the table id and seat, signed by its pinned key) — proving it is the live occupant, not a name
+  coincidence;
+- the generic publish path refuses the `selfplay` kind outright.
+
+So nothing can emit a `selfplay` record on a table that seats a human: the full-information path is, by type, reachable
+only from a table the Kestrel can prove is all-Kestrel. (Consuming self-play and population data for training — deciding
+whose records to trust, via the `model` sha256 attestation and a poisoning-resistant merge — is the training pipeline's
+job, outside this repo.)
 
 ## Running a fleet
 
