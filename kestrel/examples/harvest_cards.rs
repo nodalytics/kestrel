@@ -223,17 +223,77 @@ const SUIT_ENTRIES: &[(&str, &str, &str, Slot, &str)] = &[
     // Live SPINZ 3-max showdown boards (maximized), captured 2026-12-21 — close the
     // diamonds/spades gap. board1..5 = BRD1..BRD5; same client skin, simulator profile.
     //   s2 board: 3s 4c 6h 6d Js
-    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board1", BRD1, "spades"),
-    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board2", BRD2, "clubs"),
-    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board3", BRD3, "hearts"),
-    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board4", BRD4, "diamonds"),
-    ("spin3max_showdown_3s4c6h6dJs.png", "s2", "board5", BRD5, "spades"),
+    (
+        "spin3max_showdown_3s4c6h6dJs.png",
+        "s2",
+        "board1",
+        BRD1,
+        "spades",
+    ),
+    (
+        "spin3max_showdown_3s4c6h6dJs.png",
+        "s2",
+        "board2",
+        BRD2,
+        "clubs",
+    ),
+    (
+        "spin3max_showdown_3s4c6h6dJs.png",
+        "s2",
+        "board3",
+        BRD3,
+        "hearts",
+    ),
+    (
+        "spin3max_showdown_3s4c6h6dJs.png",
+        "s2",
+        "board4",
+        BRD4,
+        "diamonds",
+    ),
+    (
+        "spin3max_showdown_3s4c6h6dJs.png",
+        "s2",
+        "board5",
+        BRD5,
+        "spades",
+    ),
     //   s3 board: As 8c 6d 5d Ts
-    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board1", BRD1, "spades"),
-    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board2", BRD2, "clubs"),
-    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board3", BRD3, "diamonds"),
-    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board4", BRD4, "diamonds"),
-    ("spin3max_showdown_As8c6d5dTs.png", "s3", "board5", BRD5, "spades"),
+    (
+        "spin3max_showdown_As8c6d5dTs.png",
+        "s3",
+        "board1",
+        BRD1,
+        "spades",
+    ),
+    (
+        "spin3max_showdown_As8c6d5dTs.png",
+        "s3",
+        "board2",
+        BRD2,
+        "clubs",
+    ),
+    (
+        "spin3max_showdown_As8c6d5dTs.png",
+        "s3",
+        "board3",
+        BRD3,
+        "diamonds",
+    ),
+    (
+        "spin3max_showdown_As8c6d5dTs.png",
+        "s3",
+        "board4",
+        BRD4,
+        "diamonds",
+    ),
+    (
+        "spin3max_showdown_As8c6d5dTs.png",
+        "s3",
+        "board5",
+        BRD5,
+        "spades",
+    ),
 ];
 
 fn load_card(frames_dir: &Path, frame: &str, rect: Slot) -> Option<GrayImage> {
