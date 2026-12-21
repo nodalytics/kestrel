@@ -1118,6 +1118,13 @@ pub fn run_ninemax_session(
         *nonce = nonce.wrapping_add(1);
         vars.insert("nonce".into(), nonce.to_string());
         let r = super::json_util::at(routes, name)?;
+        // observe (paper-trading): never execute a mutating route on ANY transport — not only the
+        // desktop one, which also suppresses it. This covers start/flow/fallback routes, not just
+        // the main act (which is suppressed at its call site), so no move reaches an http/ws/replay
+        // transport either. The route name is still resolved above, so a bad mapping still errors.
+        if plan.observe {
+            return Ok(());
+        }
         tr.call(r, vars).map_err(err)?;
         Ok(())
     };
@@ -1680,7 +1687,9 @@ pub fn run_ninemax_session(
             send(&pick, &mut tr, &mut vars, &mut nonce)?
         };
         let act_ms = sent.elapsed().as_secs_f64() * 1000.0;
-        fallback_stage = if stream { 1 } else { 0 };
+        // observe mode executed nothing, so there is no rejection to recover from — never arm the
+        // check/fold fallback (which would send a real move on the next streamed event).
+        fallback_stage = if stream && !plan.observe { 1 } else { 0 };
         // nothing was executed in observe mode (the marker), so there is no token to keep and no
         // refusal to handle — skip straight to recording the decision.
         if !is_simulated(&ar) {

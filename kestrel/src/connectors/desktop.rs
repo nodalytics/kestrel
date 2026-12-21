@@ -40,7 +40,7 @@
 //! - `{op: click, template: name}` — click the best match of a template
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
 //! - `{op: type, text: "..."}` — type text
-//! - `{op: capture, region: name}` — save a screenshot to /tmp/glance_capture.png
+//! - `{op: capture, region: name}` — save a screenshot into the transport's private tempdir
 //!
 //! Observe mode (set when the transport is built with `observe = true`, e.g. `kestreld play …
 //! --observe on`): the MUTATING ops (`click`, `type`, and future navigation ops) are NOT
@@ -676,13 +676,17 @@ impl Transport for DesktopTransport {
                     .regions
                     .get(region_name)
                     .ok_or_else(|| CallError::Other(format!("no region {region_name}")))?;
+                // Write into the private, owner-only (0700) tempdir whose path is non-predictable,
+                // not a fixed /tmp path a symlink could hijack or others could read.
+                let path = self.capture_dir.path().join("debug-capture.png");
+                let path_str = path.to_string_lossy().to_string();
                 self.gui
                     .0
-                    .save_screenshot("/tmp/glance_capture.png")
+                    .save_screenshot(&path_str)
                     .map(|_| {
                         json!({
                             "region": region_name,
-                            "saved": "/tmp/glance_capture.png",
+                            "saved": path_str,
                         })
                     })
                     .map_err(|e| CallError::Other(format!("cannot capture screen: {e}")))
