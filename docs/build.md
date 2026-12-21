@@ -19,12 +19,12 @@ It also checks the payoffs and ICM, and for heads-up the blueprint's node, bucke
 `cargo test` also replays nm30's vectors (bounties) and nm37's (6-max cash, deep stacks, three empty seats).
 
 The data it reads is the networks in `models/` (`models/ninemax/nm17/net.bin`) and the heads-up pack in `pack/`. The
-pack is not in the repository; download it with `gh release download headsup-pack-run2`. Set `KESTREL_DATA` to read
+pack is not in the repository; download it with `gh release download headsup-pack-run10`. Set `KESTREL_DATA` to read
 `models/` and `pack/` from another folder.
 
 The pack stores the heads-up strategy in 8 bits (`avg.u8`). Against training's 32-bit `avg.f32` that moves a decision
-by 0.066% on average and at most 0.94%, below the 5% under which Kestrel drops an action anyway, so releases ship
-the 8-bit file. Put `avg.f32` in the pack folder and Kestrel reads it instead.
+by at most about 1% (0.94% for run2's pack, 1.07% for run10's), below the 5% under which Kestrel drops an action
+anyway, so releases ship the 8-bit file. Put `avg.f32` in the pack folder and Kestrel reads it instead.
 
 CI (`.github/workflows/kestrel.yml`) runs formatting, clippy and the tests on Linux, macOS and Windows, and the
 library's tests under AddressSanitizer.

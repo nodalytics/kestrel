@@ -24,7 +24,7 @@ pub fn pack() -> PathBuf {
     let p = std::env::var_os("KESTREL_PACK").map_or_else(|| data().join("pack"), PathBuf::from);
     assert!(
         p.join("tree.tsv").exists(),
-        "no heads-up data pack at {} (gh release download headsup-pack-run2; or set KESTREL_PACK)",
+        "no heads-up data pack at {} (gh release download headsup-pack-run10; or set KESTREL_PACK)",
         p.display()
     );
     p
