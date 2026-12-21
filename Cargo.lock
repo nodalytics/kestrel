@@ -161,7 +161,7 @@ dependencies = [
  "cc",
  "jni",
  "libc",
- "log",
+ "log 0.4.35",
  "ndk",
  "ndk-context",
  "ndk-sys",
@@ -207,7 +207,7 @@ checksum = "aeb9553e62312c8756a5979254fc6d7da8bbeb5986a1e17037fab932f7037917"
 dependencies = [
  "clipboard-win",
  "image",
- "log",
+ "log 0.4.35",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -457,7 +457,7 @@ dependencies = [
  "anyhow",
  "arg_enum_proc_macro",
  "arrayvec",
- "log",
+ "log 0.4.35",
  "num-rational",
  "num-traits",
  "pastey",
@@ -475,7 +475,7 @@ checksum = "8cfddb07216410377231960af4fcab838eaa12e013417781b78bd95ee22077f8"
 dependencies = [
  "anyhow",
  "arrayvec",
- "log",
+ "log 0.4.35",
  "nom",
  "num-rational",
  "v_frame",
@@ -615,6 +615,12 @@ dependencies = [
 
 [[package]]
 name = "byteorder"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fc10e8cc6b2580fda3f36eb6dc5316657f812a3df879a44a66fc9f0fdbc4855"
+
+[[package]]
+name = "byteorder"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
@@ -638,7 +644,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b99da2f8558ca23c71f4fd15dc57c906239752dd27ff3c00a1d56b685b7cbfec"
 dependencies = [
  "bitflags 2.13.2",
- "log",
+ "log 0.4.35",
  "polling",
  "rustix 0.38.44",
  "slab",
@@ -968,7 +974,7 @@ dependencies = [
  "glutin-winit",
  "image",
  "js-sys",
- "log",
+ "log 0.4.35",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -999,7 +1005,7 @@ dependencies = [
  "emath",
  "epaint",
  "itertools 0.15.0",
- "log",
+ "log 0.4.35",
  "nohash-hasher",
  "profiling",
  "ron",
@@ -1020,7 +1026,7 @@ dependencies = [
  "document-features",
  "egui",
  "epaint",
- "log",
+ "log 0.4.35",
  "profiling",
  "thiserror 2.0.21",
  "type-map",
@@ -1040,7 +1046,7 @@ dependencies = [
  "block2 0.6.2",
  "bytemuck",
  "egui",
- "log",
+ "log 0.4.35",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -1063,7 +1069,7 @@ dependencies = [
  "egui",
  "enum-map",
  "itertools 0.15.0",
- "log",
+ "log 0.4.35",
  "profiling",
 ]
 
@@ -1076,7 +1082,7 @@ dependencies = [
  "bytemuck",
  "egui",
  "glow",
- "log",
+ "log 0.4.35",
  "profiling",
  "winit",
 ]
@@ -1180,7 +1186,7 @@ dependencies = [
  "epaint_default_fonts",
  "font-types",
  "harfrust",
- "log",
+ "log 0.4.35",
  "nohash-hasher",
  "parking_lot",
  "profiling",
@@ -1348,6 +1354,16 @@ name = "fixedbitset"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
+
+[[package]]
+name = "flate2"
+version = "0.2.20"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6234dd4468ae5d1e2dbb06fe2b058696fdc50a339c68a393aefbf00bc81e423"
+dependencies = [
+ "libc",
+ "miniz-sys",
+]
 
 [[package]]
 name = "flate2"
@@ -1530,7 +1546,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1a95dfc23a2b4a9a2f5ab41d194f8bfda3cabec42af4e39f08c339eb2a0c124d"
 dependencies = [
  "khronos_api",
- "log",
+ "log 0.4.35",
  "xml-rs",
 ]
 
@@ -1567,7 +1583,7 @@ dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
  "hashbrown 0.17.2",
- "log",
+ "log 0.4.35",
  "peniko",
  "skrifa",
  "smallvec",
@@ -1692,7 +1708,7 @@ version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
 dependencies = [
- "byteorder",
+ "byteorder 1.5.1",
 ]
 
 [[package]]
@@ -1913,7 +1929,7 @@ dependencies = [
  "cfg-if",
  "jni-macros",
  "jni-sys 0.4.1",
- "log",
+ "log 0.4.35",
  "simd_cesu8",
  "thiserror 2.0.21",
  "windows-link 0.100.0",
@@ -2002,6 +2018,7 @@ dependencies = [
  "tokio",
  "tungstenite",
  "ureq",
+ "vnc",
  "windows-sys 0.59.0",
  "yaml-rust2",
 ]
@@ -2133,6 +2150,15 @@ dependencies = [
 
 [[package]]
 name = "log"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e19e8d5c34a3e0e2223db8e060f9e8264aeeb5c5fc64a4ee9965c062211c024b"
+dependencies = [
+ "log 0.4.35",
+]
+
+[[package]]
+name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
@@ -2194,6 +2220,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "miniz-sys"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e9e3ae51cea1576ceba0dde3d484d30e6e5b86dee0b2d412fe3a16a15c98202"
+dependencies = [
+ "cc",
+ "libc",
 ]
 
 [[package]]
@@ -2275,7 +2311,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "indexmap",
  "libm",
- "log",
+ "log 0.4.35",
  "naga-types",
  "num-traits",
  "once_cell",
@@ -2323,7 +2359,7 @@ checksum = "c3f42e7bbe13d351b6bead8286a43aac9534b82bd3cc43e47037f012ebfd62d4"
 dependencies = [
  "bitflags 2.13.2",
  "jni-sys 0.3.1",
- "log",
+ "log 0.4.35",
  "ndk-sys",
  "num_enum",
  "raw-window-handle",
@@ -3006,7 +3042,7 @@ dependencies = [
  "bitflags 2.13.2",
  "crc32fast",
  "fdeflate",
- "flate2",
+ "flate2 1.1.11",
  "miniz_oxide 0.8.9",
 ]
 
@@ -3331,7 +3367,7 @@ dependencies = [
  "itertools 0.14.0",
  "libc",
  "libfuzzer-sys",
- "log",
+ "log 0.4.35",
  "maybe-rayon",
  "new_debug_unreachable",
  "noop_proc_macro",
@@ -3463,7 +3499,7 @@ dependencies = [
  "dispatch2",
  "js-sys",
  "libc",
- "log",
+ "log 0.4.35",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-foundation",
@@ -3620,7 +3656,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
- "log",
+ "log 0.4.35",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -3860,7 +3896,7 @@ dependencies = [
  "calloop-wayland-source",
  "cursor-icon",
  "libc",
- "log",
+ "log 0.4.35",
  "memmap2",
  "rustix 0.38.44",
  "thiserror 1.0.69",
@@ -4035,7 +4071,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
 dependencies = [
  "fax",
- "flate2",
+ "flate2 1.1.11",
  "half",
  "quick-error",
  "weezl",
@@ -4169,7 +4205,7 @@ dependencies = [
  "data-encoding",
  "http",
  "httparse",
- "log",
+ "log 0.4.35",
  "rand 0.10.5",
  "rustls",
  "rustls-pki-types",
@@ -4253,7 +4289,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d14ef2a0a9a4a8ae4425f87bf7e33a29dcbb7ccfa382d5becaae62dca7e588a4"
 dependencies = [
  "base64",
- "log",
+ "log 0.4.35",
  "percent-encoding",
  "rustls",
  "rustls-pki-types",
@@ -4271,7 +4307,7 @@ dependencies = [
  "base64",
  "http",
  "httparse",
- "log",
+ "log 0.4.35",
 ]
 
 [[package]]
@@ -4318,7 +4354,7 @@ dependencies = [
  "fearless_simd",
  "fearless_simd_macros",
  "guillotiere",
- "log",
+ "log 0.4.35",
  "peniko",
  "smallvec",
  "thiserror 2.0.21",
@@ -4343,6 +4379,17 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "vnc"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ee63e3f93f8d4ec7ebcf68ba3e9c21d542c662d8201bb6749298e9bd22ad5db"
+dependencies = [
+ "byteorder 0.5.3",
+ "flate2 0.2.20",
+ "log 0.3.9",
+]
 
 [[package]]
 name = "wasi"
@@ -4518,7 +4565,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8eab23fefc9e41f8e841df4a9c707e8a8c4ed26e944ef69297184de2785e3be"
 dependencies = [
  "dlib",
- "log",
+ "log 0.4.35",
  "once_cell",
  "pkg-config",
 ]
@@ -4581,7 +4628,7 @@ dependencies = [
  "document-features",
  "hashbrown 0.17.2",
  "js-sys",
- "log",
+ "log 0.4.35",
  "portable-atomic",
  "profiling",
  "raw-window-handle",
@@ -4610,7 +4657,7 @@ dependencies = [
  "document-features",
  "hashbrown 0.17.2",
  "indexmap",
- "log",
+ "log 0.4.35",
  "naga",
  "naga-types",
  "once_cell",
@@ -4647,7 +4694,7 @@ dependencies = [
  "cfg_aliases",
  "hashbrown 0.17.2",
  "libloading",
- "log",
+ "log 0.4.35",
  "naga",
  "naga-types",
  "portable-atomic",
@@ -4679,7 +4726,7 @@ dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "js-sys",
- "log",
+ "log 0.4.35",
  "naga-types",
  "raw-window-handle",
  "static_assertions",
@@ -5012,7 +5059,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "959c7ac3b8afde864f7a7448ac16f29b2b83350b7eccbf77fb781c3999aa6848"
 dependencies = [
  "libc",
- "log",
+ "log 0.4.35",
  "os_pipe",
  "rustix 1.1.6",
  "thiserror 2.0.21",
@@ -5079,7 +5126,7 @@ checksum = "d039de8032a9a8856a6be89cea3e5d12fdd82306ab7c94d74e6deab2460651c5"
 dependencies = [
  "bitflags 2.13.2",
  "dlib",
- "log",
+ "log 0.4.35",
  "once_cell",
  "xkeysym",
 ]

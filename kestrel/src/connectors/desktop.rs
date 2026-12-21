@@ -97,7 +97,7 @@ enum ActionInfo {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum MouseButton {
+pub(crate) enum MouseButton {
     Left,
     Right,
     Middle,
@@ -105,20 +105,162 @@ enum MouseButton {
 
 #[derive(Clone, Copy, PartialEq)]
 #[allow(clippy::upper_case_acronyms)]
-enum MatchMode {
+pub(crate) enum MatchMode {
     Segmented,
     FFT,
 }
 
-/// Wrapper that makes rustautogui's RustAutoGui `Send`. The transport is only ever
-/// used from a single session thread, so this is safe.
-struct SendGui(rustautogui::RustAutoGui);
+/// a scroll direction for the navigate (`scroll`) op.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
 
-unsafe impl Send for SendGui {}
+/// The input/capture backend the desktop transport drives. The default
+/// [`RustAutoGuiBackend`] captures the screen and injects input *inside* the guest; the
+/// [`VncBackend`](super::vnc::VncBackend) does it from *outside* over RFB (ScreenShield-immune).
+/// Everything above this trait — op routing, the `StateReader`, the recognizers and the
+/// calibrated 1280×800 geometry — is backend-independent.
+pub(crate) trait GuiBackend: Send {
+    /// capture the whole screen as a grayscale frame (what the reader consumes).
+    fn capture_gray(&mut self) -> Result<GrayImage, String>;
+    /// save a debug capture to the backend's own private temp dir; returns the saved path.
+    fn save_debug_capture(&mut self) -> Result<String, String>;
+    /// move the pointer to (x, y) and click `button` there.
+    fn click_at(&mut self, x: u32, y: u32, button: MouseButton) -> Result<(), String>;
+    /// type `text` at the current focus.
+    fn type_text(&mut self, text: &str) -> Result<(), String>;
+    /// scroll `amount` notches in `dir`.
+    fn scroll(&mut self, dir: ScrollDir, amount: u32) -> Result<(), String>;
+    /// prepare a stored template for later [`find_template`](GuiBackend::find_template). Backends
+    /// with no live-screen matcher (VNC) return an error so a template spec is rejected, not
+    /// silently ignored.
+    fn prepare_template(
+        &mut self,
+        file: &str,
+        region: Option<(u32, u32, u32, u32)>,
+        mode: MatchMode,
+    ) -> Result<(), String>;
+    /// find a prepared template on screen; `(x, y, confidence)` of the best match, or `None`.
+    fn find_template(
+        &mut self,
+        precision: f32,
+        alias: &str,
+    ) -> Result<Option<(u32, u32, f32)>, String>;
+}
+
+/// The default backend: rustautogui captures the screen and injects mouse/keyboard input inside
+/// the guest, and matches templates against the live screen.
+struct RustAutoGuiBackend {
+    gui: rustautogui::RustAutoGui,
+    /// private, owner-only (0700) dir for the screenshot round-trip and debug captures.
+    capture_dir: tempfile::TempDir,
+}
+
+// The transport is only ever used from a single session thread, so the non-`Send` RustAutoGui
+// handle inside is safe to move across the (single) session boundary.
+unsafe impl Send for RustAutoGuiBackend {}
+
+impl RustAutoGuiBackend {
+    fn new() -> Result<RustAutoGuiBackend, String> {
+        let gui = rustautogui::RustAutoGui::new(false)
+            .map_err(|e| format!("cannot initialise rustautogui: {e}"))?;
+        let capture_dir = tempfile::Builder::new()
+            .prefix("kestrel-desktop-")
+            .tempdir()
+            .map_err(|e| format!("cannot create capture dir: {e}"))?;
+        Ok(RustAutoGuiBackend { gui, capture_dir })
+    }
+}
+
+impl GuiBackend for RustAutoGuiBackend {
+    fn capture_gray(&mut self) -> Result<GrayImage, String> {
+        // The screenshot (which can hold sensitive table/account content) is written into a
+        // private owner-only temp dir under a non-predictable path and deleted immediately.
+        let path = self.capture_dir.path().join("capture.png");
+        let path_str = path.to_string_lossy().to_string();
+        self.gui
+            .save_screenshot(&path_str)
+            .map_err(|e| format!("screen capture failed: {e}"))?;
+        let img = image::open(&path)
+            .map_err(|e| format!("cannot load capture {}: {e}", path.display()))?;
+        let _ = std::fs::remove_file(&path); // best-effort: don't leave the frame on disk
+        Ok(img.to_luma8())
+    }
+
+    fn save_debug_capture(&mut self) -> Result<String, String> {
+        // Write into the private, owner-only (0700) tempdir whose path is non-predictable, not a
+        // fixed /tmp path a symlink could hijack or others could read.
+        let path = self.capture_dir.path().join("debug-capture.png");
+        let path_str = path.to_string_lossy().to_string();
+        self.gui
+            .save_screenshot(&path_str)
+            .map(|_| path_str)
+            .map_err(|e| format!("cannot capture screen: {e}"))
+    }
+
+    fn click_at(&mut self, x: u32, y: u32, button: MouseButton) -> Result<(), String> {
+        self.gui
+            .move_mouse_to_pos(x, y, 0.5)
+            .map_err(|e| format!("cannot move mouse: {e}"))?;
+        match button {
+            MouseButton::Left => self.gui.left_click(),
+            MouseButton::Right => self.gui.right_click(),
+            MouseButton::Middle => self.gui.middle_click(),
+        }
+        .map_err(|e| format!("cannot click: {e}"))
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), String> {
+        self.gui
+            .keyboard_input(text)
+            .map_err(|e| format!("cannot type: {e}"))
+    }
+
+    fn scroll(&mut self, dir: ScrollDir, amount: u32) -> Result<(), String> {
+        match dir {
+            ScrollDir::Up => self.gui.scroll_up(amount),
+            ScrollDir::Down => self.gui.scroll_down(amount),
+            ScrollDir::Left => self.gui.scroll_left(amount),
+            ScrollDir::Right => self.gui.scroll_right(amount),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    fn prepare_template(
+        &mut self,
+        file: &str,
+        region: Option<(u32, u32, u32, u32)>,
+        mode: MatchMode,
+    ) -> Result<(), String> {
+        let mm = match mode {
+            MatchMode::Segmented => rustautogui::MatchMode::Segmented,
+            MatchMode::FFT => rustautogui::MatchMode::FFT,
+        };
+        self.gui
+            .prepare_template_from_file(file, region, mm)
+            .map_err(|e| format!("cannot load template from {file}: {e}"))
+    }
+
+    fn find_template(
+        &mut self,
+        precision: f32,
+        alias: &str,
+    ) -> Result<Option<(u32, u32, f32)>, String> {
+        let found = self
+            .gui
+            .find_stored_image_on_screen(precision, alias)
+            .map_err(|e| format!("template search failed: {e}"))?;
+        Ok(found.and_then(|locs| locs.into_iter().next()))
+    }
+}
 
 /// the desktop transport: screen capture, template matching, mouse and keyboard
 pub struct DesktopTransport {
-    gui: SendGui,
+    backend: Box<dyn GuiBackend>,
     templates: HashMap<String, TemplateInfo>,
     actions: HashMap<String, ActionInfo>,
     /// the gui-free frame reader: regions + card/number recognition + semantic shaping
@@ -135,8 +277,6 @@ pub struct DesktopTransport {
     mode: RunMode,
     /// optional lobby rows (game label + number cells) read by the `list` op
     lobby_rows: Vec<LobbyRowCfg>,
-    /// private, owner-only directory for transient screen captures (0700, auto-removed)
-    capture_dir: tempfile::TempDir,
 }
 
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
@@ -231,8 +371,32 @@ impl DesktopTransport {
             .as_object()
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
 
-        let mut raw_gui = rustautogui::RustAutoGui::new(false)
-            .map_err(|e| format!("{}: cannot initialise rustautogui: {e}", spec.name))?;
+        // choose the backend: `type: vnc` captures/injects over RFB from outside the guest
+        // (ScreenShield-immune); anything else is the default in-guest rustautogui backend.
+        let mut backend: Box<dyn GuiBackend> =
+            match tr.get("type").and_then(Value::as_str).unwrap_or("desktop") {
+                "vnc" => {
+                    let host = tr
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| format!("{}: vnc transport needs a host", spec.name))?;
+                    let port = tr
+                        .get("port")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| format!("{}: vnc transport needs a port", spec.name))?;
+                    if !(1..=65535).contains(&port) {
+                        return Err(format!("{}: vnc port {port} out of range", spec.name));
+                    }
+                    let password = tr.get("password").and_then(Value::as_str);
+                    Box::new(
+                        super::vnc::VncBackend::connect(host, port as u16, password)
+                            .map_err(|e| format!("{}: {e}", spec.name))?,
+                    )
+                }
+                _ => {
+                    Box::new(RustAutoGuiBackend::new().map_err(|e| format!("{}: {e}", spec.name))?)
+                }
+            };
 
         let mut templates = HashMap::new();
         if let Some(tmpls) = tr.get("templates").and_then(Value::as_object) {
@@ -278,19 +442,9 @@ impl DesktopTransport {
                     precision,
                     alias,
                 };
-                let mm = match info.match_mode {
-                    MatchMode::Segmented => rustautogui::MatchMode::Segmented,
-                    MatchMode::FFT => rustautogui::MatchMode::FFT,
-                };
-                let region_opt = info.region;
-                raw_gui
-                    .prepare_template_from_file(&file, region_opt, mm)
-                    .map_err(|e| {
-                        format!(
-                            "{}: cannot load template {name} from {file}: {e}",
-                            spec.name
-                        )
-                    })?;
+                backend
+                    .prepare_template(&file, info.region, info.match_mode)
+                    .map_err(|e| format!("{}: template {name}: {e}", spec.name))?;
                 templates.insert(name, info);
             }
         }
@@ -412,14 +566,8 @@ impl DesktopTransport {
             .and_then(Value::as_i64)
             .unwrap_or(120);
 
-        // private owner-only (0700) dir for transient captures; removed when the transport drops
-        let capture_dir = tempfile::Builder::new()
-            .prefix("kestrel-desktop-")
-            .tempdir()
-            .map_err(|e| format!("{}: cannot create capture dir: {e}", spec.name))?;
-
         Ok(DesktopTransport {
-            gui: SendGui(raw_gui),
+            backend,
             templates,
             actions,
             reader,
@@ -428,24 +576,12 @@ impl DesktopTransport {
             button_max_dist,
             mode,
             lobby_rows,
-            capture_dir,
         })
     }
 
-    /// capture the whole screen and return it as a grayscale frame. The screenshot (which can
-    /// hold sensitive table/account content) is written into a private owner-only temp dir under
-    /// a non-predictable path and deleted immediately after it is read.
+    /// capture the whole screen and return it as a grayscale frame (delegated to the backend).
     fn capture_gray(&mut self) -> Result<GrayImage, String> {
-        let path = self.capture_dir.path().join("capture.png");
-        let path_str = path.to_string_lossy().to_string();
-        self.gui
-            .0
-            .save_screenshot(&path_str)
-            .map_err(|e| format!("screen capture failed: {e}"))?;
-        let img = image::open(&path)
-            .map_err(|e| format!("cannot load capture {}: {e}", path.display()))?;
-        let _ = std::fs::remove_file(&path); // best-effort: don't leave the frame on disk
-        Ok(img.to_luma8())
+        self.backend.capture_gray()
     }
 
     /// find a stored template on screen, return the best match location
@@ -454,13 +590,11 @@ impl DesktopTransport {
             .templates
             .get(name)
             .ok_or_else(|| format!("no template {name}"))?;
-        let alias = &info.alias;
-        let found = self
-            .gui
-            .0
-            .find_stored_image_on_screen(info.precision as f32, alias)
-            .map_err(|e| format!("template search for {name} failed: {e}"))?;
-        Ok(found.and_then(|locs| locs.into_iter().next()))
+        let precision = info.precision as f32;
+        let alias = info.alias.clone();
+        self.backend
+            .find_template(precision, &alias)
+            .map_err(|e| format!("template search for {name} failed: {e}"))
     }
 
     /// click at the best match of a template
@@ -468,28 +602,7 @@ impl DesktopTransport {
         let (x, y, _) = self
             .find_template(name)?
             .ok_or_else(|| format!("template {name} not found on screen"))?;
-        self.gui
-            .0
-            .move_mouse_to_pos(x, y, 0.5)
-            .map_err(|e| format!("cannot move mouse: {e}"))?;
-        match button {
-            MouseButton::Left => self
-                .gui
-                .0
-                .left_click()
-                .map_err(|e| format!("cannot click: {e}"))?,
-            MouseButton::Right => self
-                .gui
-                .0
-                .right_click()
-                .map_err(|e| format!("cannot click: {e}"))?,
-            MouseButton::Middle => self
-                .gui
-                .0
-                .middle_click()
-                .map_err(|e| format!("cannot click: {e}"))?,
-        }
-        Ok(())
+        self.backend.click_at(x, y, button)
     }
 
     /// perform a named action from the connector's `actions` map
@@ -501,11 +614,7 @@ impl DesktopTransport {
             .clone();
         match action {
             ActionInfo::Click { template, button } => self.click_template(&template, button),
-            ActionInfo::Type { text } => self
-                .gui
-                .0
-                .keyboard_input(&text)
-                .map_err(|e| format!("cannot type: {e}")),
+            ActionInfo::Type { text } => self.backend.type_text(&text),
         }
     }
 
@@ -660,11 +769,10 @@ impl Transport for DesktopTransport {
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or_else(|| CallError::Other("route.type needs text".into()))?;
-                self.gui
-                    .0
-                    .keyboard_input(text)
+                self.backend
+                    .type_text(text)
                     .map(|_| json!({"ok": true}))
-                    .map_err(|e| CallError::Other(e.to_string()))
+                    .map_err(CallError::Other)
             }
             "capture" => {
                 let region_name = route
@@ -676,20 +784,17 @@ impl Transport for DesktopTransport {
                     .regions
                     .get(region_name)
                     .ok_or_else(|| CallError::Other(format!("no region {region_name}")))?;
-                // Write into the private, owner-only (0700) tempdir whose path is non-predictable,
-                // not a fixed /tmp path a symlink could hijack or others could read.
-                let path = self.capture_dir.path().join("debug-capture.png");
-                let path_str = path.to_string_lossy().to_string();
-                self.gui
-                    .0
-                    .save_screenshot(&path_str)
-                    .map(|_| {
+                // The backend writes into its own private, owner-only (0700) tempdir whose path is
+                // non-predictable, not a fixed /tmp path a symlink could hijack or others read.
+                self.backend
+                    .save_debug_capture()
+                    .map(|path_str| {
                         json!({
                             "region": region_name,
                             "saved": path_str,
                         })
                     })
-                    .map_err(|e| CallError::Other(format!("cannot capture screen: {e}")))
+                    .map_err(CallError::Other)
             }
             "scroll" => {
                 let amount = route
@@ -698,19 +803,21 @@ impl Transport for DesktopTransport {
                     .unwrap_or(3)
                     .max(0) as u32;
                 let dir = value_str(route, "dir", "down")?;
-                let r = match dir.as_str() {
-                    "up" => self.gui.0.scroll_up(amount),
-                    "down" => self.gui.0.scroll_down(amount),
-                    "left" => self.gui.0.scroll_left(amount),
-                    "right" => self.gui.0.scroll_right(amount),
+                let dir = match dir.as_str() {
+                    "up" => ScrollDir::Up,
+                    "down" => ScrollDir::Down,
+                    "left" => ScrollDir::Left,
+                    "right" => ScrollDir::Right,
                     other => {
                         return Err(CallError::Other(format!(
                             "scroll dir {other} not up/down/left/right"
                         )))
                     }
                 };
-                r.map(|_| json!({"ok": true}))
-                    .map_err(|e| CallError::Other(e.to_string()))
+                self.backend
+                    .scroll(dir, amount)
+                    .map(|_| json!({"ok": true}))
+                    .map_err(CallError::Other)
             }
             "list" => self.read_lobby().map_err(CallError::Other),
             other => Err(CallError::Other(format!("unknown desktop op {other}"))),

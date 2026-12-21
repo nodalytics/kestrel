@@ -1080,7 +1080,10 @@ impl Transport for PatientTransport {
 
 pub fn make_transport(spec: &ConnectorSpec, observe: bool) -> Result<Box<dyn Transport>, String> {
     let tr = super::json_util::at(&spec.raw, "transport")?;
-    if value_str(tr, "type", "")? == "desktop" {
+    let ty = value_str(tr, "type", "")?;
+    // `desktop` = in-guest rustautogui; `vnc` = out-of-guest RFB — both build the desktop
+    // transport (same reader/geometry), differing only in the capture/input backend.
+    if ty == "desktop" || ty == "vnc" {
         return super::desktop::DesktopTransport::new(spec, observe)
             .map(|t| Box::new(t) as Box<dyn Transport>);
     }
@@ -1109,7 +1112,8 @@ pub fn make_transport_mode(
     mode: super::desktop::RunMode,
 ) -> Result<Box<dyn Transport>, String> {
     let tr = super::json_util::at(&spec.raw, "transport")?;
-    if value_str(tr, "type", "")? == "desktop" {
+    let ty = value_str(tr, "type", "")?;
+    if ty == "desktop" || ty == "vnc" {
         return super::desktop::DesktopTransport::new_with_mode(spec, mode)
             .map(|t| Box::new(t) as Box<dyn Transport>);
     }
