@@ -39,6 +39,15 @@ done
 for f in tree.tsv avg.u8 flop_buckets.u8 turn_buckets.u8 river_cuts.f32 meta.txt; do
     cp "$data/pack/$f" "$share/pack/"
 done
+# earlier packs, offered as hu-blueprint-NAME beside the default (packs/run2 when CI downloaded it)
+for d in "$data"/packs/*/; do
+    [ -f "$d/tree.tsv" ] || continue
+    n=$(basename "$d")
+    mkdir -p "$share/packs/$n"
+    for f in tree.tsv avg.u8 flop_buckets.u8 turn_buckets.u8 river_cuts.f32 meta.txt; do
+        cp "$d/$f" "$share/packs/$n/"
+    done
+done
 
 # the licences of the crates compiled into the binaries
 py=$(command -v python3 || command -v python)  # Windows' runners name it python

@@ -2,8 +2,8 @@
 # Kestrel's server (kestreld) with the 9-max networks, the web app and the self-test, for the lab and CI.
 # Build from the repo root:
 #   docker build -t kestrel .
-# The heads-up data pack (80 MB) is not in the image: mount it at /data/pack (heads-up tables need it, and so does
-# the self-test).
+# The heads-up data pack (145 MB) is not in the image: mount it at /data/pack (heads-up tables need it, and so does
+# the self-test). Earlier packs at /data/packs/NAME are offered as hu-blueprint-NAME (run2: headsup-pack-run2).
 
 FROM rust:1-bookworm AS build
 WORKDIR /src

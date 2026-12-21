@@ -52,8 +52,8 @@ head to head, within a time budget of 2 s a turn decision on the lab.
 read about +100 for plain linear MCCFR (run4), +60 for DCFR, +30 for PCFR+ and +35 for vector CFR on half the
 threads. Since 2026-12-21 Kestrel ships `headsup-pack-run10`: DCFR with pruning for 24 hours on a menu with
 quarter-pot and three-pot first bets on the flop and turn (15.4 billion iterations; kestrel-research
-2026-12-21-bet-menu-vs-run2 and 2026-12-21-run10-pack-ship-rerun). It replaced `headsup-pack-run2`, plain linear
-MCCFR (12 hours, 21.5 billion iterations).
+2026-12-21-bet-menu-vs-run2 and 2026-12-21-run10-pack-ship-rerun). It replaced `headsup-pack-run2` as the default; run2, plain linear
+MCCFR (12 hours, 21.5 billion iterations), stays available as `hu-blueprint-run2`.
 
 **Missing.** A pack trained with PCFR+ (or vector DCFR) for as long as run2, gated and shipped.
 

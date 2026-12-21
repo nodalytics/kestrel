@@ -1,7 +1,7 @@
 [package]
 # crates.io: "kestrel" is another project's crate; the library is still imported as kestrel
 name = "kestrel-poker"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Kestrel, the poker advisor and bot"
 license = "MIT"

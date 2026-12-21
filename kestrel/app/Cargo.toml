@@ -1,6 +1,6 @@
 [package]
 name = "kestrel-poker-app"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Kestrel's desktop app (egui), a client of kestreld's local API"
 license = "MIT"
@@ -14,7 +14,7 @@ name = "kestrel-app"
 path = "src/main.rs"
 
 [dependencies]
-kestrel = { package = "kestrel-poker", version = "0.6.0", path = ".." }
+kestrel = { package = "kestrel-poker", version = "0.6.1", path = ".." }
 # glow (OpenGL): small, and it runs on Mesa's software renderer (a headless lab, Xvfb) as well as on a GPU
 eframe = { version = "0.38.1", default-features = false, features = [
     "accesskit",
