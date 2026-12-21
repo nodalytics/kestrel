@@ -29,6 +29,8 @@ pub const COUNTS: [&str; 17] = [
 const ACTIONS: [&str; 6] = ["fold", "check", "call", "bet", "raise", "allin"];
 const RANKS: &[u8] = b"23456789TJQKA";
 const SUITS: &[u8] = b"cdhs";
+/// the most per-combo weights a pooled range set carries (169 preflop combos, with head-room)
+const MAX_GRID: usize = 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum Body {
@@ -39,6 +41,9 @@ pub enum Body {
     Idea(Idea),
     Claim(Claim),
     Decision(Decision),
+    Population(Population),
+    RangeSet(RangeSet),
+    Selfplay(SelfPlay),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -139,6 +144,48 @@ pub struct Decision {
     pub have_outcome: bool,
 }
 
+/// pooled tendencies for a COARSE player-pool bucket (site/stake/format/pool), never a live villain. The counts are
+/// a grow-only counter: replaceable keeps one row per origin per bucket, and the fleet value is the decayed SUM over
+/// origins. The bucket must be coarse enough that its membership is never a single identifiable live seat.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Population {
+    /// the population bucket id, e.g. "acr/nl50/spin3/anon-pool"
+    pub bucket: String,
+    /// the same tendency vector as Profile (COUNTS, in order)
+    pub counts: Vec<u64>,
+}
+
+/// a versioned range-calibration set for a population bucket, pooled fleet-wide and over time so a fresh node can
+/// inherit the fleet's current calibration. Replaceable (one per origin per bucket@version); newer versions and more
+/// recent publishers weight more at read time. Carries only aggregate weights — no cards, no per-opponent id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RangeSet {
+    pub bucket: String,
+    pub version: u32,
+    /// seconds of play this set was computed over
+    pub window_s: u64,
+    /// per-combo weights, probability * 10000 (e.g. the 169 preflop combos)
+    pub grid: Vec<u16>,
+}
+
+/// a FULL-INFORMATION self-play hand: EVERY seat's hole cards (not only showdowns), actions, board and per-seat
+/// model. It is emitted ONLY through the proof-gated path (Gossip::publish_selfplay with an AllKestrelProof) when
+/// every seat is a verified Kestrel. The generic from_json path REFUSES this kind, so a hole card still cannot be
+/// expressed on any table that seats a human — the showdown-only guarantee on the calibration/profile path is
+/// untouched and un-widenable.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct SelfPlay {
+    pub platform: String,
+    pub table: String,
+    pub players: Vec<String>,
+    /// every player's two hole cards; players[i] -> hole[i]
+    pub hole: Vec<[u8; 2]>,
+    pub actions: Vec<Act>,
+    pub board: Vec<u8>,
+    /// the model each seat played; players[i] -> models[i] (empty: not recorded)
+    pub models: Vec<String>,
+}
+
 pub fn card_byte(s: &str) -> Option<u8> {
     let b = s.as_bytes();
     if b.len() != 2 {
@@ -162,6 +209,16 @@ fn cards(v: &Value, max: usize) -> Option<Vec<u8>> {
 fn two(v: &Value) -> Option<[u8; 2]> {
     let c = cards(v, 2)?;
     (c.len() == 2).then(|| [c[0], c[1]])
+}
+
+fn u16vec(v: Option<&Value>, max: usize) -> Vec<u16> {
+    v.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(|n| n.min(u16::MAX as u64) as u16)
+        .take(max)
+        .collect()
 }
 
 fn plain(s: &str, max: usize) -> bool {
@@ -223,6 +280,9 @@ impl Body {
             Body::Idea(_) => "idea",
             Body::Claim(_) => "claim",
             Body::Decision(_) => "decision",
+            Body::Population(_) => "population",
+            Body::RangeSet(_) => "range_set",
+            Body::Selfplay(_) => "selfplay",
         }
     }
 
@@ -231,7 +291,7 @@ impl Body {
     pub fn replaceable(&self) -> bool {
         !matches!(
             self,
-            Body::Calibration(_) | Body::Idea(_) | Body::Decision(_)
+            Body::Calibration(_) | Body::Idea(_) | Body::Decision(_) | Body::Selfplay(_)
         )
     }
 
@@ -426,6 +486,21 @@ impl Body {
                         .unwrap_or(false),
                 })
             }
+            "population" => Body::Population(Population {
+                bucket: key.to_string(),
+                counts: COUNTS.iter().map(|f| uint(o.get(*f))).collect(),
+            }),
+            "range_set" => Body::RangeSet(RangeSet {
+                bucket: text(o.get("bucket"), 120).unwrap_or_default(),
+                version: uint(o.get("version")).min(u32::MAX as u64) as u32,
+                window_s: uint(o.get("window_s")),
+                grid: u16vec(o.get("grid"), MAX_GRID),
+            }),
+            // self-play full-info hands carry every seat's hole cards, so the generic JSON path must NEVER mint one:
+            // the only way to emit one is Gossip::publish_selfplay, behind the all-Kestrel proof gate.
+            "selfplay" => {
+                return bad("self-play is emitted only through the proven all-Kestrel path, not the generic API")
+            }
             _ => return bad("unknown kind"),
         };
         b.check(key)?;
@@ -549,6 +624,61 @@ impl Body {
                     return bad("mix or ev length");
                 }
             }
+            Body::Population(p) => {
+                if p.bucket.is_empty() || !plain(&p.bucket, 120) || p.bucket != key {
+                    return bad("the key is the population bucket");
+                }
+                if p.counts.len() != COUNTS.len() {
+                    return bad("counts");
+                }
+            }
+            Body::RangeSet(r) => {
+                if r.bucket.is_empty() || !plain(&r.bucket, 120) || r.bucket.contains('@') {
+                    return bad("bucket");
+                }
+                if key != format!("{}@{}", r.bucket, r.version) {
+                    return bad("the key is bucket@version");
+                }
+                if r.grid.len() > MAX_GRID {
+                    return bad("grid");
+                }
+            }
+            Body::Selfplay(s) => {
+                if s.platform.is_empty() || !plain(&s.platform, 64) || s.platform.contains('/') {
+                    return bad("platform");
+                }
+                if s.table.is_empty() || !plain(&s.table, 120) {
+                    return bad("table");
+                }
+                if key != format!("{}/{}", s.platform, s.table) {
+                    return bad("the key is platform/table");
+                }
+                let n = s.players.len();
+                if n == 0 || n > 10 || !s.players.iter().all(|p| !p.is_empty() && plain(p, 64)) {
+                    return bad("players: 1 to 10 names");
+                }
+                if s.hole.len() != n || !s.hole.iter().all(|c| c.iter().all(card_ok)) {
+                    return bad("a hole-card pair for every seat");
+                }
+                if s.actions.len() > 400
+                    || !s.actions.iter().all(|a| {
+                        (a.player as usize) < n
+                            && a.street <= 3
+                            && (a.kind as usize) < ACTIONS.len()
+                    })
+                {
+                    return bad("actions");
+                }
+                if s.board.len() > 5 || !s.board.iter().all(card_ok) {
+                    return bad("board");
+                }
+                if !s.models.is_empty()
+                    && (s.models.len() != n
+                        || !s.models.iter().all(|m| m.is_empty() || model_name_ok(m)))
+                {
+                    return bad("models");
+                }
+            }
         }
         Ok(())
     }
@@ -604,6 +734,34 @@ impl Body {
                 "legal": x.legal, "chose": x.chose, "mix": x.mix, "ev_mbb": x.ev_mbb,
                 "think_ms": x.think_ms, "act_ms": x.act_ms, "outcome_mbb": x.outcome_mbb,
                 "have_outcome": x.have_outcome}),
+            Body::Population(p) => {
+                let mut o = Map::new();
+                for (f, n) in COUNTS.iter().zip(&p.counts) {
+                    o.insert((*f).into(), (*n).into());
+                }
+                o.insert("bucket".into(), p.bucket.clone().into());
+                Value::Object(o)
+            }
+            Body::RangeSet(r) => json!({
+                "bucket": r.bucket, "version": r.version, "window_s": r.window_s, "grid": r.grid}),
+            Body::Selfplay(s) => {
+                let acts: Vec<Value> = s
+                    .actions
+                    .iter()
+                    .map(|a| {
+                        json!({"player": s.players[a.player as usize], "street": a.street,
+                               "kind": ACTIONS[a.kind as usize]})
+                    })
+                    .collect();
+                let hole: Map<String, Value> = s
+                    .players
+                    .iter()
+                    .zip(&s.hole)
+                    .map(|(p, c)| (p.clone(), json!(cs(c))))
+                    .collect();
+                json!({"platform": s.platform, "table": s.table, "players": s.players, "hole": hole,
+                       "actions": acts, "board": cs(&s.board), "models": s.models})
+            }
         }
     }
 }

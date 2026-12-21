@@ -48,6 +48,8 @@ pub const CLAIM_TTL_MS: i64 = 90_000;
 const CLAIM_SCAN: i64 = 100;
 /// the most distinct tables one node may claim at once; a flood past this is refused, bounding the claim store
 const MAX_CLAIM_KEYS: i64 = 128;
+/// read-time decay half-life for pooled population/range-set contributions (ms): a quiet node fades over ~30 days
+const POOL_HALF_LIFE_MS: f64 = 30.0 * 24.0 * 60.0 * 60.0 * 1000.0;
 
 pub struct Config {
     /// the fleet key's bytes (the key file's text)
@@ -73,6 +75,25 @@ pub type EventSink = Box<dyn Fn(Value) + Send + Sync>;
 
 /// fresh claimants for a table — (origin, seat, released) per claim — and whether the scan limit was hit
 type FreshClaims = (Vec<(Node, u8, bool)>, bool);
+
+/// the outcome of the race-safe seat handshake
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seat {
+    /// this node won the table and holds the claim (refresh it while seated, release on leave)
+    Won,
+    /// another node holds it (the lower node id wins ties); this node released and must pick a different table
+    Taken(Node),
+}
+
+/// proof that EVERY seat at a table is a verified live fleet Kestrel. Its fields are PRIVATE, so it cannot be built
+/// outside this module — only `Gossip::prove_all_kestrel` mints one, and it is the only key that unlocks
+/// `publish_selfplay`. This is the hard, type-level gate that keeps full hole-card emission off any table that could
+/// seat a human.
+pub struct AllKestrelProof {
+    platform: String,
+    table: String,
+    players: Vec<String>,
+}
 
 struct Store {
     db: Connection,
@@ -166,6 +187,13 @@ fn verify(public: &[u8; 32], msg: &[u8], sig: &[u8]) -> bool {
     UnparsedPublicKey::new(&ED25519, public)
         .verify(msg, sig)
         .is_ok()
+}
+
+/// the bytes a seat signs to prove it is the live occupant of this exact table+seat for a fresh challenge nonce
+fn seat_challenge(platform: &str, table: &str, seat: u8, nonce: &[u8]) -> Vec<u8> {
+    let mut m = format!("kestrel-seat-challenge:{platform}/{table}:{seat}:").into_bytes();
+    m.extend_from_slice(nonce);
+    m
 }
 
 /// the key pinned for a node: Ok if none yet (and pins it) or the same
@@ -422,6 +450,13 @@ impl Gossip {
     /// a record of our own, pushed to every connected peer at once
     pub fn publish(&self, kind: &str, key: &str, body: &Value) -> Result<u64, String> {
         let body = Body::from_json(kind, key, body)?;
+        self.publish_body(key, body)
+    }
+
+    /// publish a Body this node built directly, bypassing the JSON path (insert still re-checks every bound). The
+    /// typed publishers (decision/population/range_set/selfplay) use it so, e.g., self-play — which the generic JSON
+    /// path refuses outright — can be emitted only here, behind its proof gate.
+    fn publish_body(&self, key: &str, body: Body) -> Result<u64, String> {
         let r = {
             let g = self.lock();
             let seq =
@@ -618,6 +653,49 @@ impl Gossip {
         )
     }
 
+    /// the race-safe seat handshake that ENFORCES de-confliction (unlike the bare `may_seat` check): claim the
+    /// table, let the fleet settle (`settle` waits one anti-entropy interval so peers' claims arrive), recheck, and
+    /// if any OTHER node also claims it the LOWER node id wins deterministically — a higher-id node releases and
+    /// returns `Taken`, so it does not seat. If the fresh-claimant scan limit is hit we cannot be sure we are alone,
+    /// so we yield (fail closed). Route every live seat decision through this before committing a buy-in and two
+    /// Kestrels can never co-seat the same real table. Returns `Won` only when this node holds the table.
+    pub fn seat_table(
+        &self,
+        platform: &str,
+        table: &str,
+        seat: u8,
+        settle: impl FnOnce(),
+    ) -> Result<Seat, String> {
+        self.claim_table(platform, table, seat)?;
+        settle();
+        let key = format!("{platform}/{table}");
+        let (rows, limit_hit) = self.fresh_claims(&key, now_ms())?;
+        let lowest_other = rows
+            .iter()
+            .filter(|(o, _, released)| *o != self.node && !*released)
+            .map(|(o, _, _)| *o)
+            .min();
+        if limit_hit || lowest_other.is_some_and(|lo| lo < self.node) {
+            self.release_table(platform, table)?;
+            return Ok(Seat::Taken(lowest_other.unwrap_or(self.node)));
+        }
+        Ok(Seat::Won)
+    }
+
+    /// the Ed25519 public key pinned for a node (the first key seen for it), if any
+    fn pinned_public(&self, node: &Node) -> Option<[u8; 32]> {
+        let g = self.lock();
+        let k: Option<Vec<u8>> =
+            g.db.query_row(
+                "SELECT public FROM keys WHERE origin = ?1",
+                params![&node[..]],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()?;
+        k.and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+    }
+
     /// other nodes holding a fresh, non-released claim on this EXACT table: (node, seat). Fresh = received within
     /// CLAIM_TTL_MS of `now` (the stored `at` is receipt-clamped). This is a best-effort list; the authoritative
     /// gate is `may_seat_at`, which also fails closed when the claimant scan limit is hit.
@@ -716,6 +794,198 @@ impl Gossip {
         let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
         let key = format!("{}/{}/{}", s("model"), s("version"), s("bucket"));
         self.publish("decision", &key, body)
+    }
+
+    // ---- 1a: pooled population tendencies (docs/gossip.md) ----
+    //
+    // GATE: pooling opponent tendencies is sound only because de-confliction (seat_table) stops two nodes from ever
+    // watching the same live table, so no observation is double-counted. Key by a COARSE pool bucket, never a live
+    // villain. Counts are a grow-only counter (one replaceable row per origin per bucket); the fleet value is the
+    // decayed SUM over origins, so a quiet node fades without any coordinator.
+
+    /// publish this node's cumulative tendency counts (COUNTS order) for a coarse population bucket
+    pub fn publish_population(&self, bucket: &str, counts: &[u64]) -> Result<u64, String> {
+        self.publish_body(
+            bucket,
+            Body::Population(body::Population {
+                bucket: bucket.to_string(),
+                counts: counts.to_vec(),
+            }),
+        )
+    }
+
+    /// the fleet's pooled tendency vector for a bucket at `now`: every origin's latest counts summed, each weighted
+    /// by exp(-(now-at)/half-life). Empty when nothing is pooled.
+    pub fn pooled_population(&self, bucket: &str, now: i64) -> Result<Vec<f64>, String> {
+        let mut acc = vec![0f64; body::COUNTS.len()];
+        let mut any = false;
+        for r in self.query("population", bucket, 1_000_000)? {
+            if r.key != bucket {
+                continue; // a prefix-sharing bucket, not this exact one
+            }
+            if let Body::Population(p) = &r.body {
+                if p.counts.len() != acc.len() {
+                    continue;
+                }
+                let w = (-((now - r.at).max(0) as f64) / POOL_HALF_LIFE_MS).exp();
+                for (a, c) in acc.iter_mut().zip(&p.counts) {
+                    *a += w * *c as f64;
+                }
+                any = true;
+            }
+        }
+        Ok(if any { acc } else { vec![] })
+    }
+
+    // ---- 1c: pooled range calibration across tables and time (docs/gossip.md) ----
+
+    /// publish this node's range-calibration set for a bucket at a version; the key is bucket@version
+    pub fn publish_range_set(
+        &self,
+        bucket: &str,
+        version: u32,
+        window_s: u64,
+        grid: &[u16],
+    ) -> Result<u64, String> {
+        let key = format!("{bucket}@{version}");
+        self.publish_body(
+            &key,
+            Body::RangeSet(body::RangeSet {
+                bucket: bucket.to_string(),
+                version,
+                window_s,
+                grid: grid.to_vec(),
+            }),
+        )
+    }
+
+    /// the fleet's current pooled range set for a bucket at `now`: the HIGHEST version anyone published, then the
+    /// decayed-weighted mean of every origin's grid at that version. None when nothing is pooled.
+    pub fn pooled_range_set(&self, bucket: &str, now: i64) -> Result<Option<Vec<f64>>, String> {
+        let rows = self.query("range_set", &format!("{bucket}@"), 1_000_000)?;
+        let latest = rows
+            .iter()
+            .filter_map(|r| match &r.body {
+                Body::RangeSet(rs) if rs.bucket == bucket => Some(rs.version),
+                _ => None,
+            })
+            .max();
+        let Some(ver) = latest else {
+            return Ok(None);
+        };
+        let mut acc: Vec<f64> = vec![];
+        let mut wsum = 0f64;
+        for r in &rows {
+            if let Body::RangeSet(rs) = &r.body {
+                if rs.bucket != bucket || rs.version != ver {
+                    continue;
+                }
+                let w = (-((now - r.at).max(0) as f64) / POOL_HALF_LIFE_MS).exp();
+                if acc.len() < rs.grid.len() {
+                    acc.resize(rs.grid.len(), 0.0);
+                }
+                for (a, g) in acc.iter_mut().zip(&rs.grid) {
+                    *a += w * *g as f64;
+                }
+                wsum += w;
+            }
+        }
+        if wsum <= 0.0 {
+            return Ok(None);
+        }
+        for a in &mut acc {
+            *a /= wsum;
+        }
+        Ok(Some(acc))
+    }
+
+    // ---- Part 2: self-play / full-information corpus — behind the all-Kestrel proof gate (docs/gossip.md) ----
+    //
+    // HARD GATE: a self-play record carries EVERY seat's hole cards, so it may be emitted ONLY when every seat is a
+    // verified Kestrel. That is enforced at the TYPE level: a `selfplay` body can be built only by publish_selfplay,
+    // which demands an AllKestrelProof; the proof's fields are private, so it can be minted only by
+    // prove_all_kestrel. The generic JSON path refuses the kind outright. Nothing can emit it on a human-seated
+    // table — that is the one thing that keeps Part 2 from becoming the forbidden collusion case.
+
+    /// the bytes a seat signs to prove it is the live occupant: this exact table, this seat, and a fresh nonce. A
+    /// driver asks each seated node to sign these before minting a proof.
+    pub fn seat_challenge_bytes(
+        &self,
+        platform: &str,
+        table: &str,
+        seat: u8,
+        nonce: &[u8],
+    ) -> Vec<u8> {
+        seat_challenge(platform, table, seat, nonce)
+    }
+
+    /// mint an AllKestrelProof iff EVERY seat resolves to a fleet node that (1) holds a fresh, non-released `claim`
+    /// on THIS exact platform/table at THAT seat and (2) answered the fresh seat-challenge `nonce` with a valid
+    /// signature under its pinned key. Any failure (a seat that is not a claiming Kestrel, a bad or absent
+    /// signature, an unknown key, the claimant scan limit hit) ⇒ None ⇒ no full-info record can be built. `seats`
+    /// is (seat, node, challenge-signature) in seat order; `players` the seat-ordered names the record will carry.
+    pub fn prove_all_kestrel(
+        &self,
+        platform: &str,
+        table: &str,
+        nonce: &[u8],
+        seats: &[(u8, Node, Vec<u8>)],
+        players: &[String],
+        now: i64,
+    ) -> Option<AllKestrelProof> {
+        if players.is_empty() || seats.len() != players.len() {
+            return None;
+        }
+        let key = format!("{platform}/{table}");
+        let (claims, limit_hit) = self.fresh_claims(&key, now).ok()?;
+        if limit_hit {
+            return None; // too many fresh claims to be sure every seat is accounted for
+        }
+        for (seat, node, sig) in seats {
+            let holds = claims
+                .iter()
+                .any(|(o, s, released)| o == node && *s == *seat && !*released);
+            if !holds {
+                return None; // this seat is not a fleet Kestrel currently claiming this exact table+seat
+            }
+            let pk = self.pinned_public(node)?;
+            if !verify(&pk, &seat_challenge(platform, table, *seat, nonce), sig) {
+                return None; // the live occupant did not answer the challenge
+            }
+        }
+        Some(AllKestrelProof {
+            platform: platform.into(),
+            table: table.into(),
+            players: players.to_vec(),
+        })
+    }
+
+    /// emit a FULL-INFORMATION self-play hand (every seat's hole cards, actions, board, per-seat model). Requires an
+    /// AllKestrelProof, so it is impossible to call on a table that seats a human. Returns the record's seq.
+    pub fn publish_selfplay(
+        &self,
+        proof: &AllKestrelProof,
+        hole: &[[u8; 2]],
+        actions: Vec<body::Act>,
+        board: &[u8],
+        models: &[String],
+    ) -> Result<u64, String> {
+        if hole.len() != proof.players.len() {
+            return Err("gossip selfplay: a hole-card pair for every seat".into());
+        }
+        let key = format!("{}/{}", proof.platform, proof.table);
+        self.publish_body(
+            &key,
+            Body::Selfplay(body::SelfPlay {
+                platform: proof.platform.clone(),
+                table: proof.table.clone(),
+                players: proof.players.clone(),
+                hole: hole.to_vec(),
+                actions,
+                board: board.to_vec(),
+                models: models.to_vec(),
+            }),
+        )
     }
 
     // ---- live events ----

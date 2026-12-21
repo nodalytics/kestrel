@@ -124,6 +124,24 @@ fn claim_and_decision_carry_no_cards() {
         back.get("hole").is_none() && back.get("cards").is_none() && back.get("board").is_none()
     );
     assert_eq!(back["chose"].as_u64(), Some(4));
+    // population + range_set are aggregate pools: coarse buckets and numbers, never cards
+    let pop = json!({"hands": 50, "vpip_n": 20, "hole": ["Qs", "Qh"], "board": ["2c"]});
+    let back = Body::from_json("population", "acr/nl50/anon", &pop)
+        .unwrap()
+        .to_json();
+    assert!(
+        back.get("hole").is_none() && back.get("board").is_none() && back.get("cards").is_none()
+    );
+    assert_eq!(back["hands"].as_u64(), Some(50));
+    let rs = json!({"bucket": "acr/nl50", "version": 1, "window_s": 3600,
+                    "grid": [9000, 1000], "hole": ["Qs"], "board": ["2c"]});
+    let back = Body::from_json("range_set", "acr/nl50@1", &rs)
+        .unwrap()
+        .to_json();
+    assert!(
+        back.get("hole").is_none() && back.get("board").is_none() && back.get("cards").is_none()
+    );
+    assert_eq!(back["grid"], json!([9000, 1000]));
 }
 
 #[test]
@@ -388,6 +406,201 @@ fn a_same_key_flood_cannot_open_the_gate() {
     assert!(
         !b.may_seat_at("acr", "vidalia", now).unwrap(),
         "a same-key flood must not open the seating gate"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// a synthetic fleet Kestrel seated at `seat`: its signed claim on the table, its node id, and its signed answer to
+/// the seat-challenge for `nonce`
+fn synth_kestrel(
+    seed: u8,
+    platform: &str,
+    table: &str,
+    seat: u8,
+    nonce: &[u8],
+) -> (Record, Node, Vec<u8>) {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("a key");
+    let mut public = [0u8; 32];
+    public.copy_from_slice(kp.public_key().as_ref());
+    let key = format!("{platform}/{table}");
+    let body = Body::from_json(
+        "claim",
+        &key,
+        &json!({"platform": platform, "table": table, "seat": seat, "released": false}),
+    )
+    .unwrap();
+    let mut r = Record {
+        origin: node_of(&public),
+        seq: 1,
+        at: now_ms(),
+        key,
+        body,
+        public,
+        sig: vec![],
+    };
+    r.sig = kp.sign(&r.signed_bytes()).as_ref().to_vec();
+    let csig = kp
+        .sign(&super::seat_challenge(platform, table, seat, nonce))
+        .as_ref()
+        .to_vec();
+    (r, node_of(&public), csig)
+}
+
+fn sync(from: &Gossip, to: &Gossip) {
+    to.accept(&from.missing(&[], 1000).unwrap(), false).unwrap();
+}
+
+#[test]
+fn the_seat_handshake_lets_the_lower_id_win() {
+    let d = tmp();
+    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
+    let (lo, hi) = if a.node < b.node { (&a, &b) } else { (&b, &a) };
+    // both nodes claim the same table and exchange the claims
+    lo.claim_table("acr", "t", 1).unwrap();
+    hi.claim_table("acr", "t", 2).unwrap();
+    sync(lo, hi);
+    sync(hi, lo);
+    // the higher id runs the handshake and YIELDS to the lower id (releases, does not seat)
+    assert_eq!(
+        hi.seat_table("acr", "t", 2, || {}).unwrap(),
+        Seat::Taken(lo.node)
+    );
+    sync(hi, lo); // deliver hi's release
+                  // the lower id runs the handshake and WINS
+    assert_eq!(lo.seat_table("acr", "t", 1, || {}).unwrap(), Seat::Won);
+    // co-seating is now impossible: lo holds it, and hi (released) does not block lo
+    assert!(lo.table_claimants("acr", "t").unwrap().is_empty());
+    sync(lo, hi);
+    assert!(!hi.may_seat("acr", "t").unwrap(), "lo holds the table");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn population_pools_across_origins_with_decay() {
+    let d = tmp();
+    let (me, a, b) = (
+        open(&d, "me", FLEET, "", &[]),
+        open(&d, "a", FLEET, "", &[]),
+        open(&d, "b", FLEET, "", &[]),
+    );
+    let n = body::COUNTS.len();
+    let (mut ca, mut cb) = (vec![0u64; n], vec![0u64; n]);
+    ca[0] = 100; // 100 hands from a
+    cb[0] = 40; //  40 hands from b
+    let bucket = "acr/nl50/spin3/anon-pool";
+    a.publish_population(bucket, &ca).unwrap();
+    b.publish_population(bucket, &cb).unwrap();
+    me.accept(&a.missing(&[], 10).unwrap(), false).unwrap();
+    me.accept(&b.missing(&[], 10).unwrap(), false).unwrap();
+    // fresh: the fleet value is the full sum over origins
+    let now = now_ms();
+    let pooled = me.pooled_population(bucket, now).unwrap();
+    assert_eq!(pooled.len(), n);
+    assert!((pooled[0] - 140.0).abs() < 1e-6, "fresh = full sum");
+    // read one half-life later: every origin's weight is exp(-1), so the sum decays with it
+    let later = now + super::POOL_HALF_LIFE_MS as i64;
+    let decayed = me.pooled_population(bucket, later).unwrap();
+    assert!(
+        (decayed[0] - 140.0 * (-1f64).exp()).abs() < 0.5,
+        "one half-life old ≈ 1/e of the sum"
+    );
+    // a bucket nobody pooled is empty
+    assert!(me.pooled_population("nobody", now).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_range_set_pools_the_latest_version() {
+    let d = tmp();
+    let (me, a, b) = (
+        open(&d, "me", FLEET, "", &[]),
+        open(&d, "a", FLEET, "", &[]),
+        open(&d, "b", FLEET, "", &[]),
+    );
+    let bucket = "acr/nl50";
+    // an older version 1 from a, then version 2 from both a and b
+    a.publish_range_set(bucket, 1, 3600, &[9000, 1000]).unwrap();
+    a.publish_range_set(bucket, 2, 3600, &[8000, 2000]).unwrap();
+    b.publish_range_set(bucket, 2, 3600, &[6000, 4000]).unwrap();
+    me.accept(&a.missing(&[], 10).unwrap(), false).unwrap();
+    me.accept(&b.missing(&[], 10).unwrap(), false).unwrap();
+    // the latest version (2) wins; v1 is ignored; fresh → equal weights → mean of a@2 and b@2
+    let pooled = me.pooled_range_set(bucket, now_ms()).unwrap().unwrap();
+    assert!((pooled[0] - 7000.0).abs() < 1.0);
+    assert!((pooled[1] - 3000.0).abs() < 1.0);
+    // a bucket nobody published is None
+    assert!(me.pooled_range_set("nope", now_ms()).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn selfplay_is_refused_without_an_all_kestrel_proof() {
+    let d = tmp();
+    let me = open(&d, "me", FLEET, "", &[]);
+    // the generic JSON path REFUSES the kind outright — a hole card cannot leak through the untrusted publish API
+    assert!(
+        Body::from_json(
+            "selfplay",
+            "acr/t",
+            &json!({"platform":"acr","table":"t","players":["a","b"],
+                    "hole":[["Ah","Ad"],["Kh","Kd"]]}),
+        )
+        .is_err(),
+        "the generic path must never mint a self-play record"
+    );
+    // a table one of whose seats is NOT a claiming fleet Kestrel (e.g. a human) mints NO proof
+    let nonce = [7u8; 16];
+    let (claim, node1, sig1) = synth_kestrel(1, "acr", "t", 1, &nonce);
+    me.accept(std::slice::from_ref(&claim), false).unwrap();
+    let seats = vec![(1u8, node1, sig1), (2u8, me.node, vec![1, 2, 3])];
+    let players = vec!["p1".to_string(), "p2".to_string()];
+    assert!(
+        me.prove_all_kestrel("acr", "t", &nonce, &seats, &players, now_ms())
+            .is_none(),
+        "a seat that is not a claiming Kestrel ⇒ no proof"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn an_all_kestrel_table_mints_a_proof_and_emits_full_info() {
+    let d = tmp();
+    let me = open(&d, "me", FLEET, "", &[]);
+    let nonce = [5u8; 16];
+    let (mut seats, mut players) = (vec![], vec![]);
+    for (i, seed) in [11u8, 12, 13].iter().enumerate() {
+        let seat = (i + 1) as u8;
+        let (claim, node, sig) = synth_kestrel(*seed, "acr", "g1", seat, &nonce);
+        me.accept(std::slice::from_ref(&claim), false).unwrap();
+        seats.push((seat, node, sig));
+        players.push(format!("seat{seat}"));
+    }
+    // every seat is a verified live Kestrel ⇒ a proof is minted ⇒ full-info emission is unlocked
+    let proof = me
+        .prove_all_kestrel("acr", "g1", &nonce, &seats, &players, now_ms())
+        .expect("every seat a verified Kestrel ⇒ a proof");
+    let cb = |s: &str| body::card_byte(s).unwrap();
+    let hole = vec![
+        [cb("Ah"), cb("Ad")],
+        [cb("Kh"), cb("Kd")],
+        [cb("Qh"), cb("Qd")],
+    ];
+    let seq = me
+        .publish_selfplay(&proof, &hole, vec![], &[cb("2c"), cb("7d"), cb("9h")], &[])
+        .unwrap();
+    assert!(seq > 0);
+    // the record carries ALL seats' hole cards — something no other kind can express
+    let recs = me.records("selfplay", "", 10).unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0]["body"]["hole"]["seat1"], json!(["Ah", "Ad"]));
+    assert_eq!(recs[0]["body"]["hole"]["seat2"], json!(["Kh", "Kd"]));
+    assert_eq!(recs[0]["body"]["hole"]["seat3"], json!(["Qh", "Qd"]));
+    // a stale / wrong challenge nonce ⇒ the seat signatures no longer verify ⇒ no proof
+    assert!(
+        me.prove_all_kestrel("acr", "g1", &[9u8; 16], &seats, &players, now_ms())
+            .is_none(),
+        "a wrong challenge ⇒ no proof"
     );
     let _ = std::fs::remove_dir_all(&d);
 }
