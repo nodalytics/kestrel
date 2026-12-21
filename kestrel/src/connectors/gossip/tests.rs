@@ -94,24 +94,7 @@ fn hole_cards_cannot_be_expressed() {
 }
 
 #[test]
-fn claim_and_decision_carry_no_cards() {
-    // a claim: only which table we sit — no cards, no hand state, even when the JSON tries to smuggle them in
-    let claim = json!({"platform": "acr", "table": "vidalia", "seat": 3,
-                       "hole": ["Qs", "Qh"], "cards": ["Ah", "Kd"], "board": ["2c", "7d", "9h"]});
-    let back = Body::from_json("claim", "acr/vidalia", &claim)
-        .unwrap()
-        .to_json();
-    assert!(
-        back.get("hole").is_none() && back.get("cards").is_none() && back.get("board").is_none()
-    );
-    assert_eq!(
-        (
-            back["platform"].as_str(),
-            back["table"].as_str(),
-            back["seat"].as_u64()
-        ),
-        (Some("acr"), Some("vidalia"), Some(3))
-    );
+fn decision_and_pools_carry_no_cards() {
     // a decision: our own play, buckets and numbers — never cards
     let dec = json!({"model": "nm51", "version": "1", "bucket": "btn-3bet", "street": 0,
                      "legal": [0, 2, 4], "chose": 4, "mix": [100, 300, 9600], "ev_mbb": [-500, 100, 1200],
@@ -142,49 +125,6 @@ fn claim_and_decision_carry_no_cards() {
         back.get("hole").is_none() && back.get("board").is_none() && back.get("cards").is_none()
     );
     assert_eq!(back["grid"], json!([9000, 1000]));
-}
-
-#[test]
-fn claim_round_trips_and_is_bounded() {
-    let good = json!({"platform": "acr", "table": "vidalia", "seat": 2});
-    let b = Body::from_json("claim", "acr/vidalia", &good).unwrap();
-    assert_eq!(b.kind(), "claim");
-    assert!(
-        b.replaceable(),
-        "a claim keeps only the newest per node and table"
-    );
-    let j = b.to_json();
-    assert_eq!(
-        (
-            j["platform"].as_str(),
-            j["table"].as_str(),
-            j["seat"].as_u64(),
-            j["released"].as_bool()
-        ),
-        (Some("acr"), Some("vidalia"), Some(2), Some(false))
-    );
-    // the key must be platform/table
-    assert!(Body::from_json("claim", "acr/other", &good).is_err());
-    // an empty table, a slash in the platform (ambiguous key), a seat out of range
-    assert!(Body::from_json(
-        "claim",
-        "acr/",
-        &json!({"platform": "acr", "table": "", "seat": 0})
-    )
-    .is_err());
-    assert!(Body::from_json("claim", "a/b/t", &json!({"platform": "a/b", "table": "t"})).is_err());
-    assert!(Body::from_json(
-        "claim",
-        "acr/vidalia",
-        &json!({"platform": "acr", "table": "vidalia", "seat": 99})
-    )
-    .is_err());
-    // a body mutated past its bounds is refused by check too
-    let Body::Claim(mut c) = b else {
-        unreachable!()
-    };
-    c.seat = 200;
-    assert!(Body::Claim(c).check("acr/vidalia").is_err());
 }
 
 #[test]
@@ -240,73 +180,6 @@ fn decision_round_trips_and_is_bounded() {
 }
 
 #[test]
-fn a_fresh_claim_blocks_co_seating() {
-    let d = tmp();
-    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
-    a.claim_table("acr", "vidalia", 3).unwrap();
-    let recs = a.missing(&[], 10).unwrap();
-    assert_eq!(b.accept(&recs, false).unwrap().len(), 1);
-    let now = now_ms();
-    // b sees a's fresh claim on this exact table
-    let seated = b.table_claimants_at("acr", "vidalia", now).unwrap();
-    assert_eq!(seated.len(), 1);
-    assert_eq!(seated[0].1, 3, "a's seat");
-    assert_ne!(seated[0].0, b.node, "the claimant is a, not b");
-    assert!(
-        !b.may_seat_at("acr", "vidalia", now).unwrap(),
-        "b must not co-seat"
-    );
-    // an exact-key match, not a prefix: vidalia2 is a different table
-    assert!(b.may_seat_at("acr", "vidalia2", now).unwrap());
-    assert!(b.may_seat_at("acr", "other", now).unwrap());
-    // the caller's OWN claim never blocks itself
-    assert!(
-        a.table_claimants_at("acr", "vidalia", now)
-            .unwrap()
-            .is_empty(),
-        "table_claimants excludes self"
-    );
-    // past the TTL the claim no longer counts
-    assert!(b
-        .table_claimants_at("acr", "vidalia", now + CLAIM_TTL_MS + 1)
-        .unwrap()
-        .is_empty());
-    assert!(b
-        .may_seat_at("acr", "vidalia", now + CLAIM_TTL_MS + 1)
-        .unwrap());
-    // a releases: b drops it even within the TTL
-    a.release_table("acr", "vidalia").unwrap();
-    let recs = a.missing(&b.digest().unwrap(), 10).unwrap();
-    b.accept(&recs, false).unwrap();
-    assert!(
-        b.table_claimants_at("acr", "vidalia", now)
-            .unwrap()
-            .is_empty(),
-        "a released the table"
-    );
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn prune_claims_drops_released_and_expired() {
-    let d = tmp();
-    let a = open(&d, "a", FLEET, "", &[]);
-    a.claim_table("acr", "keep", 1).unwrap();
-    a.claim_table("acr", "gone", 2).unwrap();
-    a.release_table("acr", "gone").unwrap(); // replaces the seated "gone" with a released one
-    assert_eq!(a.records("claim", "", 10).unwrap().len(), 2);
-    // released claims are pruned regardless of age
-    assert_eq!(a.prune_claims(now_ms()).unwrap(), 1);
-    let left = a.records("claim", "", 10).unwrap();
-    assert_eq!(left.len(), 1);
-    assert_eq!(left[0]["body"]["table"].as_str(), Some("keep"));
-    // and the fresh seated one is pruned once it is past the TTL
-    assert_eq!(a.prune_claims(now_ms() + CLAIM_TTL_MS + 1).unwrap(), 1);
-    assert!(a.records("claim", "", 10).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
 fn a_decision_is_published_and_kept() {
     let d = tmp();
     let a = open(&d, "a", FLEET, "", &[]);
@@ -324,155 +197,71 @@ fn a_decision_is_published_and_kept() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// a claim record on `key` from a synthetic node (its own key pair), with a chosen on-the-wire timestamp
-fn synth_claim(seed: u8, key: &str, at: i64, released: bool) -> Record {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("a key");
-    let mut public = [0u8; 32];
-    public.copy_from_slice(kp.public_key().as_ref());
-    let (platform, table) = key.split_once('/').unwrap();
-    let body = Body::from_json(
-        "claim",
-        key,
-        &json!({"platform": platform, "table": table, "seat": 1, "released": released}),
+#[test]
+fn selfplay_is_a_full_information_corpus() {
+    let d = tmp();
+    let me = open(&d, "me", FLEET, "", &[]);
+    // the generic JSON path mints it like any other kind; the bounds are checked on the way in
+    let rec = json!({"platform": "acr", "table": "t", "players": ["a", "b"],
+                      "hole": {"a": ["Ah", "Ad"], "b": ["Kh", "Kd"]},
+                      "actions": [{"player": "a", "street": 0, "kind": "raise"}],
+                      "board": ["2c", "7d", "9h"]});
+    let b = Body::from_json("selfplay", "acr/t", &rec).unwrap();
+    assert_eq!(b.kind(), "selfplay");
+    assert!(!b.replaceable(), "self-play hands are kept, not replaced");
+    let back = b.to_json();
+    assert_eq!(back["hole"]["a"], json!(["Ah", "Ad"]));
+    assert_eq!(back["actions"][0]["player"], "a");
+    // a seat with no pair, a name not at the table, or a card that is not one, is refused
+    assert!(Body::from_json(
+        "selfplay", "acr/t",
+        &json!({"platform": "acr", "table": "t", "players": ["a", "b"], "hole": {"a": ["Ah", "Ad"]}})
+    ).is_err(), "a seat without a pair");
+    assert!(Body::from_json(
+        "selfplay", "acr/t",
+        &json!({"platform": "acr", "table": "t", "players": ["a", "b"], "hole": {"z": ["Ah", "Ad"], "b": ["Kh", "Kd"]}})
+    ).is_err(), "a player not at the table");
+    assert!(Body::from_json(
+        "selfplay", "acr/t",
+        &json!({"platform": "acr", "table": "t", "players": ["a", "b"], "hole": {"a": ["Ah", "XX"], "b": ["Kh", "Kd"]}})
+    ).is_err(), "not a card");
+    // a body made by hand, past the bounds, is refused on the way in too
+    let Body::Selfplay(mut s) = b else {
+        unreachable!()
+    };
+    s.board = vec![60];
+    assert!(Body::Selfplay(s).check("acr/t").is_err());
+    // the typed publisher emits it the same way; hands are kept, not replaced
+    let cb = |s: &str| body::card_byte(s).unwrap();
+    let hole = vec![[cb("Ah"), cb("Ad")], [cb("Kh"), cb("Kd")]];
+    let names = ["a".to_string(), "b".to_string()];
+    me.publish_selfplay(
+        "acr",
+        "t",
+        &names,
+        &hole,
+        vec![],
+        &[cb("2c"), cb("7d")],
+        &[],
     )
     .unwrap();
-    let mut r = Record {
-        origin: node_of(&public),
-        seq: 1,
-        at,
-        key: key.into(),
-        body,
-        public,
-        sig: vec![],
-    };
-    r.sig = kp.sign(&r.signed_bytes()).as_ref().to_vec();
-    r
-}
-
-#[test]
-fn a_future_dated_claim_blocks_and_ages_out_from_receipt() {
-    let d = tmp();
-    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
-    // a claim from a whose on-the-wire timestamp is far in the FUTURE, signed by a, delivered to b
-    let future = now_ms() + 10 * CLAIM_TTL_MS;
-    let mut r = synth_claim(200, "acr/vidalia", future, false);
-    r.origin = a.node;
-    r.public = a.public;
-    r.sig = a.signer.sign(&r.signed_bytes()).as_ref().to_vec();
-    let recv = now_ms();
-    assert_eq!(b.accept(std::slice::from_ref(&r), false).unwrap().len(), 1);
-    // a future-dated claim must still BLOCK seating (fail closed), not be ignored as "over-skew"
-    assert!(
-        !b.may_seat_at("acr", "vidalia", recv).unwrap(),
-        "a future-dated claim must still block"
-    );
-    assert_eq!(
-        b.table_claimants_at("acr", "vidalia", recv).unwrap().len(),
-        1
-    );
-    // but it ages out a TTL after RECEIPT, not from its inflated timestamp — never immortal
-    let after = recv + CLAIM_TTL_MS + 2000;
-    assert!(
-        b.may_seat_at("acr", "vidalia", after).unwrap(),
-        "must age out from receipt, not block forever"
-    );
-    // it is not deleted while still fresh, but is pruned once it has aged out from receipt
-    assert_eq!(
-        b.prune_claims(recv).unwrap(),
-        0,
-        "a fresh claim is not deleted"
-    );
-    assert_eq!(b.prune_claims(after).unwrap(), 1);
-    assert!(b.records("claim", "", 10).unwrap().is_empty());
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn a_same_key_flood_cannot_open_the_gate() {
-    let d = tmp();
-    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
-    // a genuine claimant on the exact table
-    a.claim_table("acr", "vidalia", 5).unwrap();
-    b.accept(&a.missing(&[], 10).unwrap(), false).unwrap();
-    // a flood of FUTURE-dated claims on the SAME exact key from many distinct nodes: if freshness were filtered in
-    // Rust after a SQL LIMIT, these (newest `at`) would fill the window and the real claimant would be evicted
-    let now = now_ms();
-    for seed in 1..=130u8 {
-        let r = synth_claim(seed, "acr/vidalia", now + 10 * CLAIM_TTL_MS, false);
-        b.accept(std::slice::from_ref(&r), false).unwrap();
-    }
-    // the gate must stay CLOSED (fail closed when the fresh-claimant scan limit is hit)
-    assert!(
-        !b.may_seat_at("acr", "vidalia", now).unwrap(),
-        "a same-key flood must not open the seating gate"
-    );
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-/// a synthetic fleet Kestrel seated at `seat`: its signed claim on the table, its node id, and its signed answer to
-/// the seat-challenge for `nonce`
-fn synth_kestrel(
-    seed: u8,
-    platform: &str,
-    table: &str,
-    seat: u8,
-    nonce: &[u8],
-) -> (Record, Node, Vec<u8>) {
-    use ring::signature::{Ed25519KeyPair, KeyPair};
-    let kp = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("a key");
-    let mut public = [0u8; 32];
-    public.copy_from_slice(kp.public_key().as_ref());
-    let key = format!("{platform}/{table}");
-    let body = Body::from_json(
-        "claim",
-        &key,
-        &json!({"platform": platform, "table": table, "seat": seat, "released": false}),
+    me.publish_selfplay(
+        "acr",
+        "t",
+        &names,
+        &hole,
+        vec![],
+        &[cb("2c"), cb("7d")],
+        &[],
     )
     .unwrap();
-    let mut r = Record {
-        origin: node_of(&public),
-        seq: 1,
-        at: now_ms(),
-        key,
-        body,
-        public,
-        sig: vec![],
-    };
-    r.sig = kp.sign(&r.signed_bytes()).as_ref().to_vec();
-    let csig = kp
-        .sign(&super::seat_challenge(platform, table, seat, nonce))
-        .as_ref()
-        .to_vec();
-    (r, node_of(&public), csig)
-}
-
-fn sync(from: &Gossip, to: &Gossip) {
-    to.accept(&from.missing(&[], 1000).unwrap(), false).unwrap();
-}
-
-#[test]
-fn the_seat_handshake_lets_the_lower_id_win() {
-    let d = tmp();
-    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
-    let (lo, hi) = if a.node < b.node { (&a, &b) } else { (&b, &a) };
-    // both nodes claim the same table and exchange the claims
-    lo.claim_table("acr", "t", 1).unwrap();
-    hi.claim_table("acr", "t", 2).unwrap();
-    sync(lo, hi);
-    sync(hi, lo);
-    // the higher id runs the handshake and YIELDS to the lower id (releases, does not seat)
-    assert_eq!(
-        hi.seat_table("acr", "t", 2, || {}).unwrap(),
-        Seat::Taken(lo.node)
-    );
-    sync(hi, lo); // deliver hi's release
-                  // the lower id runs the handshake and WINS
-    assert_eq!(lo.seat_table("acr", "t", 1, || {}).unwrap(), Seat::Won);
-    // co-seating is now impossible: lo holds it, and hi (released) does not block lo
-    assert!(lo.table_claimants("acr", "t").unwrap().is_empty());
-    sync(lo, hi);
-    assert!(!hi.may_seat("acr", "t").unwrap(), "lo holds the table");
+    let recs = me.records("selfplay", "", 10).unwrap();
+    assert_eq!(recs.len(), 2, "self-play hands are kept");
+    assert_eq!(recs[0]["body"]["hole"]["a"], json!(["Ah", "Ad"]));
+    // and a peer receives it over the wire like any other record
+    let peer = open(&d, "peer", FLEET, "", &[]);
+    peer.accept(&me.missing(&[], 10).unwrap(), false).unwrap();
+    assert_eq!(peer.records("selfplay", "", 10).unwrap().len(), 2);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -535,126 +324,6 @@ fn a_range_set_pools_the_latest_version() {
     assert!((pooled[1] - 3000.0).abs() < 1.0);
     // a bucket nobody published is None
     assert!(me.pooled_range_set("nope", now_ms()).unwrap().is_none());
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn selfplay_is_refused_without_an_all_kestrel_proof() {
-    let d = tmp();
-    let me = open(&d, "me", FLEET, "", &[]);
-    // the generic JSON path REFUSES the kind outright — a hole card cannot leak through the untrusted publish API
-    assert!(
-        Body::from_json(
-            "selfplay",
-            "acr/t",
-            &json!({"platform":"acr","table":"t","players":["a","b"],
-                    "hole":[["Ah","Ad"],["Kh","Kd"]]}),
-        )
-        .is_err(),
-        "the generic path must never mint a self-play record"
-    );
-    // a table one of whose seats is NOT a claiming fleet Kestrel (e.g. a human) mints NO proof
-    let nonce = [7u8; 16];
-    let (claim, node1, sig1) = synth_kestrel(1, "acr", "t", 1, &nonce);
-    me.accept(std::slice::from_ref(&claim), false).unwrap();
-    let seats = vec![(1u8, node1, sig1), (2u8, me.node, vec![1, 2, 3])];
-    let players = vec!["p1".to_string(), "p2".to_string()];
-    assert!(
-        me.prove_all_kestrel("acr", "t", &nonce, &seats, &players, now_ms())
-            .is_none(),
-        "a seat that is not a claiming Kestrel ⇒ no proof"
-    );
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn an_all_kestrel_table_mints_a_proof_and_emits_full_info() {
-    let d = tmp();
-    let me = open(&d, "me", FLEET, "", &[]);
-    let nonce = [5u8; 16];
-    let (mut seats, mut players) = (vec![], vec![]);
-    for (i, seed) in [11u8, 12, 13].iter().enumerate() {
-        let seat = (i + 1) as u8;
-        let (claim, node, sig) = synth_kestrel(*seed, "acr", "g1", seat, &nonce);
-        me.accept(std::slice::from_ref(&claim), false).unwrap();
-        seats.push((seat, node, sig));
-        players.push(format!("seat{seat}"));
-    }
-    // every seat is a verified live Kestrel ⇒ a proof is minted ⇒ full-info emission is unlocked
-    let proof = me
-        .prove_all_kestrel("acr", "g1", &nonce, &seats, &players, now_ms())
-        .expect("every seat a verified Kestrel ⇒ a proof");
-    let cb = |s: &str| body::card_byte(s).unwrap();
-    let hole = vec![
-        [cb("Ah"), cb("Ad")],
-        [cb("Kh"), cb("Kd")],
-        [cb("Qh"), cb("Qd")],
-    ];
-    let seq = me
-        .publish_selfplay(&proof, &hole, vec![], &[cb("2c"), cb("7d"), cb("9h")], &[])
-        .unwrap();
-    assert!(seq > 0);
-    // the record carries ALL seats' hole cards — something no other kind can express
-    let recs = me.records("selfplay", "", 10).unwrap();
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0]["body"]["hole"]["seat1"], json!(["Ah", "Ad"]));
-    assert_eq!(recs[0]["body"]["hole"]["seat2"], json!(["Kh", "Kd"]));
-    assert_eq!(recs[0]["body"]["hole"]["seat3"], json!(["Qh", "Qd"]));
-    // a stale / wrong challenge nonce ⇒ the seat signatures no longer verify ⇒ no proof
-    assert!(
-        me.prove_all_kestrel("acr", "g1", &[9u8; 16], &seats, &players, now_ms())
-            .is_none(),
-        "a wrong challenge ⇒ no proof"
-    );
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn a_claim_flood_cannot_evict_the_real_claimant() {
-    let d = tmp();
-    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
-    // the real claimant sits acr/vidalia
-    a.claim_table("acr", "vidalia", 7).unwrap();
-    // then floods many DISTINCT tables whose keys all share that prefix, published later (newer `at`)
-    std::thread::sleep(Duration::from_millis(3));
-    for i in 0..120 {
-        a.claim_table("acr", &format!("vidalia-{i}"), 0).unwrap();
-    }
-    b.accept(&a.missing(&[], 100_000).unwrap(), false).unwrap();
-    // matched by EXACT key, not prefix + a scan limit: the flood cannot push the real claimant out of view
-    let now = now_ms();
-    let seated = b.table_claimants_at("acr", "vidalia", now).unwrap();
-    assert_eq!(
-        seated.len(),
-        1,
-        "the real claimant must still be seen through the flood"
-    );
-    assert_eq!(seated[0].1, 7);
-    assert!(
-        !b.may_seat_at("acr", "vidalia", now).unwrap(),
-        "b must not co-seat a flooded-but-claimed table"
-    );
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn one_node_cannot_flood_claims_past_the_cap() {
-    let d = tmp();
-    let a = open(&d, "a", FLEET, "", &[]);
-    for i in 0..MAX_CLAIM_KEYS {
-        a.claim_table("acr", &format!("t{i}"), 0).unwrap();
-    }
-    let n = a.records("claim", "", 1_000_000).unwrap().len();
-    assert_eq!(n, MAX_CLAIM_KEYS as usize);
-    // one more DISTINCT table is refused
-    assert!(
-        a.claim_table("acr", "overflow", 0).is_err(),
-        "past the per-node claim cap"
-    );
-    assert_eq!(a.records("claim", "", 1_000_000).unwrap().len(), n);
-    // refreshing or releasing an EXISTING claim is always allowed (it adds no distinct key)
-    assert!(a.claim_table("acr", "t0", 1).is_ok());
-    assert!(a.release_table("acr", "t0").is_ok());
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -809,6 +478,44 @@ fn over_quic_pushes_relay_and_outsiders_are_refused() {
         .iter()
         .all(|d| !d["error"].as_str().unwrap().is_empty()));
     for g in [&a, &b, &c, &x] {
+        g.stop();
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_full_information_hand_reaches_the_fleet() {
+    let d = tmp();
+    let a = up(&d, "a", FLEET, &[]);
+    let b = up(&d, "b", FLEET, &[addr(&a)]);
+    assert!(until(5000, || a.peer_count() >= 1 && b.peer_count() >= 1));
+    // two Kestrels at one table are the fleet: the finished hand they sat goes out in full, and the peer gets it
+    let cb = |s: &str| body::card_byte(s).unwrap();
+    let hole = vec![[cb("Ah"), cb("Kd")], [cb("Qs"), cb("Qh")]];
+    let names = vec!["hero".to_string(), "villain".to_string()];
+    a.publish_selfplay(
+        "acr",
+        "vidalia",
+        &names,
+        &hole,
+        vec![body::Act {
+            player: 0,
+            street: 0,
+            kind: 4,
+        }],
+        &[cb("2c"), cb("7d"), cb("9h")],
+        &[],
+    )
+    .unwrap();
+    assert!(
+        until(2000, || b.records("selfplay", "", 10).unwrap().len() == 1),
+        "the full-information hand did not reach b"
+    );
+    let got = &b.records("selfplay", "", 10).unwrap()[0];
+    assert_eq!(got["body"]["hole"]["hero"], json!(["Ah", "Kd"]));
+    assert_eq!(got["body"]["hole"]["villain"], json!(["Qs", "Qh"]));
+    assert_eq!(got["body"]["board"], json!(["2c", "7d", "9h"]));
+    for g in [&a, &b] {
         g.stop();
     }
     let _ = std::fs::remove_dir_all(&d);

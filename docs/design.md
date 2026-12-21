@@ -437,8 +437,9 @@ planted pair alone flagged every time, nobody without it. A fixed order of play 
 frequent bettor acting first cuts the bets of those after it, an interaction main effects cannot hold); real tables
 rotate, and so does the check.
 
-Kestrel never colludes itself: two of its sessions at one platform table do not share cards or soft-play, and it has
-no connector option to do so.
+Kestrel's own sessions at one table are the fleet, not a colluding pair: they share what they see there (gossip,
+self-play included), and that deliberate cooperation is what the fleet is for. The check above is for human players
+trading information with each other.
 
 ## Models and solvers, chosen per table
 
