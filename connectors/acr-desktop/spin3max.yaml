@@ -1,7 +1,8 @@
 # ACR play-money SPIN 3-max — desktop reading spec (Phase 1b-ii, Milestone 1)
 #
-# DRAFT — STRUCTURE COMPLETE, GEOMETRY NOT YET CALIBRATED.
-# Every [x, y, w, h] below is a PLACEHOLDER. Calibrate against real captures and run the gate
+# Recognition geometry CALIBRATED: rects ported from glance's live-validated acr-spinz-3max-vm
+# mapping (maximized 1280x800; cards read at conf 1.0, rank deck 13/13). Blinds/ante are the only
+# uncalibrated slots (HUD-only — see below). Validate / re-tune against real captures with the gate
 # until it reports zero wrong:
 #   1. on the VM: cargo run -p kestrel-poker --example read_capture -- connectors/acr-desktop/spin3max.yaml <out>
 #      (writes frame_NNN.png/.raw.json/.label.json; hand-correct the .label.json files)
@@ -24,33 +25,35 @@ transport:
     ranks_dir: connectors/acr-desktop/templates/ranks
     suits_dir: connectors/acr-desktop/templates/suits
     slots:
-      # hero hole cards. candidate: my1 [594,550,660,620], my2 [656,548,728,620]
-      hole1: [0, 0, 10, 10]   # TODO(calibrate)
-      hole2: [0, 0, 10, 10]   # TODO(calibrate)
-      # community cards, left to right
-      board1: [0, 0, 10, 10]  # TODO(calibrate)
-      board2: [0, 0, 10, 10]  # TODO(calibrate)
-      board3: [0, 0, 10, 10]  # TODO(calibrate)
-      board4: [0, 0, 10, 10]  # TODO(calibrate)
-      board5: [0, 0, 10, 10]  # TODO(calibrate)
+      # hero hole cards (ported from glance my1 [594,550,660,620], my2 [656,548,728,620])
+      hole1: [594, 550, 66, 70]
+      hole2: [656, 548, 72, 72]
+      # community cards, left to right (ported from glance board1..5 [x0,y0,x1,y1])
+      board1: [432, 320, 76, 110]
+      board2: [516, 320, 76, 110]
+      board3: [600, 320, 76, 110]
+      board4: [684, 320, 76, 110]
+      board5: [768, 320, 76, 110]
 
   # --- number recognition (committed digit templates; money-safe: a bad read is null) ---
   numbers:
     digits_dir: connectors/acr-desktop/templates/digits
     slots:
-      # per-seat stacks (hero = seat 1)
-      p1_stack: [0, 0, 10, 10]  # TODO(calibrate)
-      p2_stack: [0, 0, 10, 10]  # TODO(calibrate)
-      p3_stack: [0, 0, 10, 10]  # TODO(calibrate)
-      # per-seat current bets. candidate: p1_bet [603,490,643,510], p2_bet [336,320,370,339], p3_bet [849,270,889,290]
-      p1_bet: [0, 0, 10, 10]    # TODO(calibrate)
-      p2_bet: [0, 0, 10, 10]    # TODO(calibrate)
-      p3_bet: [0, 0, 10, 10]    # TODO(calibrate)
-      # pot and blinds/ante (spin: blinds from the HUD; ante often 0)
-      pot: [0, 0, 10, 10]       # TODO(calibrate)
-      sb: [0, 0, 10, 10]        # TODO(calibrate)
-      bb: [0, 0, 10, 10]        # TODO(calibrate)
-      ante: [0, 0, 10, 10]      # TODO(calibrate)
+      # per-seat stacks (hero = seat 1; ported from glance stacks.p1/p2/p3 [x0,y0,x1,y1])
+      p1_stack: [628, 653, 72, 21]
+      p2_stack: [248, 243, 70, 21]
+      p3_stack: [963, 243, 70, 21]
+      # per-seat current bets (ported from glance stacks.p1_bet/p2_bet/p3_bet)
+      p1_bet: [603, 490, 40, 20]
+      p2_bet: [336, 320, 34, 19]
+      p3_bet: [849, 270, 40, 20]
+      # pot (ported from glance stacks.pot [658,289,706,311])
+      pot: [658, 289, 48, 22]
+      # Spin blinds/ante live in the HUD, not at a fixed felt slot glance read. Calibrate against a
+      # frame that shows the blind HUD, then uncomment these and the sb/bb/ante fields below.
+      # sb: [0, 0, 10, 10]        # TODO(calibrate from HUD)
+      # bb: [0, 0, 10, 10]        # TODO(calibrate from HUD)
+      # ante: [0, 0, 10, 10]      # TODO(calibrate from HUD)
 
   # --- semantic shaping (assembled by the state op; consumed by fields: below) ---
   seats:
@@ -78,9 +81,10 @@ fields:
   players: { at: /players, items: { id: /id, stack: /stack } }
   hole: /hole
   board: /board
-  sb: /numbers/sb/value
-  bb: /numbers/bb/value
-  ante: /numbers/ante/value
+  # sb/bb/ante: spin blinds read from the HUD — calibrate the slots above, then uncomment.
+  # sb: /numbers/sb/value
+  # bb: /numbers/bb/value
+  # ante: /numbers/ante/value
   # button: /button
   # to_act: /templates/action_bar/found
   # finished: /templates/finished/found
