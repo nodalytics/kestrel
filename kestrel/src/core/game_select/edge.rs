@@ -206,7 +206,7 @@ fn valid_ladder(payouts: &[f64], seats: u32, buyin: f64, fee_frac: f64) -> bool 
         sum += x;
         prev = x;
     }
-    if !(sum > 0.0) {
+    if !(sum > 0.0 && sum.is_finite()) {
         return false;
     }
     let cap = seats as f64 * buyin * (1.0 - fee_frac);
@@ -222,7 +222,7 @@ fn valid_ladder(payouts: &[f64], seats: u32, buyin: f64, fee_frac: f64) -> bool 
 /// top-heavy ladder spreads the multiples further ⇒ higher variance.
 fn ladder_variance(payouts: &[f64], seats: u32, buyin: f64) -> f64 {
     let p = seats as usize;
-    if p == 0 || !(buyin > 0.0) {
+    if p == 0 || !(buyin > 0.0 && buyin.is_finite()) {
         return 0.0;
     }
     let inv = 1.0 / p as f64;
