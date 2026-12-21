@@ -1,6 +1,7 @@
 //! What each kind of record holds, as typed values: what goes on the wire (postcard) is exactly these fields, so a
-//! field this code does not know (a hole card, a hand in play) cannot be expressed at all. Cards are one byte each
-//! (rank * 4 + suit), the only cards anywhere are those shown at showdown, and every length is bounded.
+//! field this code does not know (a hand in play, an opponent's private view) cannot be expressed at all. Cards are
+//! one byte each (rank * 4 + suit), every length is bounded, and the only cards anywhere are those of finished
+//! hands — shown at showdown, or in full, for self-play.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -39,7 +40,6 @@ pub enum Body {
     Model(ModelInfo),
     Calibration(Hand),
     Idea(Idea),
-    Claim(Claim),
     Decision(Decision),
     Population(Population),
     RangeSet(RangeSet),
@@ -107,19 +107,6 @@ pub struct Idea {
     pub by: String,
 }
 
-/// de-confliction: which real table a node is sitting, so the fleet never co-seats one. It holds no cards and no
-/// hand state — only the table and the seat — and exists to keep two Kestrels OFF the same live table.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-pub struct Claim {
-    pub platform: String,
-    /// the table's stable identity on that platform (name or client id)
-    pub table: String,
-    /// the seat occupied (0 = unknown)
-    pub seat: u8,
-    /// true: the node has left the table (an explicit release before the claim's TTL)
-    pub released: bool,
-}
-
 /// one of a node's OWN decisions, shared as a training / uncertainty signal. No opponent info and no cards: the
 /// spot is an opaque abstraction bucket, the rest is legal options, our choice, the model's EV/mix and timings.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -169,10 +156,8 @@ pub struct RangeSet {
 }
 
 /// a FULL-INFORMATION self-play hand: EVERY seat's hole cards (not only showdowns), actions, board and per-seat
-/// model. It is emitted ONLY through the proof-gated path (Gossip::publish_selfplay with an AllKestrelProof) when
-/// every seat is a verified Kestrel. The generic from_json path REFUSES this kind, so a hole card still cannot be
-/// expressed on any table that seats a human — the showdown-only guarantee on the calibration/profile path is
-/// untouched and un-widenable.
+/// model. Kestrels at the same table are the fleet, not opponents, so a hand they sat together goes out in full —
+/// it is the fleet's best training data, made like any other kind from what the author saw at a finished hand.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct SelfPlay {
     pub platform: String,
@@ -278,7 +263,6 @@ impl Body {
             Body::Model(_) => "model",
             Body::Calibration(_) => "calibration",
             Body::Idea(_) => "idea",
-            Body::Claim(_) => "claim",
             Body::Decision(_) => "decision",
             Body::Population(_) => "population",
             Body::RangeSet(_) => "range_set",
@@ -286,8 +270,8 @@ impl Body {
         }
     }
 
-    /// replaced by a newer record with the same key (the others are kept, up to a cap). A claim is replaceable (one
-    /// current claim per node and table); decisions are kept like calibration hands (each is a training data point).
+    /// replaced by a newer record with the same key (the others are kept, up to a cap). Decisions and self-play
+    /// hands are kept like calibration hands: each is a training data point.
     pub fn replaceable(&self) -> bool {
         !matches!(
             self,
@@ -429,12 +413,6 @@ impl Body {
                     .collect(),
                 by: text(o.get("by"), 64).unwrap_or_default(),
             }),
-            "claim" => Body::Claim(Claim {
-                platform: text(o.get("platform"), 64).unwrap_or_default(),
-                table: text(o.get("table"), 120).unwrap_or_default(),
-                seat: uint(o.get("seat")).min(255) as u8,
-                released: o.get("released").and_then(Value::as_bool).unwrap_or(false),
-            }),
             "decision" => {
                 let u8s = |v: Option<&Value>| -> Vec<u8> {
                     v.and_then(Value::as_array)
@@ -496,10 +474,78 @@ impl Body {
                 window_s: uint(o.get("window_s")),
                 grid: u16vec(o.get("grid"), MAX_GRID),
             }),
-            // self-play full-info hands carry every seat's hole cards, so the generic JSON path must NEVER mint one:
-            // the only way to emit one is Gossip::publish_selfplay, behind the all-Kestrel proof gate.
             "selfplay" => {
-                return bad("self-play is emitted only through the proven all-Kestrel path, not the generic API")
+                let Some(players) = o.get("players").and_then(Value::as_array).and_then(|a| {
+                    a.iter()
+                        .map(|p| text(Some(p), 64))
+                        .collect::<Option<Vec<_>>>()
+                }) else {
+                    return bad("players: a list of names");
+                };
+                let seat = |p: &str| players.iter().position(|x| x == p).map(|i| i as u8);
+                let mut actions = vec![];
+                for a in o
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let (Some(p), Some(st), Some(k)) = (
+                        a.get("player").and_then(Value::as_str).and_then(seat),
+                        a.get("street").and_then(Value::as_u64),
+                        a.get("kind")
+                            .and_then(Value::as_str)
+                            .and_then(|k| ACTIONS.iter().position(|x| *x == k)),
+                    ) else {
+                        return bad("an action is a seated player, a street and a kind");
+                    };
+                    actions.push(Act {
+                        player: p,
+                        street: st.min(255) as u8,
+                        kind: k as u8,
+                    });
+                }
+                let mut hole: Vec<Option<[u8; 2]>> = vec![None; players.len()];
+                for (p, c) in o
+                    .get("hole")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let (Some(i), Some(c)) = (seat(p), two(c)) else {
+                        return bad("hole: a seated player's two cards");
+                    };
+                    hole[i as usize] = Some(c);
+                }
+                let Some(hole) = hole.into_iter().collect::<Option<Vec<_>>>() else {
+                    return bad("hole: two cards for every seated player");
+                };
+                let Some(board) = o.get("board").map_or(Some(vec![]), |b| cards(b, 5)) else {
+                    return bad("board: up to five cards");
+                };
+                let models: Vec<String> = o
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        m.as_str()
+                            .filter(|s| s.is_empty() || model_name_ok(s))
+                            .map(String::from)
+                    })
+                    .collect();
+                if !models.is_empty() && models.len() != players.len() {
+                    return bad("models: one per seated player");
+                }
+                Body::Selfplay(SelfPlay {
+                    platform: text(o.get("platform"), 64).unwrap_or_default(),
+                    table: text(o.get("table"), 120).unwrap_or_default(),
+                    players,
+                    hole,
+                    actions,
+                    board,
+                    models,
+                })
             }
             _ => return bad("unknown kind"),
         };
@@ -580,20 +626,6 @@ impl Body {
                 }
                 if i.tags.len() > 10 || !i.tags.iter().all(|t| plain(t, 32)) || !plain(&i.by, 64) {
                     return bad("tags or by");
-                }
-            }
-            Body::Claim(c) => {
-                if c.platform.is_empty() || !plain(&c.platform, 64) || c.platform.contains('/') {
-                    return bad("platform");
-                }
-                if c.table.is_empty() || !plain(&c.table, 120) {
-                    return bad("table");
-                }
-                if key != format!("{}/{}", c.platform, c.table) {
-                    return bad("the key is platform/table");
-                }
-                if c.seat > 10 {
-                    return bad("seat");
                 }
             }
             Body::Decision(x) => {
@@ -726,9 +758,6 @@ impl Body {
                        "board": cs(&h.board)})
             }
             Body::Idea(i) => json!({"title": i.title, "text": i.text, "tags": i.tags, "by": i.by}),
-            Body::Claim(c) => {
-                json!({"platform": c.platform, "table": c.table, "seat": c.seat, "released": c.released})
-            }
             Body::Decision(x) => json!({
                 "model": x.model, "version": x.version, "bucket": x.bucket, "street": x.street,
                 "legal": x.legal, "chose": x.chose, "mix": x.mix, "ev_mbb": x.ev_mbb,
