@@ -37,6 +37,8 @@ pub enum Body {
     Model(ModelInfo),
     Calibration(Hand),
     Idea(Idea),
+    Claim(Claim),
+    Decision(Decision),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -98,6 +100,43 @@ pub struct Idea {
     pub text: String,
     pub tags: Vec<String>,
     pub by: String,
+}
+
+/// de-confliction: which real table a node is sitting, so the fleet never co-seats one. It holds no cards and no
+/// hand state — only the table and the seat — and exists to keep two Kestrels OFF the same live table.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Claim {
+    pub platform: String,
+    /// the table's stable identity on that platform (name or client id)
+    pub table: String,
+    /// the seat occupied (0 = unknown)
+    pub seat: u8,
+    /// true: the node has left the table (an explicit release before the claim's TTL)
+    pub released: bool,
+}
+
+/// one of a node's OWN decisions, shared as a training / uncertainty signal. No opponent info and no cards: the
+/// spot is an opaque abstraction bucket, the rest is legal options, our choice, the model's EV/mix and timings.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Decision {
+    pub model: String,
+    pub version: String,
+    /// an opaque abstraction / spot-bucket id — never a hole card and never a live opponent
+    pub bucket: String,
+    pub street: u8,
+    /// legal action kinds, indices into ACTIONS
+    pub legal: Vec<u8>,
+    /// the chosen action kind (one of `legal`)
+    pub chose: u8,
+    /// the model's action mix per legal option, probability * 10000 (empty: not recorded)
+    pub mix: Vec<u16>,
+    /// the model's EV per legal option, milli-big-blinds (empty: not recorded)
+    pub ev_mbb: Vec<i32>,
+    pub think_ms: u32,
+    pub act_ms: u32,
+    /// realized outcome, milli-big-blinds
+    pub outcome_mbb: i32,
+    pub have_outcome: bool,
 }
 
 pub fn card_byte(s: &str) -> Option<u8> {
@@ -182,12 +221,18 @@ impl Body {
             Body::Model(_) => "model",
             Body::Calibration(_) => "calibration",
             Body::Idea(_) => "idea",
+            Body::Claim(_) => "claim",
+            Body::Decision(_) => "decision",
         }
     }
 
-    /// replaced by a newer record with the same key (the others are kept, up to a cap)
+    /// replaced by a newer record with the same key (the others are kept, up to a cap). A claim is replaceable (one
+    /// current claim per node and table); decisions are kept like calibration hands (each is a training data point).
     pub fn replaceable(&self) -> bool {
-        !matches!(self, Body::Calibration(_) | Body::Idea(_))
+        !matches!(
+            self,
+            Body::Calibration(_) | Body::Idea(_) | Body::Decision(_)
+        )
     }
 
     /// from the JSON this Kestrel's own code and API give: unknown fields are dropped, anything malformed refused
@@ -324,6 +369,63 @@ impl Body {
                     .collect(),
                 by: text(o.get("by"), 64).unwrap_or_default(),
             }),
+            "claim" => Body::Claim(Claim {
+                platform: text(o.get("platform"), 64).unwrap_or_default(),
+                table: text(o.get("table"), 120).unwrap_or_default(),
+                seat: uint(o.get("seat")).min(255) as u8,
+                released: o.get("released").and_then(Value::as_bool).unwrap_or(false),
+            }),
+            "decision" => {
+                let u8s = |v: Option<&Value>| -> Vec<u8> {
+                    v.and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n.min(255) as u8)
+                        .take(64)
+                        .collect()
+                };
+                let u16s = |v: Option<&Value>| -> Vec<u16> {
+                    v.and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_u64)
+                        .map(|n| n.min(u16::MAX as u64) as u16)
+                        .take(64)
+                        .collect()
+                };
+                let i32s = |v: Option<&Value>| -> Vec<i32> {
+                    v.and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64)
+                        .map(|n| n.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+                        .take(64)
+                        .collect()
+                };
+                Body::Decision(Decision {
+                    model: text(o.get("model"), 64).unwrap_or_default(),
+                    version: text(o.get("version"), 32).unwrap_or_default(),
+                    bucket: text(o.get("bucket"), 120).unwrap_or_default(),
+                    street: uint(o.get("street")).min(255) as u8,
+                    legal: u8s(o.get("legal")),
+                    chose: uint(o.get("chose")).min(255) as u8,
+                    mix: u16s(o.get("mix")),
+                    ev_mbb: i32s(o.get("ev_mbb")),
+                    think_ms: uint(o.get("think_ms")).min(u32::MAX as u64) as u32,
+                    act_ms: uint(o.get("act_ms")).min(u32::MAX as u64) as u32,
+                    outcome_mbb: o
+                        .get("outcome_mbb")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        .clamp(i32::MIN as i64, i32::MAX as i64)
+                        as i32,
+                    have_outcome: o
+                        .get("have_outcome")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+            }
             _ => return bad("unknown kind"),
         };
         b.check(key)?;
@@ -405,6 +507,48 @@ impl Body {
                     return bad("tags or by");
                 }
             }
+            Body::Claim(c) => {
+                if c.platform.is_empty() || !plain(&c.platform, 64) || c.platform.contains('/') {
+                    return bad("platform");
+                }
+                if c.table.is_empty() || !plain(&c.table, 120) {
+                    return bad("table");
+                }
+                if key != format!("{}/{}", c.platform, c.table) {
+                    return bad("the key is platform/table");
+                }
+                if c.seat > 10 {
+                    return bad("seat");
+                }
+            }
+            Body::Decision(x) => {
+                if !model_name_ok(&x.model) || !plain(&x.version, 32) || x.version.contains('/') {
+                    return bad("model or version");
+                }
+                if x.bucket.is_empty() || !plain(&x.bucket, 120) || x.bucket.contains('/') {
+                    return bad("bucket");
+                }
+                if key != format!("{}/{}/{}", x.model, x.version, x.bucket) {
+                    return bad("the key is model/version/bucket");
+                }
+                if x.street > 3 {
+                    return bad("street");
+                }
+                if x.legal.is_empty()
+                    || x.legal.len() > ACTIONS.len()
+                    || !x.legal.iter().all(|k| (*k as usize) < ACTIONS.len())
+                {
+                    return bad("legal options");
+                }
+                if (x.chose as usize) >= ACTIONS.len() || !x.legal.contains(&x.chose) {
+                    return bad("chose must be a legal option");
+                }
+                if (!x.mix.is_empty() && x.mix.len() != x.legal.len())
+                    || (!x.ev_mbb.is_empty() && x.ev_mbb.len() != x.legal.len())
+                {
+                    return bad("mix or ev length");
+                }
+            }
         }
         Ok(())
     }
@@ -452,6 +596,14 @@ impl Body {
                        "board": cs(&h.board)})
             }
             Body::Idea(i) => json!({"title": i.title, "text": i.text, "tags": i.tags, "by": i.by}),
+            Body::Claim(c) => {
+                json!({"platform": c.platform, "table": c.table, "seat": c.seat, "released": c.released})
+            }
+            Body::Decision(x) => json!({
+                "model": x.model, "version": x.version, "bucket": x.bucket, "street": x.street,
+                "legal": x.legal, "chose": x.chose, "mix": x.mix, "ev_mbb": x.ev_mbb,
+                "think_ms": x.think_ms, "act_ms": x.act_ms, "outcome_mbb": x.outcome_mbb,
+                "have_outcome": x.have_outcome}),
         }
     }
 }

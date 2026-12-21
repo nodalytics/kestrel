@@ -94,6 +94,219 @@ fn hole_cards_cannot_be_expressed() {
 }
 
 #[test]
+fn claim_and_decision_carry_no_cards() {
+    // a claim: only which table we sit — no cards, no hand state, even when the JSON tries to smuggle them in
+    let claim = json!({"platform": "acr", "table": "vidalia", "seat": 3,
+                       "hole": ["Qs", "Qh"], "cards": ["Ah", "Kd"], "board": ["2c", "7d", "9h"]});
+    let back = Body::from_json("claim", "acr/vidalia", &claim)
+        .unwrap()
+        .to_json();
+    assert!(
+        back.get("hole").is_none() && back.get("cards").is_none() && back.get("board").is_none()
+    );
+    assert_eq!(
+        (
+            back["platform"].as_str(),
+            back["table"].as_str(),
+            back["seat"].as_u64()
+        ),
+        (Some("acr"), Some("vidalia"), Some(3))
+    );
+    // a decision: our own play, buckets and numbers — never cards
+    let dec = json!({"model": "nm51", "version": "1", "bucket": "btn-3bet", "street": 0,
+                     "legal": [0, 2, 4], "chose": 4, "mix": [100, 300, 9600], "ev_mbb": [-500, 100, 1200],
+                     "think_ms": 12, "act_ms": 40,
+                     "hole": ["Qs", "Qh"], "cards": ["Ah"], "board": ["2c"]});
+    let back = Body::from_json("decision", "nm51/1/btn-3bet", &dec)
+        .unwrap()
+        .to_json();
+    assert!(
+        back.get("hole").is_none() && back.get("cards").is_none() && back.get("board").is_none()
+    );
+    assert_eq!(back["chose"].as_u64(), Some(4));
+}
+
+#[test]
+fn claim_round_trips_and_is_bounded() {
+    let good = json!({"platform": "acr", "table": "vidalia", "seat": 2});
+    let b = Body::from_json("claim", "acr/vidalia", &good).unwrap();
+    assert_eq!(b.kind(), "claim");
+    assert!(
+        b.replaceable(),
+        "a claim keeps only the newest per node and table"
+    );
+    let j = b.to_json();
+    assert_eq!(
+        (
+            j["platform"].as_str(),
+            j["table"].as_str(),
+            j["seat"].as_u64(),
+            j["released"].as_bool()
+        ),
+        (Some("acr"), Some("vidalia"), Some(2), Some(false))
+    );
+    // the key must be platform/table
+    assert!(Body::from_json("claim", "acr/other", &good).is_err());
+    // an empty table, a slash in the platform (ambiguous key), a seat out of range
+    assert!(Body::from_json(
+        "claim",
+        "acr/",
+        &json!({"platform": "acr", "table": "", "seat": 0})
+    )
+    .is_err());
+    assert!(Body::from_json("claim", "a/b/t", &json!({"platform": "a/b", "table": "t"})).is_err());
+    assert!(Body::from_json(
+        "claim",
+        "acr/vidalia",
+        &json!({"platform": "acr", "table": "vidalia", "seat": 99})
+    )
+    .is_err());
+    // a body mutated past its bounds is refused by check too
+    let Body::Claim(mut c) = b else {
+        unreachable!()
+    };
+    c.seat = 200;
+    assert!(Body::Claim(c).check("acr/vidalia").is_err());
+}
+
+#[test]
+fn decision_round_trips_and_is_bounded() {
+    let good = json!({"model": "nm51", "version": "1", "bucket": "btn-3bet", "street": 2,
+                      "legal": [0, 2, 4], "chose": 2, "mix": [1000, 5000, 4000], "ev_mbb": [-200, 50, 300],
+                      "think_ms": 15, "act_ms": 33, "outcome_mbb": 450, "have_outcome": true});
+    let b = Body::from_json("decision", "nm51/1/btn-3bet", &good).unwrap();
+    assert_eq!(b.kind(), "decision");
+    assert!(!b.replaceable(), "decisions are kept, not replaced");
+    let j = b.to_json();
+    assert_eq!(j["model"].as_str(), Some("nm51"));
+    assert_eq!(j["chose"].as_u64(), Some(2));
+    assert_eq!(j["mix"], json!([1000, 5000, 4000]));
+    assert_eq!(j["ev_mbb"], json!([-200, 50, 300]));
+    assert_eq!(j["outcome_mbb"].as_i64(), Some(450));
+    // the key must be model/version/bucket
+    assert!(Body::from_json("decision", "nm51/1/other", &good).is_err());
+    // chose must be a legal option
+    let mut bad = good.clone();
+    bad["chose"] = json!(1);
+    assert!(
+        Body::from_json("decision", "nm51/1/btn-3bet", &bad).is_err(),
+        "chose not in legal"
+    );
+    // a legal action index out of range
+    let mut bad = good.clone();
+    bad["legal"] = json!([0, 9]);
+    assert!(
+        Body::from_json("decision", "nm51/1/btn-3bet", &bad).is_err(),
+        "action kind out of range"
+    );
+    // mix length must match legal
+    let mut bad = good.clone();
+    bad["mix"] = json!([1, 2]);
+    assert!(
+        Body::from_json("decision", "nm51/1/btn-3bet", &bad).is_err(),
+        "mix length"
+    );
+    // a bad model name, and a slash in version that would break the key
+    assert!(Body::from_json(
+        "decision",
+        "/1/x",
+        &json!({"model": "", "version": "1", "bucket": "x"})
+    )
+    .is_err());
+    assert!(Body::from_json(
+        "decision",
+        "nm51/1/2/x",
+        &json!({"model": "nm51", "version": "1/2", "bucket": "x", "legal": [0], "chose": 0})
+    )
+    .is_err());
+}
+
+#[test]
+fn a_fresh_claim_blocks_co_seating() {
+    let d = tmp();
+    let (a, b) = (open(&d, "a", FLEET, "", &[]), open(&d, "b", FLEET, "", &[]));
+    a.claim_table("acr", "vidalia", 3).unwrap();
+    let recs = a.missing(&[], 10).unwrap();
+    assert_eq!(b.accept(&recs, false).unwrap().len(), 1);
+    let now = now_ms();
+    // b sees a's fresh claim on this exact table
+    let seated = b.table_claimants_at("acr", "vidalia", now).unwrap();
+    assert_eq!(seated.len(), 1);
+    assert_eq!(seated[0].1, 3, "a's seat");
+    assert_ne!(seated[0].0, b.node, "the claimant is a, not b");
+    assert!(
+        !b.may_seat_at("acr", "vidalia", now).unwrap(),
+        "b must not co-seat"
+    );
+    // an exact-key match, not a prefix: vidalia2 is a different table
+    assert!(b.may_seat_at("acr", "vidalia2", now).unwrap());
+    assert!(b.may_seat_at("acr", "other", now).unwrap());
+    // the caller's OWN claim never blocks itself
+    assert!(
+        a.table_claimants_at("acr", "vidalia", now)
+            .unwrap()
+            .is_empty(),
+        "table_claimants excludes self"
+    );
+    // past the TTL the claim no longer counts
+    assert!(b
+        .table_claimants_at("acr", "vidalia", now + CLAIM_TTL_MS + 1)
+        .unwrap()
+        .is_empty());
+    assert!(b
+        .may_seat_at("acr", "vidalia", now + CLAIM_TTL_MS + 1)
+        .unwrap());
+    // a releases: b drops it even within the TTL
+    a.release_table("acr", "vidalia").unwrap();
+    let recs = a.missing(&b.digest().unwrap(), 10).unwrap();
+    b.accept(&recs, false).unwrap();
+    assert!(
+        b.table_claimants_at("acr", "vidalia", now)
+            .unwrap()
+            .is_empty(),
+        "a released the table"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn prune_claims_drops_released_and_expired() {
+    let d = tmp();
+    let a = open(&d, "a", FLEET, "", &[]);
+    a.claim_table("acr", "keep", 1).unwrap();
+    a.claim_table("acr", "gone", 2).unwrap();
+    a.release_table("acr", "gone").unwrap(); // replaces the seated "gone" with a released one
+    assert_eq!(a.records("claim", "", 10).unwrap().len(), 2);
+    // released claims are pruned regardless of age
+    assert_eq!(a.prune_claims(now_ms()).unwrap(), 1);
+    let left = a.records("claim", "", 10).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["body"]["table"].as_str(), Some("keep"));
+    // and the fresh seated one is pruned once it is past the TTL
+    assert_eq!(a.prune_claims(now_ms() + CLAIM_TTL_MS + 1).unwrap(), 1);
+    assert!(a.records("claim", "", 10).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_decision_is_published_and_kept() {
+    let d = tmp();
+    let a = open(&d, "a", FLEET, "", &[]);
+    let dec = |bucket: &str| {
+        json!({"model": "nm51", "version": "1", "bucket": bucket, "street": 0, "legal": [0, 4],
+               "chose": 4, "mix": [2000, 8000], "ev_mbb": [-100, 500], "think_ms": 10, "act_ms": 20})
+    };
+    a.publish_decision(&dec("btn")).unwrap();
+    a.publish_decision(&dec("btn")).unwrap(); // same bucket: kept, not replaced
+    a.publish_decision(&dec("co")).unwrap();
+    assert_eq!(a.records("decision", "", 10).unwrap().len(), 3);
+    let btn = a.records("decision", "nm51/1/btn", 10).unwrap();
+    assert_eq!(btn.len(), 2);
+    assert!(btn.iter().all(|r| r["key"].as_str() == Some("nm51/1/btn")));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn a_member_cannot_speak_for_another() {
     let d = tmp();
     let (a, b, c) = (

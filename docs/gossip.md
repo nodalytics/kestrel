@@ -13,8 +13,10 @@ knowledge, without a central server.
 | `model` | the model's name | name, version, sha256 of its `model.json`, size | the latest per Kestrel and model |
 | `calibration` | the platform | one finished hand: players, public actions, cards shown at showdown, board | up to 100,000 per Kestrel |
 | `idea` | a random id | title, text, tags, author | up to 100,000 per Kestrel |
+| `claim` | `<platform>/<table>` | which real table a Kestrel is sitting, and the seat (de-confliction, below) | the latest per Kestrel and table, for 90 s |
+| `decision` | `<model>/<version>/<bucket>` | one of this Kestrel's **own** decisions as a training signal: legal options, the chosen action, the model's EV/mix, think/act times, realized outcome — an opaque spot bucket, never cards and never an opponent | up to 100,000 per Kestrel |
 
-**Never shared: cards that were not shown, hands in play, or decisions.** Two Kestrels at the same table that told
+**Never shared: cards that were not shown, hands in play, or opponents' decisions.** Two Kestrels at the same table that told
 each other their cards would be colluding, which cheats the other players. So:
 
 - every record is made after its hand has finished, from what every player at the table saw: the public actions and
@@ -24,6 +26,23 @@ each other their cards would be colluding, which cheats the other players. So:
 
 Profiles from several Kestrels are added together. Two Kestrels at the same table both count that table's hands, so
 the fleet's sample size for such a player is overstated; the rates are not biased by it.
+
+A `decision` record is a Kestrel sharing its **own** play, not an opponent's: the spot as an opaque abstraction
+bucket (never the cards, never a seat), the legal options, the action it chose, the model's EV and mix over those
+options, how long it thought and acted, and the realized outcome. It feeds model training and routes the solver at
+the spots the net is unsure about. It is our own play, so there is no fairness constraint on it.
+
+## De-confliction: never two Kestrels at one table
+
+Pooling what the fleet has learned about a population is only safe if no two Kestrels ever sit the **same live
+table** — that would be collusion against the other players. The `claim` record makes that impossible by
+construction: a Kestrel announces the table it is sitting (`platform/table`) and its seat, and before taking a seat
+it checks the fleet for a claim on that table. A claim is short-lived — it counts only for 90 seconds unless
+refreshed, and a Kestrel releases it on leaving — so a crashed node frees its table quickly. A claim holds no cards
+and no hand state: it exists only to keep Kestrels **off** each other's tables, the opposite of collusion.
+
+The race-safe seat handshake (announce, re-check, and the lower node id wins a tie) is run at the seat path before a
+buy-in; the gossip layer provides the claim, the release, and the pre-seat check.
 
 ## Running a fleet
 

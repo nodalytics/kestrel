@@ -975,6 +975,7 @@ fn gossip_publisher(c: Arc<Ctx>, g: Arc<Gossip>) {
                 let _ = g.publish("model", &name, &m);
             }
         }
+        let _ = g.prune_claims(gossip::now_ms()); // drop released/expired table claims (housekeeping)
         minute += 1;
         for _ in 0..300 {
             if c.hub.quit.load(Ordering::Relaxed) {

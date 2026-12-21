@@ -38,6 +38,8 @@ const MAX_LIVE: usize = 16 * 1024;
 const LIVE_HOPS: u8 = 6;
 /// how far a live event's time may be from ours, in ms
 const LIVE_SKEW_MS: i64 = 300_000;
+/// a table claim counts as active only this long after it is made (ms); older or released claims never block seating
+pub const CLAIM_TTL_MS: i64 = 90_000;
 
 pub struct Config {
     /// the fleet key's bytes (the key file's text)
@@ -529,6 +531,101 @@ impl Gossip {
         self.publish("profile", &key, stats)?;
         self.lock().published.insert(key, hands);
         Ok(())
+    }
+
+    // ---- de-confliction: table claims (docs/gossip.md) ----
+
+    /// announce that this node is sitting a table, so the fleet never co-seats it; returns the record's seq
+    pub fn claim_table(&self, platform: &str, table: &str, seat: u8) -> Result<u64, String> {
+        let key = format!("{platform}/{table}");
+        self.publish(
+            "claim",
+            &key,
+            &json!({"platform": platform, "table": table, "seat": seat, "released": false}),
+        )
+    }
+
+    /// announce that this node has left a table, so peers drop the claim before it expires
+    pub fn release_table(&self, platform: &str, table: &str) -> Result<u64, String> {
+        let key = format!("{platform}/{table}");
+        self.publish(
+            "claim",
+            &key,
+            &json!({"platform": platform, "table": table, "seat": 0, "released": true}),
+        )
+    }
+
+    /// other nodes holding a fresh (within CLAIM_TTL_MS of `now`), non-released claim on this exact table: (node, seat)
+    pub fn table_claimants_at(
+        &self,
+        platform: &str,
+        table: &str,
+        now: i64,
+    ) -> Result<Vec<(Node, u8)>, String> {
+        let key = format!("{platform}/{table}");
+        let mut out = vec![];
+        for r in self.query("claim", &key, 10_000)? {
+            if r.key != key || r.origin == self.node || now - r.at >= CLAIM_TTL_MS {
+                continue; // a different table (prefix, not exact), our own claim, or an expired one
+            }
+            if let Body::Claim(c) = &r.body {
+                if !c.released {
+                    out.push((r.origin, c.seat));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn table_claimants(&self, platform: &str, table: &str) -> Result<Vec<(Node, u8)>, String> {
+        self.table_claimants_at(platform, table, now_ms())
+    }
+
+    /// whether this node may seat the table at `now`: no OTHER node currently claims it. The race-safe seat
+    /// handshake (claim, re-check, lower node id wins) is wired at the live seat path (docs/gossip.md).
+    pub fn may_seat_at(&self, platform: &str, table: &str, now: i64) -> Result<bool, String> {
+        Ok(self.table_claimants_at(platform, table, now)?.is_empty())
+    }
+
+    pub fn may_seat(&self, platform: &str, table: &str) -> Result<bool, String> {
+        self.may_seat_at(platform, table, now_ms())
+    }
+
+    /// drop this node's claim records that are released or expired at `now`; returns how many were removed. Just
+    /// housekeeping — the seating gate already ignores released and expired claims at read time.
+    pub fn prune_claims(&self, now: i64) -> Result<usize, String> {
+        let stale: Vec<(Node, u64)> = self
+            .query("claim", "", 1_000_000)?
+            .into_iter()
+            .filter(|r| match &r.body {
+                Body::Claim(c) => c.released || now - r.at >= CLAIM_TTL_MS,
+                _ => false,
+            })
+            .map(|r| (r.origin, r.seq))
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let mut g = self.lock();
+        let tx = g.db.transaction().map_err(db_err)?;
+        for (origin, seq) in &stale {
+            tx.execute(
+                "DELETE FROM records WHERE origin = ?1 AND seq = ?2",
+                params![&origin[..], *seq as i64],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+        Ok(stale.len())
+    }
+
+    // ---- decision telemetry (docs/gossip.md) ----
+
+    /// publishes one of this node's own decisions as training telemetry; the key is model/version/bucket
+    pub fn publish_decision(&self, body: &Value) -> Result<u64, String> {
+        let s = |k: &str| body.get(k).and_then(Value::as_str).unwrap_or("");
+        let key = format!("{}/{}/{}", s("model"), s("version"), s("bucket"));
+        self.publish("decision", &key, body)
     }
 
     // ---- live events ----
