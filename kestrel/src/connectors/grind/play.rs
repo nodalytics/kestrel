@@ -37,23 +37,29 @@ pub struct SeatRoutes {
     pub leave: Value,
 }
 
-/// Resolve `flow.seat`/`flow.leave` to their route bodies from a connector
-/// spec's `raw` (`{flow:{seat,leave,…}, routes:{…}}`). Fail-closed: a missing
-/// flow step or an unknown route name errors — never a silent no-op seat that
-/// would let the loop "play" without actually sitting down.
+/// Resolve the seat/buy-in and leave route bodies from a connector spec's `raw`
+/// (`{flow:{seat|buyin, leave, …}, routes:{…}}`). The seat step accepts either
+/// `flow.seat` or `flow.buyin` (the operate half may name it either way).
+/// Fail-closed: a missing flow step or an unknown route name errors — never a
+/// silent no-op seat that would let the loop "play" without sitting down.
 pub fn resolve_seat_routes(raw: &Value) -> Result<SeatRoutes, String> {
-    let step = |name: &str| -> Result<Value, String> {
-        let route_name = raw["flow"][name].as_str().ok_or_else(|| {
-            format!("flow.{name} is not defined (the live grind needs seat + leave routes)")
-        })?;
-        let body = raw["routes"].get(route_name).ok_or_else(|| {
-            format!("flow.{name} names route '{route_name}', but routes has no body for it")
-        })?;
-        Ok(body.clone())
+    let resolve = |names: &[&str]| -> Result<Value, String> {
+        for name in names {
+            if let Some(route_name) = raw["flow"][name].as_str() {
+                let body = raw["routes"].get(route_name).ok_or_else(|| {
+                    format!("flow.{name} names route '{route_name}', but routes has no body for it")
+                })?;
+                return Ok(body.clone());
+            }
+        }
+        Err(format!(
+            "none of flow.{} is defined (the live grind needs a seat/buy-in route and a leave route)",
+            names.join(" / flow.")
+        ))
     };
     Ok(SeatRoutes {
-        seat: step("seat")?,
-        leave: step("leave")?,
+        seat: resolve(&["seat", "buyin"])?,
+        leave: resolve(&["leave"])?,
     })
 }
 
@@ -257,6 +263,17 @@ mod tests {
         let raw = json!({"flow": {"leave": "stand"}, "routes": {"stand": {"op": "x"}}});
         let e = resolve_seat_routes(&raw).unwrap_err();
         assert!(e.contains("flow.seat"), "{e}");
+    }
+
+    #[test]
+    fn resolve_seat_routes_accepts_buyin_alias() {
+        // the operate half may name the seat step `flow.buyin` instead of `flow.seat`.
+        let raw = json!({
+            "flow": {"buyin": "sit", "leave": "stand"},
+            "routes": {"sit": {"op": "click", "action": "buyin"}, "stand": {"op": "x"}}
+        });
+        let r = resolve_seat_routes(&raw).unwrap();
+        assert_eq!(r.seat["action"], json!("buyin"));
     }
 
     #[test]
