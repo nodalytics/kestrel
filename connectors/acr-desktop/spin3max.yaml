@@ -27,6 +27,9 @@ transport:
   cards:
     ranks_dir: connectors/acr-desktop/templates/ranks
     suits_dir: connectors/acr-desktop/templates/suits
+    # ACR spin/VM skin: crop the suit pip straight off the card (glance's "simulator" profile).
+    # The generic corner walk clips the pip on these tight card rects and misreads the suit.
+    profile: simulator
     slots:
       # hero hole cards (ported from glance my1 [594,550,660,620], my2 [656,548,728,620])
       hole1: [594, 550, 66, 70]

@@ -18,13 +18,29 @@ misreads under a grayscale pure-template reader (observed: 3♥→8, 8♠→diam
 `ranks_vm` is incomplete and `suits_vm`'s diamonds/spades are mis-harvested.
 So the connector harvests its own set with the Rust pipeline.
 
+## Suit profile (`cards.profile`)
+
+The ACR spin/VM skin needs glance's **`simulator`** suit geometry: the pip is
+cropped straight off the card (corner + centre fractions), not by walking the
+corner glyph. The generic corner walk clips the pip on the tight spin card
+rects and misreads the suit (3♥ read as 3♣). `spin3max.yaml` sets
+`cards.profile: simulator`; the templates below are cut with the same crops, so
+reads and templates stay aligned. glance also colour-gates red/black, which this
+grayscale port cannot — so suit safety rests on clean pips + the reject margin.
+
 ## Coverage
 
-- Ranks **13/13** (complete): `2 3 4 5 6 7 8 9 10 J Q K A`
-- Suits **4/4**: `clubs diamonds hearts spades` (re-harvested clean, fixing the
-  bad `suits_vm` diamonds/spades)
-- Cross-frame leave-one-frame-out: rank 13/15, suit 12/18, **0 wrong reads**
-  (every miss is a safe reject, not a misread)
+- Ranks **13/13** (complete): `2 3 4 5 6 7 8 9 10 J Q K A` (the size-robust rank
+  normalization reads spin cards from the 6/9-max set; spin frames alone cover
+  only 7 ranks, so the rank set is unchanged)
+- Suits **2/4** cut from the spin skin: `hearts clubs` (board pips, simulator
+  profile). **`diamonds` and `spades` are PENDING a live BOARD capture** — in the
+  frames on hand they appear only on hero hole cards, whose pip merges with the
+  card's centre graphic in grayscale, so no clean pip can be cut. The board (3h
+  Kc Qc) reads zero-wrong; a live table dealing a diamond/spade to the board is
+  what the set still needs (see "Regenerating" below).
+- `read_eval` gate on the maximized spin frames: **0 wrong** (board reads 3h Kc
+  Qc; hero suits and the degraded overlay frame safely reject, never misread)
 - Digits **10/10** (`0`–`9`) + `$`, harvested from three 9-max stack frames
 
 `5 6 7` were harvested from a maximized 9-max observe table (bigger cards; same
@@ -54,10 +70,16 @@ cargo run -p kestrel-poker --example harvest_cards -- <poker-apis-dir> connector
 ```
 
 Frames are read from `<poker-apis-dir>/.secrets/vm_captures` (not committed).
-To add cards: capture a VM frame showing them, add rows to the `ENTRIES` table
-in `kestrel/examples/harvest_cards.rs` (give each the card's rect; a `""` suit
-makes the entry rank-only), and re-run. The tool prints a cross-frame check so
-regressions are visible.
+Ranks come from the `ENTRIES` table; **suits** come from the `SUIT_ENTRIES`
+table, cut with the `simulator` profile from spin BOARD slots. The tool prints a
+cross-frame leave-one-frame-out check so regressions are visible.
+
+To finish the suit set (`diamonds`, `spades`): capture a live maximized spin
+frame with those suits on the **community board** (not hero), add rows to
+`SUIT_ENTRIES` with the board rect (`BRD1`/`BRD2`/`BRD3`) and the suit, and
+re-run. A second clubs/hearts board frame would add cross-frame validation.
+Hero hole-card suits need colour (which this port lacks) or clearer frames; for
+now the reader reads hero ranks and safely rejects the suit it cannot isolate.
 
 Digits are regenerated the same way with the sibling tool (labelled stack
 regions live in its `ENTRIES` table; it prints a leave-one-frame-out check):

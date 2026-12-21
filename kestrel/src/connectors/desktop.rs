@@ -1035,6 +1035,9 @@ impl StateReader {
             if let Some(v) = cards.get("suit_threshold").and_then(Value::as_f64) {
                 cfg.suit_threshold = v;
             }
+            cfg.profile = super::card_vision::SuitProfile::from_str_opt(
+                cards.get("profile").and_then(Value::as_str),
+            );
             let rec = CardRecognizer::load(
                 std::path::Path::new(ranks_dir),
                 std::path::Path::new(suits_dir),
