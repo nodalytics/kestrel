@@ -22,6 +22,29 @@ use image::{imageops, imageops::FilterType, GrayImage, Luma};
 use imageproc::contrast::otsu_level;
 use imageproc::region_labelling::{connected_components, Connectivity};
 
+/// Which suit-crop geometry to use. Mirrors glance's `CardVisionConfig::profile`.
+///
+/// `Generic` (the default) walks the corner glyph the way the original port did. `Simulator`
+/// crops the suit pip directly off the card at fixed card-relative fractions (glance's
+/// `simulator` profile, used by the ACR spin/VM skin) — the pip stays correctly framed even on
+/// the tight spin card rects, where the corner walk clips it into a club-shaped blob.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SuitProfile {
+    #[default]
+    Generic,
+    Simulator,
+}
+
+impl SuitProfile {
+    /// parse the spec's `cards.profile` string; unknown/missing ⇒ `Generic`.
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s {
+            Some("simulator") => SuitProfile::Simulator,
+            _ => SuitProfile::Generic,
+        }
+    }
+}
+
 /// acceptance thresholds; mirror glance's `CardVisionConfig` defaults.
 #[derive(Clone, Copy, Debug)]
 pub struct CardConfig {
@@ -31,6 +54,8 @@ pub struct CardConfig {
     pub rank_clear_margin: f64,
     pub suit_threshold: f64,
     pub suit_margin: f64,
+    /// suit-crop geometry profile (see `SuitProfile`).
+    pub profile: SuitProfile,
 }
 
 impl Default for CardConfig {
@@ -42,6 +67,7 @@ impl Default for CardConfig {
             rank_clear_margin: 0.06,
             suit_threshold: 0.75,
             suit_margin: 0.05,
+            profile: SuitProfile::Generic,
         }
     }
 }
@@ -120,7 +146,7 @@ impl CardRecognizer {
             }
         }
 
-        let sr = read_suit(card, &self.suits);
+        let sr = read_suit(card, &self.suits, self.cfg.profile);
         if let Some(top) = sr.first() {
             let margin = top.1 - sr.get(1).map(|s| s.1).unwrap_or(0.0);
             out.suit_confidence = top.1;
@@ -394,7 +420,20 @@ fn extract_corner(card: &GrayImage) -> Option<GrayImage> {
     Some(resize_scale(&corner, 3.0, 3.0, FilterType::CatmullRom))
 }
 
-fn suit_candidate_crops(card: &GrayImage) -> Vec<GrayImage> {
+fn suit_candidate_crops(card: &GrayImage, profile: SuitProfile) -> Vec<GrayImage> {
+    // glance `simulator` profile: crop the pip straight off the card at fixed fractions — the
+    // small corner suit, a wider variant, and the big centre pip. Robust on the tight spin rects.
+    if profile == SuitProfile::Simulator {
+        return [
+            (0.04, 0.24, 0.40, 0.46),
+            (0.02, 0.23, 0.43, 0.48),
+            (0.23, 0.43, 0.77, 0.79),
+        ]
+        .iter()
+        .filter_map(|(x1, y1, x2, y2)| crop_relative(card, *x1, *y1, *x2, *y2))
+        .collect();
+    }
+    // Generic profile: walk the corner glyph (lower 60%) and sub-crop the suit below the rank.
     let mut out = Vec::new();
     if let Some(corner) = extract_corner(card) {
         if let Some(suit_region) = crop_relative(&corner, 0.0, 0.40, 1.0, 1.0) {
@@ -532,9 +571,13 @@ fn symbol_similarity(symbol: &GrayImage, templ: &GrayImage) -> f64 {
 }
 
 /// best combined score per suit label, ranked high to low.
-fn read_suit(card: &GrayImage, templates: &[(String, GrayImage)]) -> Vec<(String, f64)> {
+fn read_suit(
+    card: &GrayImage,
+    templates: &[(String, GrayImage)],
+    profile: SuitProfile,
+) -> Vec<(String, f64)> {
     let mut best: BTreeMap<String, f64> = BTreeMap::new();
-    for crop in suit_candidate_crops(card) {
+    for crop in suit_candidate_crops(card, profile) {
         let sym = match normalize_suit_symbol(&crop) {
             Some(s) => s,
             None => continue,
@@ -567,9 +610,10 @@ pub fn harvest_rank(card: &GrayImage) -> Option<GrayImage> {
 }
 
 /// Harvest a normalized 64×64 suit symbol from a full card crop (first region that isolates a
-/// symbol). Produces clean templates even where glance's mis-harvested ones failed.
-pub fn harvest_suit(card: &GrayImage) -> Option<GrayImage> {
-    for crop in suit_candidate_crops(card) {
+/// symbol). Produces clean templates even where glance's mis-harvested ones failed. Uses the
+/// same `profile` crops the recognizer reads with, so templates and queries stay aligned.
+pub fn harvest_suit(card: &GrayImage, profile: SuitProfile) -> Option<GrayImage> {
+    for crop in suit_candidate_crops(card, profile) {
         if let Some(s) = normalize_suit_symbol(&crop) {
             return Some(s);
         }
@@ -667,6 +711,41 @@ mod tests {
         // centre is foreground (black), a corner is background (white)
         assert!(blob.get_pixel(TEMPLATE_SIZE / 2, TEMPLATE_SIZE / 2)[0] < 128);
         assert!(blob.get_pixel(0, 0)[0] >= 128);
+    }
+
+    #[test]
+    fn suit_profile_parses_from_spec_string() {
+        assert_eq!(
+            SuitProfile::from_str_opt(Some("simulator")),
+            SuitProfile::Simulator
+        );
+        assert_eq!(
+            SuitProfile::from_str_opt(Some("generic")),
+            SuitProfile::Generic
+        );
+        assert_eq!(SuitProfile::from_str_opt(None), SuitProfile::Generic);
+        assert_eq!(SuitProfile::default(), SuitProfile::Generic);
+    }
+
+    #[test]
+    fn simulator_profile_crops_the_card_directly() {
+        // The simulator profile must cut the pip straight off the card at glance's fixed
+        // fractions, NOT walk the (3×-upscaled) corner glyph the generic path does. An 80×112
+        // card: the first simulator crop is {0.04,0.24,0.40,0.46} ⇒ 29×25, card-sized; the
+        // generic path's first crop comes off the 3× corner and is much larger.
+        let card = GrayImage::from_pixel(80, 112, Luma([255]));
+        let sim = suit_candidate_crops(&card, SuitProfile::Simulator);
+        assert_eq!(sim.len(), 3, "simulator yields 3 pip crops");
+        assert_eq!(
+            sim[0].dimensions(),
+            (29, 25),
+            "first simulator crop is card-relative"
+        );
+        let generic = suit_candidate_crops(&card, SuitProfile::Generic);
+        assert!(
+            generic.is_empty() || generic[0].dimensions() != (29, 25),
+            "generic path must not produce the simulator crop"
+        );
     }
 
     #[test]

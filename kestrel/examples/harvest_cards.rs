@@ -13,7 +13,9 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use image::{imageops, GrayImage};
-use kestrel::connectors::card_vision::{harvest_rank, harvest_suit, CardConfig, CardRecognizer};
+use kestrel::connectors::card_vision::{
+    harvest_rank, harvest_suit, CardConfig, CardRecognizer, SuitProfile,
+};
 
 type Slot = (u32, u32, u32, u32); // x, y, w, h
 
@@ -176,6 +178,52 @@ const ENTRIES: &[(&str, &str, &str, Slot, &str, &str)] = &[
     ("calhan_4c7cjsjc.png", "c3", "board2", CB2, "7", ""),
 ];
 
+// --- SUIT harvesting (ACR spin/VM skin, simulator profile) ---------------------------------
+//
+// Suits are cut from maximized spin frames with the `simulator` suit crops, so the saved
+// templates match exactly what the recognizer reads at play time (ranks above stay on the full
+// 6/9-max set: rank normalization is size-robust, and the spin frames alone cover only 7 ranks).
+//
+// COVERAGE GAP (needs live spin BOARD captures — see README): the only maximized spin frames on
+// hand show the community board 3h/Kc/Qc and hero hole cards (4h/Ad, 8s/7h). Clean SUIT pips can
+// be cut only from the BOARD slots (a full-size card with the corner pip isolated). diamonds and
+// spades never appear on the board here, and the HERO pip merges with the card's centre graphic
+// in grayscale (glance separates them by COLOUR, which this port lacks), so hero cards yield the
+// rank glyph, not the suit. => only hearts + clubs are harvestable now. To complete the set add
+// BOARD captures of diamonds + spades (any rank) and a 2nd clubs/hearts board for cross-frame.
+const BRD1: Slot = (432, 320, 76, 110);
+const BRD2: Slot = (516, 320, 76, 110);
+const BRD3: Slot = (600, 320, 76, 110);
+
+// (frame, frame-tag, slot-name, rect, suit)
+const SUIT_ENTRIES: &[(&str, &str, &str, Slot, &str)] = &[
+    // flop board: 3h Kc Qc — the only clean spin suit pips available.
+    (
+        "maximized_flop_board_1280x800.png",
+        "s1",
+        "board1",
+        BRD1,
+        "hearts",
+    ),
+    (
+        "maximized_flop_board_1280x800.png",
+        "s1",
+        "board2",
+        BRD2,
+        "clubs",
+    ),
+    (
+        "maximized_flop_board_1280x800.png",
+        "s1",
+        "board3",
+        BRD3,
+        "clubs",
+    ),
+    // TODO(live-capture): add BOARD diamonds + spades + a 2nd clubs/hearts frame here.
+    //   ("<frame>", "s2", "board1", BRD1, "diamonds"),
+    //   ("<frame>", "s3", "board1", BRD1, "spades"),
+];
+
 fn load_card(frames_dir: &Path, frame: &str, rect: Slot) -> Option<GrayImage> {
     let img = image::open(frames_dir.join(frame)).ok()?.to_luma8();
     if rect.0 + rect.2 > img.width() || rect.1 + rect.3 > img.height() {
@@ -199,7 +247,8 @@ fn main() {
     let mut ranks: Vec<(String, String, GrayImage)> = Vec::new();
     let mut suits: Vec<(String, String, GrayImage)> = Vec::new();
 
-    for (frame, tag, slot, rect, rank, suit) in ENTRIES {
+    // ranks: full 6/9-max + spin set (size-robust normalization; keeps all 13 ranks).
+    for (frame, tag, slot, rect, rank, _suit) in ENTRIES {
         let card = match load_card(&frames_dir, frame, *rect) {
             Some(c) => c,
             None => {
@@ -215,16 +264,24 @@ fn main() {
             }
             None => eprintln!("rank harvest FAILED: {frame} {slot} {rank}"),
         }
-        // suit == "" marks a rank-only entry (suit set already complete; skip it)
-        if !suit.is_empty() {
-            match harvest_suit(&card) {
-                Some(s) => {
-                    s.save(out.join("suits").join(format!("{suit}_{tag}_{slot}.png")))
-                        .unwrap();
-                    suits.push((suit.to_string(), tag.to_string(), s));
-                }
-                None => eprintln!("suit harvest FAILED: {frame} {slot} {suit}"),
+    }
+
+    // suits: spin skin only, cut with the simulator profile so templates match the reader.
+    for (frame, tag, slot, rect, suit) in SUIT_ENTRIES {
+        let card = match load_card(&frames_dir, frame, *rect) {
+            Some(c) => c,
+            None => {
+                eprintln!("skip suit (missing/out-of-bounds): {frame} {slot}");
+                continue;
             }
+        };
+        match harvest_suit(&card, SuitProfile::Simulator) {
+            Some(s) => {
+                s.save(out.join("suits").join(format!("{suit}_{tag}_{slot}.png")))
+                    .unwrap();
+                suits.push((suit.to_string(), tag.to_string(), s));
+            }
+            None => eprintln!("suit harvest FAILED: {frame} {slot} {suit}"),
         }
     }
 
@@ -240,10 +297,9 @@ fn main() {
     println!("suit coverage ({}/4):  {:?}", suit_set.len(), suit_set);
 
     // leave-one-frame-out: recognise each card using templates from OTHER frames only.
-    println!("\n=== leave-one-frame-out (cross-frame) ===");
+    println!("\n=== RANK leave-one-frame-out (cross-frame) ===");
     let (mut rok, mut rtot, mut rwrong) = (0, 0, 0);
-    let (mut sok, mut stot, mut swrong) = (0, 0, 0);
-    for (frame, tag, slot, rect, rank, suit) in ENTRIES {
+    for (frame, tag, slot, rect, rank, _suit) in ENTRIES {
         let card = match load_card(&frames_dir, frame, *rect) {
             Some(c) => c,
             None => continue,
@@ -253,16 +309,10 @@ fn main() {
             .filter(|t| &t.1 != tag)
             .map(|t| (t.0.clone(), t.2.clone()))
             .collect();
-        let s: Vec<(String, GrayImage)> = suits
-            .iter()
-            .filter(|t| &t.1 != tag)
-            .map(|t| (t.0.clone(), t.2.clone()))
-            .collect();
         let have_rank = r.iter().any(|t| &t.0 == rank);
-        let have_suit = s.iter().any(|t| &t.0 == suit);
         let rec = CardRecognizer::from_templates(
             r,
-            s,
+            Vec::new(),
             CardConfig {
                 rank_floor: 0.80,
                 ..Default::default()
@@ -277,6 +327,36 @@ fn main() {
                 None => {}
             }
         }
+        let rflag = if have_rank { "" } else { " (only-sample)" };
+        println!(
+            "  {tag} {slot:<6} truth={rank:>2}  ->  rank={:?}{rflag}",
+            res.rank
+        );
+    }
+
+    // suits read with the simulator profile, templates from OTHER frames only.
+    println!("\n=== SUIT leave-one-frame-out (simulator, cross-frame) ===");
+    let (mut sok, mut stot, mut swrong) = (0, 0, 0);
+    for (frame, tag, slot, rect, suit) in SUIT_ENTRIES {
+        let card = match load_card(&frames_dir, frame, *rect) {
+            Some(c) => c,
+            None => continue,
+        };
+        let s: Vec<(String, GrayImage)> = suits
+            .iter()
+            .filter(|t| &t.1 != tag)
+            .map(|t| (t.0.clone(), t.2.clone()))
+            .collect();
+        let have_suit = s.iter().any(|t| &t.0 == suit);
+        let rec = CardRecognizer::from_templates(
+            Vec::new(),
+            s,
+            CardConfig {
+                profile: SuitProfile::Simulator,
+                ..Default::default()
+            },
+        );
+        let res = rec.recognize(&card);
         if have_suit {
             stot += 1;
             match res.suit.as_deref() {
@@ -285,11 +365,10 @@ fn main() {
                 None => {}
             }
         }
-        let rflag = if have_rank { "" } else { " (only-sample)" };
-        let st = if suit.is_empty() { "-" } else { &suit[..1] };
+        let sflag = if have_suit { "" } else { " (only-sample)" };
         println!(
-            "  {tag} {slot:<6} truth={rank:>2}{st}  ->  rank={:?} suit={:?}{rflag}",
-            res.rank, res.suit
+            "  {tag} {slot:<6} truth={suit:<8}  ->  suit={:?}{sflag}",
+            res.suit
         );
     }
     println!("\nRANK cross-frame: {rok}/{rtot} correct, {rwrong} WRONG");
