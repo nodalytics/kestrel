@@ -33,7 +33,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # float_roundtrip: decimals read to the nearest double, as the C++ (nlohmann) reads them
 serde_json = { version = "1", features = ["float_roundtrip"] }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
-ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }  # ring provider (installed in connector.rs), not aws-lc-rs: drops the aws-lc C build
 yaml-rust2 = { version = "0.13.2", default-features = false }
 # Desktop scraping: screen capture, template matching, mouse and keyboard control
 rustautogui = "2.5.0"
