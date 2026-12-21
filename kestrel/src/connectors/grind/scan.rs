@@ -16,52 +16,85 @@ pub struct LobbyCfg {
     pub action_budget: u32,
 }
 
-/// Classify a lobby row into a game format (kind). Prefers an explicit
-/// `kind`/`format`/`type` field, then falls back to keywords in the game name.
-/// Returns `None` when the row cannot be categorised — fail-closed: a game we
-/// cannot even classify is not enumerated (the director would have no model for
-/// it anyway). Spin / jackpot SNGs → `Spin`; single-table sit-and-gos → `Sng`;
-/// multi-table tournaments → `Mtt`; ring games → `Cash`.
-pub fn classify_row(row: &Value) -> Option<Format> {
-    let tag = |s: &str| -> Option<Format> {
-        let s = s.to_ascii_lowercase();
-        if s.contains("spin") || s.contains("jackpot") || s.contains("windfall") {
+/// An explicit `kind`/`format`/`type` column value → a format, matched EXACTLY
+/// (trimmed, case-insensitive) — never a substring. An unrecognised value is
+/// `None`: the caller then skips the row, it does NOT fall through to a name
+/// guess. (Classification is a money-safety boundary: the wrong format prices an
+/// entry with the wrong EV model and buy-in assumptions.)
+fn format_from_tag(s: &str) -> Option<Format> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "spin" | "spins" | "spin & go" | "spin&go" | "spingo" | "jackpot" | "windfall" => {
             Some(Format::Spin)
-        } else if s.contains("mtt")
-            || s.contains("tourney")
-            || s.contains("tournament")
-            || s.contains("multi")
-        {
+        }
+        "mtt" | "mtts" | "tournament" | "tournaments" | "tourney" | "multi-table" => {
             Some(Format::Mtt)
-        } else if s.contains("sng")
-            || s.contains("sit & go")
-            || s.contains("sit and go")
-            || s.contains("sit-and-go")
-            || s.contains("sit n go")
-            || s.contains("sitngo")
-        {
+        }
+        "sng" | "sngs" | "sit & go" | "sit and go" | "sit-and-go" | "sit n go" | "sitngo" => {
             Some(Format::Sng)
-        } else if s.contains("cash") || s.contains("ring") {
-            Some(Format::Cash)
-        } else {
-            None
         }
-    };
-    // 1) an explicit kind/format/type column wins.
+        "cash" | "ring" | "cash game" => Some(Format::Cash),
+        _ => None,
+    }
+}
+
+/// Infer a format from the game NAME by WHOLE-WORD keyword match (not
+/// substring, so "cash" never matches inside "cashback"). A name that matches
+/// exactly one format classifies; one that matches NONE, or MORE than one
+/// (ambiguous), is `None` — fail-closed, never a precedence guess.
+fn format_from_name(name: &str) -> Option<Format> {
+    let words: std::collections::HashSet<String> = name
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect();
+    let has = |k: &str| words.contains(k);
+    let mut hits: Vec<Format> = Vec::new();
+    if has("spin") || has("spins") || has("spingo") || has("jackpot") || has("windfall") {
+        hits.push(Format::Spin);
+    }
+    if has("mtt") || has("mtts") || has("tournament") || has("tournaments") || has("tourney") {
+        hits.push(Format::Mtt);
+    }
+    // sit-and-go: an explicit sng token, or the "sit … go" pair (word-level).
+    if has("sng") || has("sngs") || has("sitngo") || (has("sit") && has("go")) {
+        hits.push(Format::Sng);
+    }
+    if has("cash") || has("ring") {
+        hits.push(Format::Cash);
+    }
+    match hits.as_slice() {
+        [one] => Some(*one),
+        _ => None, // 0 (unknown) or >1 (ambiguous) → fail-closed
+    }
+}
+
+/// Classify a lobby row into a game format (kind), conservatively and
+/// fail-closed:
+/// 1. an explicit `kind`/`format`/`type` column is AUTHORITATIVE — matched
+///    exactly, and if unrecognised/malformed it returns `None` (no fall-through
+///    to a name guess);
+/// 2. otherwise the game name is matched by whole word, and only a single
+///    unambiguous match classifies.
+///
+/// Returns `None` whenever the format cannot be determined with confidence; the
+/// caller skips the row (the director would have no model for an unknown format
+/// anyway, and a misclassification is a money-safety hazard).
+pub fn classify_row(row: &Value) -> Option<Format> {
+    // 1) an explicit kind/format/type column wins and is authoritative. A
+    // present (non-null) value classifies by EXACT match; an unknown or
+    // malformed (non-string) value is None — never fall through to the name.
     for key in ["kind", "format", "type"] {
-        if let Some(s) = row.get(key).and_then(Value::as_str) {
-            if let Some(f) = tag(s) {
-                return Some(f);
-            }
+        match row.get(key) {
+            Some(v) if v.is_null() => continue, // present-but-null = unspecified
+            Some(v) => return v.as_str().and_then(format_from_tag),
+            None => continue,
         }
     }
-    // 2) otherwise infer from the game name's keywords.
-    if let Some(name) = row.get("name").and_then(Value::as_str) {
-        if let Some(f) = tag(name) {
-            return Some(f);
-        }
-    }
-    None
+    // 2) otherwise infer from the game name's whole-word keywords.
+    row.get("name")
+        .and_then(Value::as_str)
+        .and_then(format_from_name)
 }
 
 /// Map a `list` op's `{rows:[{name,buyin,field,...}]}` to candidates, each
@@ -228,6 +261,52 @@ mod tests {
         );
         // an unclassifiable row is None (fail-closed → not enumerated).
         assert_eq!(classify_row(&json!({"name":"Mystery Game 7"})), None);
+    }
+
+    #[test]
+    fn classify_unrecognized_explicit_column_is_none_not_name_inferred() {
+        // the name says "spin" but an explicit kind we don't recognise is
+        // authoritative and fail-closed: None, NOT Spin (no fall-through).
+        assert_eq!(
+            classify_row(&json!({"name":"Spin & Go","kind":"omaha"})),
+            None
+        );
+        assert_eq!(
+            classify_row(&json!({"name":"Daily MTT","format":"roulette"})),
+            None
+        );
+        // a malformed (non-string) explicit column is also None (never guessed).
+        assert_eq!(classify_row(&json!({"name":"Daily MTT","kind":123})), None);
+    }
+
+    #[test]
+    fn classify_null_explicit_column_falls_through_to_name() {
+        // a present-but-null column means "unspecified" → name inference applies.
+        assert_eq!(
+            classify_row(&json!({"name":"Spin & Go","kind":null})),
+            Some(Format::Spin)
+        );
+    }
+
+    #[test]
+    fn classify_ambiguous_name_is_none() {
+        // a name carrying two formats' keywords is rejected, not resolved by a
+        // silent precedence (spin + tournament here).
+        assert_eq!(
+            classify_row(&json!({"name":"Spin & Go Satellite to the Main Tournament"})),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_name_matches_whole_words_only() {
+        // "cash" inside "cashback" is NOT a cash-game match (word boundary).
+        assert_eq!(classify_row(&json!({"name":"Cashback Freeroll"})), None);
+        // but a standalone "cash" word is.
+        assert_eq!(
+            classify_row(&json!({"name":"6-max Cash"})),
+            Some(Format::Cash)
+        );
     }
 
     #[test]
