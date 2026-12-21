@@ -71,6 +71,7 @@ use super::card_vision::{CardConfig, CardRecognizer};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader};
 use super::json_util::{get_int, value_str};
+use super::ui_vision::UiMatcher;
 
 /// a named template image, loaded from disk and searched for on screen
 struct TemplateInfo {
@@ -406,6 +407,10 @@ pub struct StateReader {
     hole_slots: Vec<String>,
     /// card slots emitted as the `board` code array (empty ⇒ no `board` key)
     board_slots: Vec<String>,
+    /// optional frame-based UI matching for the `button`/`to_act`/`finished` keys. Produced off the
+    /// SAME static frame as cards/numbers (so the offline gate grades them), unlike the live
+    /// rustautogui template search. `None` ⇒ no UI section ⇒ those keys are never emitted.
+    ui: Option<UiConfig>,
 }
 
 /// How a transport runs, and which op tiers it may perform:
@@ -1146,6 +1151,9 @@ impl StateReader {
         let hole_slots = str_list("hole");
         let board_slots = str_list("board");
 
+        // optional frame-based UI matching (button/to_act/finished).
+        let ui = parse_ui(tr, name)?;
+
         Ok(StateReader {
             regions,
             card_recognizer,
@@ -1155,13 +1163,15 @@ impl StateReader {
             seats,
             hole_slots,
             board_slots,
+            ui,
         })
     }
 
-    /// true when a captured frame is needed (there are card or number slots to read).
+    /// true when a captured frame is needed (there are card, number, or UI slots to read).
     fn needs_frame(&self) -> bool {
         (self.card_recognizer.is_some() && !self.card_slots.is_empty())
             || (self.number_reader.is_some() && !self.number_slots.is_empty())
+            || self.ui.as_ref().is_some_and(UiConfig::has_probe)
     }
 
     /// emit the geometry-only `regions` (no frame content needed).
@@ -1229,6 +1239,20 @@ impl StateReader {
         if !self.board_slots.is_empty() {
             let board = shape_card_group(doc.get("cards").unwrap_or(&null), &self.board_slots);
             doc["board"] = board;
+        }
+        // frame-based UI state (button/to_act/finished): emitted ONLY for a spec with a `ui:`
+        // section, and a configured-but-unread probe emits null (a safe reject), never a fabricated
+        // value — the same money-safe contract as the number reader.
+        if let Some(ui) = self.ui.as_ref() {
+            if let Some(p) = ui.to_act.as_ref() {
+                doc["to_act"] = read_presence(frame, ui, p).map_or(Value::Null, Value::from);
+            }
+            if let Some(p) = ui.finished.as_ref() {
+                doc["finished"] = read_presence(frame, ui, p).map_or(Value::Null, Value::from);
+            }
+            if let Some(bp) = ui.button.as_ref() {
+                doc["button"] = read_button_seat(frame, ui, bp).map_or(Value::Null, Value::from);
+            }
         }
         doc
     }
@@ -1342,6 +1366,162 @@ fn button_seat(
         }
     }
     Some(id.clone())
+}
+
+// ---- frame-based UI matching: button / to_act / finished (Phase 1b-ii, M1 follow-up) -------
+// The live rustautogui matcher searches the whole SCREEN for these UI templates (needs a display),
+// so `read_from(frame)` could not emit them and the offline gate could not grade them. These
+// helpers close that gap by matching a template at FIXED, calibrated slots on the SAME static frame
+// the cards/numbers are read from — the card/digit pattern, not a full-screen search. `to_act` /
+// `finished` are a presence check at one slot; `button` scores the puck template at each seat's slot
+// and takes the clear winner. Money-safe: a slot out of frame, or no clear match, reads NULL (which
+// grades as a safe reject) — never a fabricated boolean or seat.
+
+/// default NCC acceptance threshold for a UI template match (calibrate per skin via `ui.threshold`).
+const DEFAULT_UI_THRESHOLD: f64 = 0.6;
+/// how far the best button-seat score must beat the runner-up to be unambiguous (`ui.button_margin`).
+const DEFAULT_BUTTON_MARGIN: f64 = 0.05;
+
+/// a fixed-slot UI presence probe: match `template` at `slot`, emit a boolean.
+#[derive(Clone)]
+struct UiProbe {
+    template: String,
+    slot: RegionInfo,
+}
+
+/// the dealer-button probe: match `template` at each seat's slot, pick the clear best seat.
+#[derive(Clone)]
+struct ButtonProbe {
+    template: String,
+    seats: Vec<(String, RegionInfo)>,
+}
+
+/// frame-based UI matching for the offline-gradeable `button`/`to_act`/`finished` fields.
+struct UiConfig {
+    matcher: UiMatcher,
+    threshold: f64,
+    button_margin: f64,
+    to_act: Option<UiProbe>,
+    finished: Option<UiProbe>,
+    button: Option<ButtonProbe>,
+}
+
+impl UiConfig {
+    /// whether any UI key is configured (so a frame is worth capturing on the live path).
+    fn has_probe(&self) -> bool {
+        self.to_act.is_some() || self.finished.is_some() || self.button.is_some()
+    }
+}
+
+/// parse the optional `ui:` block of a desktop `transport`: a template dir, the NCC threshold /
+/// button margin, and the `to_act`/`finished`/`button` probes. No `ui:` ⇒ `None` (the keys are
+/// never emitted, so a non-poker spec is unchanged).
+fn parse_ui(tr: &serde_json::Map<String, Value>, name: &str) -> Result<Option<UiConfig>, String> {
+    let Some(ui) = tr.get("ui").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let dir = ui
+        .get("dir")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{name}: ui.dir missing"))?;
+    let matcher = UiMatcher::load(std::path::Path::new(dir)).map_err(|e| format!("{name}: {e}"))?;
+    let threshold = ui
+        .get("threshold")
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_UI_THRESHOLD);
+    let button_margin = ui
+        .get("button_margin")
+        .and_then(Value::as_f64)
+        .unwrap_or(DEFAULT_BUTTON_MARGIN);
+
+    let probe = |key: &str| -> Result<Option<UiProbe>, String> {
+        let Some(o) = ui.get(key).and_then(Value::as_object) else {
+            return Ok(None);
+        };
+        let template = o
+            .get("template")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{name}: ui.{key}.template missing"))?
+            .to_string();
+        let slot = o
+            .get("slot")
+            .and_then(rect_from_value)
+            .ok_or_else(|| format!("{name}: ui.{key}.slot must be [x, y, w, h]"))?;
+        Ok(Some(UiProbe { template, slot }))
+    };
+    let to_act = probe("to_act")?;
+    let finished = probe("finished")?;
+
+    let button = match ui.get("button").and_then(Value::as_object) {
+        None => None,
+        Some(o) => {
+            let template = o
+                .get("template")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{name}: ui.button.template missing"))?
+                .to_string();
+            let seats_obj = o
+                .get("seats")
+                .and_then(Value::as_object)
+                .ok_or_else(|| format!("{name}: ui.button.seats missing"))?;
+            let mut seats = Vec::new();
+            for (id, v) in seats_obj {
+                let slot = rect_from_value(v)
+                    .ok_or_else(|| format!("{name}: ui.button.seats.{id} must be [x, y, w, h]"))?;
+                seats.push((id.clone(), slot));
+            }
+            seats.sort_by(|a, b| a.0.cmp(&b.0));
+            Some(ButtonProbe { template, seats })
+        }
+    };
+
+    Ok(Some(UiConfig {
+        matcher,
+        threshold,
+        button_margin,
+        to_act,
+        finished,
+        button,
+    }))
+}
+
+/// crop a slot from the frame, or `None` when it falls outside the frame — never a wrong crop.
+fn crop_in_bounds(frame: &GrayImage, s: &RegionInfo) -> Option<GrayImage> {
+    if s.w == 0 || s.h == 0 || s.x + s.w > frame.width() || s.y + s.h > frame.height() {
+        return None;
+    }
+    Some(imageops::crop_imm(frame, s.x, s.y, s.w, s.h).to_image())
+}
+
+/// read a presence probe (`to_act`/`finished`): `Some(bool)` when the slot is in-frame and the
+/// template is loaded, else `None` (unknown — the caller emits null, never a fabricated `false`).
+fn read_presence(frame: &GrayImage, ui: &UiConfig, p: &UiProbe) -> Option<bool> {
+    let crop = crop_in_bounds(frame, &p.slot)?;
+    ui.matcher.matches(&p.template, &crop, ui.threshold)
+}
+
+/// read the button seat: the seat whose slot best matches the puck template, if it clears the
+/// threshold AND beats the runner-up by `button_margin`; else `None` (unknown / ambiguous puck).
+fn read_button_seat(frame: &GrayImage, ui: &UiConfig, bp: &ButtonProbe) -> Option<String> {
+    let mut scored: Vec<(&str, f64)> = Vec::new();
+    for (id, slot) in &bp.seats {
+        if let Some(crop) = crop_in_bounds(frame, slot) {
+            if let Some(s) = ui.matcher.score(&bp.template, &crop) {
+                scored.push((id.as_str(), s));
+            }
+        }
+    }
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let (id, best) = *scored.first()?;
+    if best < ui.threshold {
+        return None; // the puck is not clearly at any seat
+    }
+    if let Some((_, second)) = scored.get(1) {
+        if best - *second < ui.button_margin {
+            return None; // two seats are too close — ambiguous, don't guess
+        }
+    }
+    Some(id.to_string())
 }
 
 // ---- OPERATE: translate a move into GUI actions + verify-after-act (Phase 1b-ii) ----------
@@ -1746,6 +1926,7 @@ mod shape_tests {
             ],
             hole_slots: vec!["hole1".into(), "hole2".into()],
             board_slots: vec![],
+            ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(1, 1));
         // players assembled from (absent) numbers -> null stacks, never fabricated
@@ -1760,6 +1941,172 @@ mod shape_tests {
         assert_eq!(doc["hole"], json!([]));
         // board not configured -> key omitted
         assert!(doc.get("board").is_none());
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+    use image::Luma;
+    use std::collections::HashMap;
+
+    fn r(x: u32, y: u32, w: u32, h: u32) -> RegionInfo {
+        RegionInfo { x, y, w, h }
+    }
+
+    /// action-bar template: dark field, bright lower half.
+    fn bar() -> GrayImage {
+        let mut t = GrayImage::from_pixel(10, 10, Luma([20]));
+        for y in 5..10 {
+            for x in 0..10 {
+                t.put_pixel(x, y, Luma([235]));
+            }
+        }
+        t
+    }
+
+    /// finished-banner template: dark field, bright TOP half (distinct from the action bar).
+    fn banner() -> GrayImage {
+        let mut t = GrayImage::from_pixel(10, 10, Luma([20]));
+        for y in 0..5 {
+            for x in 0..10 {
+                t.put_pixel(x, y, Luma([235]));
+            }
+        }
+        t
+    }
+
+    /// dealer-puck template: dark field, bright centre block.
+    fn puck() -> GrayImage {
+        let mut t = GrayImage::from_pixel(10, 10, Luma([20]));
+        for y in 3..7 {
+            for x in 3..7 {
+                t.put_pixel(x, y, Luma([235]));
+            }
+        }
+        t
+    }
+
+    /// paint a 10x10 template into the frame at (ox, oy).
+    fn stamp(frame: &mut GrayImage, ox: u32, oy: u32, t: &GrayImage) {
+        for yy in 0..t.height() {
+            for xx in 0..t.width() {
+                frame.put_pixel(ox + xx, oy + yy, *t.get_pixel(xx, yy));
+            }
+        }
+    }
+
+    fn matcher() -> UiMatcher {
+        UiMatcher::from_templates(HashMap::from([
+            ("action_bar".to_string(), bar()),
+            ("finished".to_string(), banner()),
+            ("dealer".to_string(), puck()),
+        ]))
+    }
+
+    fn ui_reader(ui: UiConfig) -> StateReader {
+        StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![],
+            seats: vec![],
+            hole_slots: vec![],
+            board_slots: vec![],
+            ui: Some(ui),
+        }
+    }
+
+    /// the three slot probes with the spin seat ids; slots laid out non-overlapping on a 100x100
+    /// frame (to_act @10,10; finished @30,10; seats on the y=40 row).
+    fn ui_config() -> UiConfig {
+        UiConfig {
+            matcher: matcher(),
+            threshold: DEFAULT_UI_THRESHOLD,
+            button_margin: DEFAULT_BUTTON_MARGIN,
+            to_act: Some(UiProbe {
+                template: "action_bar".into(),
+                slot: r(10, 10, 10, 10),
+            }),
+            finished: Some(UiProbe {
+                template: "finished".into(),
+                slot: r(30, 10, 10, 10),
+            }),
+            button: Some(ButtonProbe {
+                template: "dealer".into(),
+                seats: vec![
+                    ("1".into(), r(10, 40, 10, 10)),
+                    ("2".into(), r(30, 40, 10, 10)),
+                    ("3".into(), r(50, 40, 10, 10)),
+                ],
+            }),
+        }
+    }
+
+    #[test]
+    fn read_from_emits_button_to_act_finished() {
+        // the action bar is shown (to_act=true), the finished banner is NOT (finished=false,
+        // the slot is featureless felt), and the dealer puck sits at seat 2 (button="2").
+        let mut frame = GrayImage::from_pixel(100, 100, Luma([20]));
+        stamp(&mut frame, 10, 10, &bar()); // action bar present at the to_act slot
+        stamp(&mut frame, 30, 40, &puck()); // puck at seat 2 only
+        let doc = ui_reader(ui_config()).read_from(&frame);
+        assert_eq!(doc["to_act"], json!(true), "action bar present => to_act");
+        assert_eq!(
+            doc["finished"],
+            json!(false),
+            "no banner at the finished slot => finished:false (a real read, not null)"
+        );
+        assert_eq!(doc["button"], json!("2"), "puck at seat 2 => button 2");
+    }
+
+    #[test]
+    fn ambiguous_button_reads_null_not_a_guess() {
+        // the puck pattern appears at BOTH seat 1 and seat 2 — the reader must not guess a seat.
+        let mut frame = GrayImage::from_pixel(100, 100, Luma([20]));
+        stamp(&mut frame, 10, 40, &puck());
+        stamp(&mut frame, 30, 40, &puck());
+        let doc = ui_reader(ui_config()).read_from(&frame);
+        assert_eq!(
+            doc["button"],
+            Value::Null,
+            "two tied seats => null, never a guess"
+        );
+    }
+
+    #[test]
+    fn out_of_frame_slot_reads_null_not_false() {
+        // the to_act slot lies off the frame: we cannot see the action bar, so to_act is NULL
+        // (a safe reject), never a fabricated false.
+        let mut ui = ui_config();
+        ui.to_act = Some(UiProbe {
+            template: "action_bar".into(),
+            slot: r(95, 95, 20, 20), // 95+20 > 100 => out of bounds
+        });
+        let frame = GrayImage::from_pixel(100, 100, Luma([20]));
+        let doc = ui_reader(ui).read_from(&frame);
+        assert_eq!(doc["to_act"], Value::Null, "unseen slot => null, not false");
+    }
+
+    #[test]
+    fn no_ui_section_emits_no_keys() {
+        // a non-poker / card-only spec (ui: None) must be unchanged: the three keys are absent.
+        let reader = StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![],
+            seats: vec![],
+            hole_slots: vec![],
+            board_slots: vec![],
+            ui: None,
+        };
+        let doc = reader.read_from(&GrayImage::new(4, 4));
+        assert!(doc.get("to_act").is_none());
+        assert!(doc.get("finished").is_none());
+        assert!(doc.get("button").is_none());
     }
 }
 
@@ -2117,6 +2464,7 @@ mod operate_tests {
             }],
             hole_slots: vec![],
             board_slots: vec![],
+            ui: None,
         }
     }
 

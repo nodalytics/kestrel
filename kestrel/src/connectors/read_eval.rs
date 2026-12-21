@@ -277,6 +277,44 @@ mod tests {
     }
 
     #[test]
+    fn button_to_act_finished_grade_under_zero_wrong() {
+        // the M1 follow-up fields: `button` (a seat string) and `to_act`/`finished` (booleans) are
+        // graded by the SAME zero-wrong contract — a present mismatch is WRONG (gate fails), a
+        // null read is a safe REJECT.
+        let fields = json!({
+            "button": "/button",
+            "to_act": "/to_act",
+            "finished": "/finished",
+        });
+        let label = json!({"fields": {"button": "2", "to_act": true, "finished": false}});
+
+        // all correct (incl. a correctly-read `false`) => OK, nothing wrong or rejected.
+        let right = json!({"button": "2", "to_act": true, "finished": false});
+        let rep = grade_frame(&right, &fields, &label).unwrap();
+        assert_eq!(rep.ok, 3);
+        assert!(rep.wrong.is_empty() && rep.rejected.is_empty());
+
+        // a WRONG button seat (non-null, != label) is the cardinal sin => gate fails.
+        let wrong_seat = json!({"button": "3", "to_act": true, "finished": false});
+        let rep = grade_frame(&wrong_seat, &fields, &label).unwrap();
+        assert_eq!(rep.wrong.len(), 1);
+        assert_eq!(rep.wrong[0].field, "button");
+
+        // to_act read `false` when the label is `true` is a WRONG read (acting-out-of-turn risk),
+        // never a reject — a present boolean mismatch must fail the gate.
+        let wrong_turn = json!({"button": "2", "to_act": false, "finished": false});
+        let rep = grade_frame(&wrong_turn, &fields, &label).unwrap();
+        assert_eq!(rep.wrong.len(), 1);
+        assert_eq!(rep.wrong[0].field, "to_act");
+
+        // null reads (slot unseen / puck not found) are safe REJECTs, never wrong.
+        let unseen = json!({"button": null, "to_act": null, "finished": null});
+        let rep = grade_frame(&unseen, &fields, &label).unwrap();
+        assert!(rep.wrong.is_empty());
+        assert_eq!(rep.rejected.len(), 3);
+    }
+
+    #[test]
     fn label_template_has_entry_per_field() {
         let doc = json!({"a": 5, "hole": ["4h", "Ad"]});
         let fields = json!({"a": "/a", "hole": "/hole", "missing": "/nope"});
