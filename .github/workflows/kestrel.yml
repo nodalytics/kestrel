@@ -19,9 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # TEMP(windows-only): linux + macos disabled to speed up the Windows CI fix loop — revert before merge
-          # - {os: ubuntu-22.04, name: linux-x86_64}  # the older glibc, so the binaries run on more systems
-          # - {os: macos-15, name: macos-arm64}  # macos-14 maps to a runner size this org does not have
+          - {os: ubuntu-22.04, name: linux-x86_64}  # the older glibc, so the binaries run on more systems
+          - {os: macos-15, name: macos-arm64}  # macos-14 maps to a runner size this org does not have
           - {os: windows-latest, name: windows-x86_64}
     runs-on: ${{ matrix.os }}
     defaults:
@@ -94,7 +93,6 @@ jobs:
   # the tests under AddressSanitizer: the unsafe code (the OS calls behind the network address list and the Windows
   # access list, and the bundled SQLite's boundary) is where Rust's guarantees stop. Nightly, as -Zsanitizer needs it
   sanitizers:
-    if: false  # TEMP(windows-only): linux sanitizers disabled to speed up the Windows CI fix loop — revert before merge
     runs-on: ubuntu-22.04
     timeout-minutes: 120
     env:
