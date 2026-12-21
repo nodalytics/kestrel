@@ -37,6 +37,9 @@ ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-pro
 yaml-rust2 = { version = "0.13.2", default-features = false }
 # Desktop scraping: screen capture, template matching, mouse and keyboard control
 rustautogui = "2.5.0"
+# VNC/RFB transport: capture the framebuffer and inject input from OUTSIDE the guest (over the
+# network), so ScreenShield cannot see the automation. Sync client, matches the ureq/sync style.
+vnc = "0.4"
 # Pure-Rust image ops for card/number recognition (decode, resize, crop) and the glyph
 # pipeline (Otsu, gaussian, connected components) — no OpenCV, no OCR
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
