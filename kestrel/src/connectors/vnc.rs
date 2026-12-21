@@ -20,15 +20,23 @@
 //!   host: 172.17.0.5
 //!   port: 5900
 //!   password: "..."   # optional; omit for a no-auth QEMU VNC
+//!   insecure: false   # RFB is cleartext — a non-local host is refused unless this is true
 //!   # ... the rest of the desktop spec (cards/numbers/regions/seats/...) is identical
 //! ```
 //!
 //! Uses the sync `vnc` crate (v0.4), proven in the kestrel#61 PoC against the ACR VM's QEMU VNC.
+//!
+//! SECURITY (acknowledged): RFB here is cleartext — the framebuffer (which shows the table and
+//! account) and the injected input travel unencrypted, and the DES VNC password is weak. This is
+//! for a TRUSTED-LOCAL link only (the hypervisor's VNC on a lab host / private bridge), never the
+//! open internet; tunnel it (SSH/WireGuard) if it must leave the host. It is behind the optional
+//! `vnc` cargo feature (`--no-default-features` drops the dependency and the `type: vnc` transport).
 
+use std::collections::HashMap;
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use image::{DynamicImage, GrayImage, RgbImage};
+use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use vnc::client::{AuthChoice, AuthMethod, Event};
 use vnc::{Client, Encoding, PixelFormat, Rect};
 
@@ -36,6 +44,13 @@ use super::desktop::{GuiBackend, MatchMode, MouseButton, ScrollDir};
 
 /// how long to wait for one full framebuffer before giving up (a read must never hang forever).
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+/// how long an INCREMENTAL update may find nothing changed before we return the (still-current)
+/// last frame, so a static screen never blocks the poller for the full CAPTURE_TIMEOUT.
+const INCREMENTAL_IDLE: Duration = Duration::from_millis(400);
+
+/// a prepared template for on-frame matching: the grayscale glyph and an optional search region
+/// `[x, y, w, h]` that restricts where it is matched.
+type PreparedTemplate = (GrayImage, Option<(u32, u32, u32, u32)>);
 /// pause between typed keystrokes. The guest silently drops keys on fast bursts over a remote
 /// session (documented ACR-VM behaviour), so typing is deliberately not a tight loop. Live use
 /// may need this slower still (~110 ms/char) — a calibration item, not a correctness one.
@@ -52,6 +67,10 @@ pub struct VncBackend {
     capture_dir: tempfile::TempDir,
     /// last pointer position, so a scroll (a wheel-button click) lands where the pointer is.
     last_pos: (u16, u16),
+    /// the persisted framebuffer, reused across incremental updates (None until the first full one).
+    frame: Option<RgbImage>,
+    /// prepared templates for on-frame matching, keyed by alias.
+    templates: HashMap<String, PreparedTemplate>,
 }
 
 impl VncBackend {
@@ -117,13 +136,24 @@ impl VncBackend {
             format,
             capture_dir,
             last_pos: (width / 2, height / 2),
+            frame: None,
+            templates: HashMap::new(),
         })
     }
 
-    /// Request one full framebuffer and assemble it into an RGB image. Blocks (with a deadline)
-    /// until every pixel of the frame has arrived.
-    fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+    /// Bring the persisted framebuffer up to date. The FIRST call requests a full (non-incremental)
+    /// update and fills the whole frame; later calls request an INCREMENTAL update and apply only
+    /// the changed rectangles onto the kept frame — far less data on a mostly-static poker table.
+    /// Blocks (bounded) until the update's `EndOfFrame`; an incremental update that finds nothing
+    /// changed returns the current frame after a short idle so the poller never stalls.
+    fn refresh(&mut self) -> Result<(), String> {
         let (w, h) = (self.width, self.height);
+        let bpp = (self.format.bits_per_pixel / 8) as usize;
+        let incremental = self.frame.is_some();
+        let mut img = self
+            .frame
+            .take()
+            .unwrap_or_else(|| RgbImage::new(w as u32, h as u32));
         self.client
             .request_update(
                 Rect {
@@ -132,15 +162,14 @@ impl VncBackend {
                     width: w,
                     height: h,
                 },
-                false, // full (non-incremental) update
+                incremental,
             )
             .map_err(|e| format!("vnc: request_update failed: {e:?}"))?;
 
-        let bpp = (self.format.bits_per_pixel / 8) as usize;
-        let mut img = RgbImage::new(w as u32, h as u32);
         let total = w as usize * h as usize;
         let mut got = 0usize;
-        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let idle_deadline = Instant::now() + INCREMENTAL_IDLE;
+        let hard_deadline = Instant::now() + CAPTURE_TIMEOUT;
 
         loop {
             let mut progressed = false;
@@ -152,13 +181,17 @@ impl VncBackend {
                         progressed = true;
                     }
                     Event::EndOfFrame => {
-                        if got >= total {
-                            return Ok(img);
+                        // a full update is complete only once every pixel has arrived; an
+                        // incremental update ends at EndOfFrame (only changed rects are sent).
+                        if incremental || got >= total {
+                            self.frame = Some(img);
+                            return Ok(());
                         }
                     }
                     Event::Resize(nw, nh) => {
                         // the framebuffer resized under us — the calibrated geometry no longer
-                        // applies, so fail rather than return a mis-sized frame.
+                        // applies, so fail (and drop the stale frame) rather than mis-read it.
+                        self.frame = None;
                         return Err(format!(
                             "vnc: framebuffer resized to {nw}x{nh} (expected {w}x{h})"
                         ));
@@ -169,10 +202,19 @@ impl VncBackend {
                     _ => {}
                 }
             }
-            if got >= total {
-                return Ok(img);
+            if !incremental && got >= total {
+                self.frame = Some(img);
+                return Ok(());
             }
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            // incremental + nothing changed yet: the kept frame is still current, so return it
+            // rather than block (RFB sends an incremental update only when something changes).
+            if incremental && got == 0 && now >= idle_deadline {
+                self.frame = Some(img);
+                return Ok(());
+            }
+            if now >= hard_deadline {
+                self.frame = Some(img); // keep what we have; a later call can complete it
                 return Err(format!(
                     "vnc: incomplete framebuffer ({got}/{total} px) before {CAPTURE_TIMEOUT:?} timeout"
                 ));
@@ -182,6 +224,14 @@ impl VncBackend {
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+    }
+
+    /// Refresh and return a copy of the current framebuffer as an RGB image.
+    fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+        self.refresh()?;
+        self.frame
+            .clone()
+            .ok_or_else(|| "vnc: no framebuffer available".to_string())
     }
 
     fn pointer(&mut self, mask: u8, x: u16, y: u16) -> Result<(), String> {
@@ -259,27 +309,81 @@ impl GuiBackend for VncBackend {
 
     fn prepare_template(
         &mut self,
-        _file: &str,
-        _region: Option<(u32, u32, u32, u32)>,
+        alias: &str,
+        file: &str,
+        region: Option<(u32, u32, u32, u32)>,
         _mode: MatchMode,
     ) -> Result<(), String> {
-        // Template matching in the rustautogui backend runs against the LIVE screen. The VNC
-        // backend has only the captured framebuffer; on-frame template matching is not wired yet,
-        // so a template-using spec is rejected rather than silently ignored.
-        Err(
-            "vnc: live-screen template matching is not supported yet (remove the transport's \
-             `templates`/`button_puck`, or use the rustautogui `desktop` backend)"
-                .into(),
-        )
+        // The VNC backend matches templates against the captured framebuffer (the rustautogui
+        // backend matches the live screen). `mode` is rustautogui-specific; VNC always uses
+        // normalized cross-correlation.
+        let img = image::open(file)
+            .map_err(|e| format!("vnc: cannot load template {alias} from {file}: {e}"))?
+            .to_luma8();
+        if img.width() == 0 || img.height() == 0 {
+            return Err(format!("vnc: template {alias} ({file}) is empty"));
+        }
+        self.templates.insert(alias.to_string(), (img, region));
+        Ok(())
     }
 
     fn find_template(
         &mut self,
-        _precision: f32,
-        _alias: &str,
+        precision: f32,
+        alias: &str,
     ) -> Result<Option<(u32, u32, f32)>, String> {
-        Err("vnc: live-screen template matching is not supported yet".into())
+        // clone the template + region out first, so the immutable borrow of `templates` is dropped
+        // before we take a fresh (mutable) capture.
+        let (template, region) = self
+            .templates
+            .get(alias)
+            .ok_or_else(|| format!("vnc: no prepared template {alias}"))?
+            .clone();
+        let frame = DynamicImage::ImageRgb8(self.capture_rgb()?).to_luma8();
+        Ok(match_on_frame(&frame, &template, region, precision))
     }
+}
+
+/// Match a prepared template against a captured frame, within an optional search region. Returns
+/// the CENTRE of the best match and its confidence (normalized cross-correlation, 0..=1) when the
+/// confidence meets `precision`, else `None`. The centre (not the top-left) is returned so a click
+/// lands on the template — matching the rustautogui backend's convention. Fails safe (returns
+/// `None`) for a template bigger than the search area or an out-of-bounds region, never a panic.
+fn match_on_frame(
+    frame: &GrayImage,
+    template: &GrayImage,
+    region: Option<(u32, u32, u32, u32)>,
+    precision: f32,
+) -> Option<(u32, u32, f32)> {
+    use imageproc::template_matching::{find_extremes, match_template, MatchTemplateMethod};
+    let (tw, th) = (template.width(), template.height());
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    // the search area: the whole frame, or the configured region clamped inside it.
+    let (ox, oy, sub) = match region {
+        Some((x, y, w, h)) => {
+            if w < tw || h < th || x + w > frame.width() || y + h > frame.height() {
+                return None;
+            }
+            (x, y, imageops::crop_imm(frame, x, y, w, h).to_image())
+        }
+        None => (0, 0, frame.clone()),
+    };
+    if sub.width() < tw || sub.height() < th {
+        return None;
+    }
+    let scores = match_template(
+        &sub,
+        template,
+        MatchTemplateMethod::CrossCorrelationNormalized,
+    );
+    let ex = find_extremes(&scores);
+    if !ex.max_value.is_finite() || ex.max_value < precision {
+        return None;
+    }
+    let (mx, my) = ex.max_value_location; // top-left of the best window, within the sub-image
+    Some((ox + mx + tw / 2, oy + my + th / 2, ex.max_value))
 }
 
 /// Copy one RFB `PutPixels` rectangle into the RGB image, converting each pixel from the
@@ -342,9 +446,8 @@ fn scale_component(comp: u32, max: u16) -> u8 {
     }
 }
 
-// X11 keysyms for special keys (for future field-clear/navigation; printable ASCII is its own
-// code point). See <X11/keysymdef.h>.
-#[allow(dead_code)]
+// X11 keysyms for the control keys (field clear / navigation). Printable ASCII is its own code
+// point. See <X11/keysymdef.h>.
 pub(crate) mod keysym {
     pub const BACKSPACE: u32 = 0xFF08;
     pub const TAB: u32 = 0xFF09;
@@ -353,13 +456,19 @@ pub(crate) mod keysym {
     pub const DELETE: u32 = 0xFFFF;
 }
 
-/// The X11 keysym for a character to type. Printable ASCII maps to its own code point (the RFB
-/// convention); newline/carriage-return and tab map to the named keys. Anything else returns
-/// `None` so the caller can refuse rather than silently drop it.
+/// The X11 keysym for a character to type. Printable ASCII (0x20..=0x7E, which covers every digit,
+/// letter and symbol a bet or text field needs, each already carrying its own shift) maps to its
+/// own code point, the RFB convention; the ASCII control characters we use for editing — newline/
+/// carriage-return, tab, backspace, escape and delete — map to their named keys. Anything else
+/// (non-ASCII, other control bytes) returns `None`, so the caller refuses the whole string rather
+/// than silently dropping a character and half-typing a field.
 fn char_keysym(c: char) -> Option<u32> {
     match c {
         '\n' | '\r' => Some(keysym::RETURN),
         '\t' => Some(keysym::TAB),
+        '\u{8}' => Some(keysym::BACKSPACE),
+        '\u{1b}' => Some(keysym::ESCAPE),
+        '\u{7f}' => Some(keysym::DELETE),
         ' '..='~' => Some(c as u32), // printable ASCII: keysym == code point
         _ => None,
     }
@@ -462,8 +571,39 @@ mod tests {
         assert_eq!(char_keysym('~'), Some(0x7E));
         assert_eq!(char_keysym('\n'), Some(keysym::RETURN));
         assert_eq!(char_keysym('\t'), Some(keysym::TAB));
+        // control keys for editing a field (clear before typing): backspace / escape / delete.
+        assert_eq!(char_keysym('\u{8}'), Some(keysym::BACKSPACE));
+        assert_eq!(char_keysym('\u{1b}'), Some(keysym::ESCAPE));
+        assert_eq!(char_keysym('\u{7f}'), Some(keysym::DELETE));
         // non-ASCII is refused, not silently dropped
         assert_eq!(char_keysym('é'), None);
         assert_eq!(char_keysym('€'), None);
+    }
+
+    #[test]
+    fn match_on_frame_finds_a_planted_template() {
+        // a 40x24 dark frame with a bright 8x8 block planted at (20, 12).
+        let (fw, fh) = (40u32, 24u32);
+        let mut frame = GrayImage::from_pixel(fw, fh, image::Luma([20u8]));
+        let mut template = GrayImage::from_pixel(8, 8, image::Luma([240u8]));
+        for ty in 0..8 {
+            for tx in 0..8 {
+                frame.put_pixel(20 + tx, 12 + ty, image::Luma([240u8]));
+                // give the template a little internal structure so NCC is well-defined.
+                if (tx + ty) % 2 == 0 {
+                    template.put_pixel(tx, ty, image::Luma([120u8]));
+                    frame.put_pixel(20 + tx, 12 + ty, image::Luma([120u8]));
+                }
+            }
+        }
+        // whole-frame search: centre of the planted block is (20+4, 12+4) = (24, 16).
+        let hit = match_on_frame(&frame, &template, None, 0.9).expect("template found");
+        assert_eq!((hit.0, hit.1), (24, 16));
+        assert!(hit.2 >= 0.9, "confidence {} too low", hit.2);
+
+        // a region that cannot contain the template fails safe (None), never a panic.
+        assert!(match_on_frame(&frame, &template, Some((0, 0, 4, 4)), 0.9).is_none());
+        // a region out of the frame bounds fails safe too.
+        assert!(match_on_frame(&frame, &template, Some((fw - 2, 0, 8, 8)), 0.9).is_none());
     }
 }

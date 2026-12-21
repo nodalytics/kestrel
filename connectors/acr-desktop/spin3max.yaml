@@ -1,4 +1,7 @@
-# ACR play-money SPIN 3-max — desktop reading spec (Phase 1b-ii, Milestone 1)
+# ACR play-money SPIN 3-max — desktop read + OPERATE spec (Phase 1b-ii, Milestone 1)
+#
+# READING is offline-gated (cards/numbers/players, below). OPERATE (the `control` section) is the
+# write half: the `act` op turns a move into clicks/typing and re-reads to confirm it landed.
 #
 # Recognition geometry CALIBRATED: rects ported from glance's live-validated acr-spinz-3max-vm
 # mapping (maximized 1280x800; cards read at conf 1.0, rank deck 13/13). Blinds/ante are the only
@@ -62,6 +65,24 @@ transport:
     - { id: "3", stack: p3_stack, bet: p3_bet }
   hole: [hole1, hole2]
   board: [board1, board2, board3, board4, board5]
+
+  # --- OPERATE (the write half): geometry-only click targets for the `act` op. Ported from
+  #     glance's proven maximized-1280x800 action geometry (glance [x0,y0,x1,y1] -> [x,y,w,h]); the
+  #     CENTRE of each rect is clicked. A raise = click bet_field -> type the size (every char
+  #     validated first, never half-typed) -> click raise. fold/check/call are a single click.
+  #     These targets are LIVE-SMOKE ONLY (dispatched against the live screen, not a saved frame, so
+  #     the offline read gate does not cover them); verified against the VM in Milestone 1's live
+  #     smoke. The `act` op re-reads after every move and confirms the table advanced — a move it
+  #     cannot confirm is an error, never a silent success (money-safety).
+  control:
+    hero: "1"          # hero seat id (matches fields.me below; also the verify-after-act subject)
+    verify_tol: 0.5    # chip tolerance when confirming a raise landed on the read bet
+    targets:
+      fold:      [718, 699, 187, 45]   # glance [718, 699, 905, 744]
+      check:     [910, 699, 178, 45]   # glance [910, 699, 1088, 744]
+      call:      [908, 699, 180, 45]   # glance [908, 699, 1088, 744]
+      raise:     [1096, 699, 180, 45]  # glance [1096, 699, 1276, 744]
+      bet_field: [1176, 666, 90, 28]   # glance [1176, 666, 1266, 694]
 
   # --- LIVE-SMOKE ONLY (templates are matched against the live screen, not saved frames, so the
   #     offline gate does not cover them; validated in Milestone 1's live smoke). These template

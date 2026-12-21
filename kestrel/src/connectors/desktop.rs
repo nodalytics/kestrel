@@ -17,6 +17,15 @@
 //!     hole_cards: [700, 800, 200, 100]
 //!   actions:
 //!     fold: {template: fold_button, button: left}
+//!   control:                       # geometry-only click targets for the `act` op (OPERATE)
+//!     hero: "1"                    # hero seat id (defaults to the first `seats` entry)
+//!     verify_tol: 0.5              # chip tolerance when confirming a raise landed
+//!     targets:
+//!       fold:      [718, 699, 187, 45]   # [x, y, w, h]; the CENTRE of each rect is clicked
+//!       check:     [910, 699, 178, 45]
+//!       call:      [908, 699, 180, 45]
+//!       raise:     [1096, 699, 180, 45]
+//!       bet_field: [1176, 666, 90, 28]
 //!   cards:
 //!     ranks_dir: "templates/ranks"   # 64x64 grayscale rank glyph templates
 //!     suits_dir: "templates/suits"   # 64x64 grayscale suit symbol templates
@@ -40,6 +49,11 @@
 //! - `{op: click, template: name}` — click the best match of a template
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
 //! - `{op: type, text: "..."}` — type text
+//! - `{op: act, move: fold|check|call|raise, size: N}` — OPERATE a poker move: translate the move
+//!   into clicks (and, for a raise, typing the size into the bet field) on the `control` targets,
+//!   then RE-READ and confirm the table advanced as intended. A move that cannot be positively
+//!   confirmed returns an error — never a silent success (money-safety: a bad/uncertain read is
+//!   null, never a guess).
 //! - `{op: capture, region: name}` — save a screenshot into the transport's private tempdir
 //!
 //! Observe mode (set when the transport is built with `observe = true`, e.g. `kestreld play …
@@ -54,7 +68,7 @@ use image::{imageops, GrayImage};
 use serde_json::{json, Value};
 
 use super::card_vision::{CardConfig, CardRecognizer};
-use super::connector::{CallError, ConnectorSpec, Transport, Vars};
+use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader};
 use super::json_util::{get_int, value_str};
 
@@ -67,7 +81,7 @@ struct TemplateInfo {
 }
 
 /// a named screen region
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RegionInfo {
     x: u32,
     y: u32,
@@ -84,6 +98,18 @@ struct LobbyRowCfg {
     field: Option<RegionInfo>,
 }
 
+/// geometry-only click targets for the OPERATE (`act`) op. Each is a screen rect `[x, y, w, h]`
+/// whose CENTRE the move clicks (ported from glance's proven maximised-1280×800 action geometry).
+/// A target that is not configured makes the move that needs it an error (never a wild click).
+#[derive(Clone, Debug, Default)]
+struct ControlTargets {
+    fold: Option<RegionInfo>,
+    check: Option<RegionInfo>,
+    call: Option<RegionInfo>,
+    raise: Option<RegionInfo>,
+    bet_field: Option<RegionInfo>,
+}
+
 /// a named action: click a template or type text
 #[derive(Clone)]
 enum ActionInfo {
@@ -96,7 +122,7 @@ enum ActionInfo {
     },
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MouseButton {
     Left,
     Right,
@@ -135,11 +161,12 @@ pub(crate) trait GuiBackend: Send {
     fn type_text(&mut self, text: &str) -> Result<(), String>;
     /// scroll `amount` notches in `dir`.
     fn scroll(&mut self, dir: ScrollDir, amount: u32) -> Result<(), String>;
-    /// prepare a stored template for later [`find_template`](GuiBackend::find_template). Backends
-    /// with no live-screen matcher (VNC) return an error so a template spec is rejected, not
-    /// silently ignored.
+    /// prepare a stored template (under `alias`) for later
+    /// [`find_template`](GuiBackend::find_template). The VNC backend keeps it in its own store and
+    /// matches it on the captured frame; the rustautogui backend hands it to the live-screen matcher.
     fn prepare_template(
         &mut self,
+        alias: &str,
         file: &str,
         region: Option<(u32, u32, u32, u32)>,
         mode: MatchMode,
@@ -232,10 +259,13 @@ impl GuiBackend for RustAutoGuiBackend {
 
     fn prepare_template(
         &mut self,
+        _alias: &str,
         file: &str,
         region: Option<(u32, u32, u32, u32)>,
         mode: MatchMode,
     ) -> Result<(), String> {
+        // rustautogui matches against the live screen; it keeps its own (single) prepared template,
+        // so the alias is unused here (find_stored_image_on_screen uses rustautogui's own alias).
         let mm = match mode {
             MatchMode::Segmented => rustautogui::MatchMode::Segmented,
             MatchMode::FFT => rustautogui::MatchMode::FFT,
@@ -258,6 +288,79 @@ impl GuiBackend for RustAutoGuiBackend {
     }
 }
 
+/// Build the VNC/RFB backend from a `type: vnc` transport block (behind the `vnc` cargo feature).
+#[cfg(feature = "vnc")]
+fn build_vnc_backend(
+    tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Box<dyn GuiBackend>, String> {
+    let host = tr
+        .get("host")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{name}: vnc transport needs a host"))?;
+    let port = tr
+        .get("port")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("{name}: vnc transport needs a port"))?;
+    if !(1..=65535).contains(&port) {
+        return Err(format!("{name}: vnc port {port} out of range"));
+    }
+    // RFB here is CLEARTEXT (framebuffer + input travel unencrypted). Refuse a non-local host by
+    // default — only a loopback / private-range link is safe — unless `insecure: true` opts in
+    // (e.g. behind an SSH/WireGuard tunnel). The lab's VNC is on 127.0.0.1 / a private 172.x bridge,
+    // so real use passes; a public host is rejected rather than silently sent in the clear.
+    let insecure = tr.get("insecure").and_then(Value::as_bool).unwrap_or(false);
+    if !insecure && !host_is_trusted_local(host) {
+        return Err(format!(
+            "{name}: refusing a cleartext VNC connection to non-local host {host:?} — the RFB link \
+             is unencrypted. Use a loopback/private-range host, tunnel it (SSH/WireGuard), or set \
+             `insecure: true` to override."
+        ));
+    }
+    let password = tr.get("password").and_then(Value::as_str);
+    Ok(Box::new(
+        super::vnc::VncBackend::connect(host, port as u16, password)
+            .map_err(|e| format!("{name}: {e}"))?,
+    ))
+}
+
+/// Whether a VNC host is a trusted-local address, safe for a cleartext RFB link: loopback, a
+/// private IPv4 range (10/8, 172.16/12, 192.168/16), IPv4 link-local (169.254/16), or the IPv6
+/// equivalents (::1, fc00::/7 unique-local, fe80::/10 link-local), plus the literal "localhost". A
+/// hostname we cannot classify as local is treated as NOT trusted (it needs `insecure: true`).
+#[cfg(feature = "vnc")]
+fn host_is_trusted_local(host: &str) -> bool {
+    use std::net::IpAddr;
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let h = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    match h.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        Ok(IpAddr::V6(v6)) => {
+            let s0 = v6.segments()[0];
+            v6.is_loopback() || (s0 & 0xfe00) == 0xfc00 || (s0 & 0xffc0) == 0xfe80
+        }
+        Err(_) => false,
+    }
+}
+
+/// Without the `vnc` feature, selecting `type: vnc` is a clear error (never a silent fall-back to
+/// the in-guest rustautogui backend, which ScreenShield can see).
+#[cfg(not(feature = "vnc"))]
+fn build_vnc_backend(
+    _tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Box<dyn GuiBackend>, String> {
+    Err(format!(
+        "{name}: the `vnc` transport needs the `vnc` cargo feature (it is on by default; this \
+         build was made with it off)"
+    ))
+}
+
 /// the desktop transport: screen capture, template matching, mouse and keyboard
 pub struct DesktopTransport {
     backend: Box<dyn GuiBackend>,
@@ -277,6 +380,12 @@ pub struct DesktopTransport {
     mode: RunMode,
     /// optional lobby rows (game label + number cells) read by the `list` op
     lobby_rows: Vec<LobbyRowCfg>,
+    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op
+    control: Option<ControlTargets>,
+    /// hero seat id, for the verify-after-act check (defaults to the first `seats` entry, else "1")
+    hero: String,
+    /// chip tolerance when confirming a raise landed (the read bet must be within this of the ask)
+    verify_tol: f64,
 }
 
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
@@ -372,27 +481,11 @@ impl DesktopTransport {
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
 
         // choose the backend: `type: vnc` captures/injects over RFB from outside the guest
-        // (ScreenShield-immune); anything else is the default in-guest rustautogui backend.
+        // (ScreenShield-immune, behind the optional `vnc` cargo feature); anything else is the
+        // default in-guest rustautogui backend.
         let mut backend: Box<dyn GuiBackend> =
             match tr.get("type").and_then(Value::as_str).unwrap_or("desktop") {
-                "vnc" => {
-                    let host = tr
-                        .get("host")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| format!("{}: vnc transport needs a host", spec.name))?;
-                    let port = tr
-                        .get("port")
-                        .and_then(Value::as_i64)
-                        .ok_or_else(|| format!("{}: vnc transport needs a port", spec.name))?;
-                    if !(1..=65535).contains(&port) {
-                        return Err(format!("{}: vnc port {port} out of range", spec.name));
-                    }
-                    let password = tr.get("password").and_then(Value::as_str);
-                    Box::new(
-                        super::vnc::VncBackend::connect(host, port as u16, password)
-                            .map_err(|e| format!("{}: {e}", spec.name))?,
-                    )
-                }
+                "vnc" => build_vnc_backend(tr, &spec.name)?,
                 _ => {
                     Box::new(RustAutoGuiBackend::new().map_err(|e| format!("{}: {e}", spec.name))?)
                 }
@@ -443,7 +536,7 @@ impl DesktopTransport {
                     alias,
                 };
                 backend
-                    .prepare_template(&file, info.region, info.match_mode)
+                    .prepare_template(&info.alias, &file, info.region, info.match_mode)
                     .map_err(|e| format!("{}: template {name}: {e}", spec.name))?;
                 templates.insert(name, info);
             }
@@ -566,6 +659,10 @@ impl DesktopTransport {
             .and_then(Value::as_i64)
             .unwrap_or(120);
 
+        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
+        // verify-after-act check) and the raise-confirm chip tolerance.
+        let (control, hero, verify_tol) = parse_control(tr, &spec.name)?;
+
         Ok(DesktopTransport {
             backend,
             templates,
@@ -576,6 +673,9 @@ impl DesktopTransport {
             button_max_dist,
             mode,
             lobby_rows,
+            control,
+            hero,
+            verify_tol,
         })
     }
 
@@ -716,10 +816,63 @@ impl DesktopTransport {
             .collect();
         Ok(json!({"rows": rows}))
     }
+
+    /// run a planned action sequence against the backend, in order (clicks and typing).
+    fn exec_actions(&mut self, actions: &[PlannedAction]) -> Result<(), String> {
+        for a in actions {
+            match a {
+                PlannedAction::Click { x, y, button } => self.backend.click_at(*x, *y, *button)?,
+                PlannedAction::Type { text } => self.backend.type_text(text)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// OPERATE a poker move (the `act` op). Reads the table, translates the move into clicks /
+    /// typing on the `control` targets, then RE-READS and confirms the table advanced as the move
+    /// intended. Money-safe: a size that cannot be typed cleanly, a move with no target, or an
+    /// after-read that cannot confirm the move landed is an ERROR — never a silent success. The
+    /// route carries `{move: fold|check|call|raise, size: N}`, rendered with `vars` first so a full
+    /// connector can template `move: "${action}"` / `size: "${num:amount}"`.
+    fn do_act(&mut self, route: &Value, vars: &Vars) -> Result<Value, String> {
+        let targets = self.control.clone().ok_or(
+            "this connector has no `control` section — it can read a table but not act on it",
+        )?;
+        let route = render(route, vars)?;
+        let mv = parse_move(&route)?;
+
+        // re-read the table now, so the move is planned and confirmed against a fresh frame.
+        let before = self.read_state()?;
+        can_act_now(&before)?;
+
+        // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
+        // a bad size fails the whole op rather than half-typing the bet field.
+        let bet_text = match mv {
+            Move::RaiseTo(size) => Some(format_bet_size(
+                size,
+                hero_num(&before, &self.hero, "stack"),
+            )?),
+            _ => None,
+        };
+        let actions = plan_actions(&mv, &targets, bet_text.as_deref())?;
+        let label = move_label(&mv, bet_text.as_deref());
+
+        // commit the clicks/typing, then confirm.
+        self.exec_actions(&actions)?;
+        let after = self.read_state()?;
+        match verify_advanced(&before, &after, &mv, &self.hero, self.verify_tol) {
+            VerifyOutcome::Advanced => {
+                Ok(json!({"ok": true, "verified": true, "move": label, "after": after}))
+            }
+            VerifyOutcome::NotAdvanced(why) => {
+                Err(format!("act `{label}` dispatched but NOT verified: {why}"))
+            }
+        }
+    }
 }
 
 impl Transport for DesktopTransport {
-    fn call(&mut self, route: &Value, _vars: &Vars) -> Result<Value, CallError> {
+    fn call(&mut self, route: &Value, vars: &Vars) -> Result<Value, CallError> {
         let op = value_str(route, "op", "state")?;
         // restricted modes never perform a disallowed op; report what it would have done instead.
         if !allowed(op_tier(&op), self.mode) {
@@ -727,6 +880,7 @@ impl Transport for DesktopTransport {
         }
         match op.as_str() {
             "state" => self.read_state().map_err(CallError::Other),
+            "act" => self.do_act(route, vars).map_err(CallError::Other),
             "find" => {
                 let template = route
                     .get("template")
@@ -1187,6 +1341,321 @@ fn button_seat(
     Some(id.clone())
 }
 
+// ---- OPERATE: translate a move into GUI actions + verify-after-act (Phase 1b-ii) ----------
+// The write half of the desktop connector. These pure, config-driven helpers turn a chosen poker
+// move into a click/type sequence over the `control` targets and, after dispatch, decide whether
+// a re-read confirms the table advanced. They touch no backend, so they are unit-tested directly.
+
+/// a poker move to OPERATE. `RaiseTo` carries the raise-to amount (the total to have in front).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Move {
+    Fold,
+    Check,
+    Call,
+    RaiseTo(f64),
+}
+
+/// one GUI step of a move: click a point, or type text.
+#[derive(Clone, Debug, PartialEq)]
+enum PlannedAction {
+    Click { x: u32, y: u32, button: MouseButton },
+    Type { text: String },
+}
+
+/// the outcome of the verify-after-act re-read.
+#[derive(Clone, Debug, PartialEq)]
+enum VerifyOutcome {
+    Advanced,
+    NotAdvanced(String),
+}
+
+/// parse the optional OPERATE config from a desktop `transport` object: the `control` click
+/// targets, the hero seat id (defaults to the first `seats` entry, else "1") and the raise-confirm
+/// chip tolerance (`verify_tol`, default 0.5). No `control` section ⇒ the connector can read but
+/// not act.
+fn parse_control(
+    tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<(Option<ControlTargets>, String, f64), String> {
+    let default_hero = tr
+        .get("seats")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|s| s.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("1")
+        .to_string();
+    let Some(ctl) = tr.get("control").and_then(Value::as_object) else {
+        return Ok((None, default_hero, 0.5));
+    };
+    let hero = ctl
+        .get("hero")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or(default_hero);
+    let verify_tol = ctl.get("verify_tol").and_then(Value::as_f64).unwrap_or(0.5);
+    let mut targets = ControlTargets::default();
+    if let Some(t) = ctl.get("targets").and_then(Value::as_object) {
+        let rect = |key: &str| -> Result<Option<RegionInfo>, String> {
+            match t.get(key) {
+                None => Ok(None),
+                Some(v) => rect_from_value(v)
+                    .ok_or_else(|| format!("{name}: control.targets.{key} must be [x, y, w, h]"))
+                    .map(Some),
+            }
+        };
+        targets.fold = rect("fold")?;
+        targets.check = rect("check")?;
+        targets.call = rect("call")?;
+        targets.raise = rect("raise")?;
+        targets.bet_field = rect("bet_field")?;
+    }
+    Ok((Some(targets), hero, verify_tol))
+}
+
+/// a `[x, y, w, h]` JSON array into a RegionInfo (None when it is not 4 ints).
+fn rect_from_value(v: &Value) -> Option<RegionInfo> {
+    let a = v.as_array()?;
+    if a.len() != 4 {
+        return None;
+    }
+    Some(RegionInfo {
+        x: get_int(&a[0]).ok()? as u32,
+        y: get_int(&a[1]).ok()? as u32,
+        w: get_int(&a[2]).ok()? as u32,
+        h: get_int(&a[3]).ok()? as u32,
+    })
+}
+
+/// parse a `{move, size}` route into a Move. A bet/raise/allin needs a numeric `size` (a number,
+/// or a numeric string from a rendered `${num:amount}`).
+fn parse_move(route: &Value) -> Result<Move, String> {
+    let word = route
+        .get("move")
+        .and_then(Value::as_str)
+        .ok_or("act route needs a `move` (fold|check|call|raise)")?;
+    match word {
+        "fold" => Ok(Move::Fold),
+        "check" => Ok(Move::Check),
+        "call" => Ok(Move::Call),
+        "bet" | "raise" | "raise_to" | "allin" => {
+            let size = route
+                .get("size")
+                .and_then(|v| {
+                    v.as_f64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                })
+                .ok_or_else(|| format!("move `{word}` needs a numeric `size`"))?;
+            Ok(Move::RaiseTo(size))
+        }
+        other => Err(format!("unknown move `{other}`")),
+    }
+}
+
+/// clamp a size DOWN to the hero stack when known (never wager more than held); else unchanged.
+fn clamp_to_stack(size: f64, hero_stack: Option<f64>) -> f64 {
+    match hero_stack {
+        Some(s) if s.is_finite() && s > 0.0 && size > s => s,
+        _ => size,
+    }
+}
+
+/// format a raise-to size for typing, money-safely: reject a non-finite size or one that rounds to
+/// zero, clamp DOWN to the hero stack (all-in) but never up, and return only digits and at most one
+/// dot so the bet field is never half-typed with a stray character.
+fn format_bet_size(size: f64, hero_stack: Option<f64>) -> Result<String, String> {
+    if !size.is_finite() {
+        return Err(format!("raise size {size} is not a finite number"));
+    }
+    let size = clamp_to_stack(size, hero_stack);
+    let cents = (size * 100.0).round();
+    if cents <= 0.0 {
+        return Err(format!("raise size {size} must be a positive amount"));
+    }
+    let mut s = format!("{:.2}", cents / 100.0);
+    while s.contains('.') && s.ends_with('0') {
+        s.pop();
+    }
+    if s.ends_with('.') {
+        s.pop();
+    }
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(format!(
+            "raise size {size} does not format to a typeable amount"
+        ));
+    }
+    Ok(s)
+}
+
+/// the centre point of a rect (the click target).
+fn center(r: &RegionInfo) -> (u32, u32) {
+    (r.x + r.w / 2, r.y + r.h / 2)
+}
+
+/// translate a move into the GUI action sequence over the control targets. fold/check/call are one
+/// click; a raise clicks the bet field, types the (already validated) size, then clicks raise. A
+/// move whose target is not configured is an error — never a wild click at (0,0).
+fn plan_actions(
+    mv: &Move,
+    targets: &ControlTargets,
+    bet_text: Option<&str>,
+) -> Result<Vec<PlannedAction>, String> {
+    let click = |r: &Option<RegionInfo>, which: &str| -> Result<PlannedAction, String> {
+        let r = r
+            .as_ref()
+            .ok_or_else(|| format!("control.targets.{which} is not configured"))?;
+        let (x, y) = center(r);
+        Ok(PlannedAction::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+        })
+    };
+    match mv {
+        Move::Fold => Ok(vec![click(&targets.fold, "fold")?]),
+        Move::Check => Ok(vec![click(&targets.check, "check")?]),
+        Move::Call => Ok(vec![click(&targets.call, "call")?]),
+        Move::RaiseTo(_) => {
+            let text = bet_text.ok_or("a raise needs a formatted bet size")?;
+            Ok(vec![
+                click(&targets.bet_field, "bet_field")?,
+                PlannedAction::Type {
+                    text: text.to_string(),
+                },
+                click(&targets.raise, "raise")?,
+            ])
+        }
+    }
+}
+
+/// a human / telemetry label for a move (e.g. "raise 60").
+fn move_label(mv: &Move, bet_text: Option<&str>) -> String {
+    match mv {
+        Move::Fold => "fold".into(),
+        Move::Check => "check".into(),
+        Move::Call => "call".into(),
+        Move::RaiseTo(_) => match bet_text {
+            Some(t) => format!("raise {t}"),
+            None => "raise".into(),
+        },
+    }
+}
+
+/// the hero's entry in the shaped `players` array, by seat id.
+fn hero_player<'a>(doc: &'a Value, hero: &str) -> Option<&'a Value> {
+    doc.get("players")?
+        .as_array()?
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(hero))
+}
+
+/// a numeric field of the hero's player entry (`stack`/`bet`), or None when missing/unreadable.
+fn hero_num(doc: &Value, hero: &str, key: &str) -> Option<f64> {
+    hero_player(doc, hero)?.get(key)?.as_f64()
+}
+
+/// the number of entries in an array field (`board`/`hole`).
+fn arr_len(doc: &Value, key: &str) -> usize {
+    doc.get(key).and_then(Value::as_array).map_or(0, Vec::len)
+}
+
+/// the live "it is hero's turn" signal, if the spec reads it (the action-bar template); None when
+/// the spec does not read it yet (templates not captured) — then the turn is simply unknown.
+fn to_act_flag(doc: &Value) -> Option<bool> {
+    doc.get("to_act").and_then(Value::as_bool)
+}
+
+/// the live "hand finished" signal, if the spec reads it.
+fn finished_flag(doc: &Value) -> Option<bool> {
+    doc.get("finished").and_then(Value::as_bool)
+}
+
+/// refuse to act when we can SEE it is not hero's turn. When the turn signal is absent (the spec
+/// does not read it yet) we cannot tell, so we proceed — the verify-after-act still gates success.
+fn can_act_now(before: &Value) -> Result<(), String> {
+    if to_act_flag(before) == Some(false) {
+        Err("not hero's turn (the action bar is not shown)".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Confirm, by comparing the table BEFORE and AFTER the move, that it advanced as intended. The
+/// money-safety contract: success requires a POSITIVE, move-consistent signal; an unreadable or
+/// unchanged after-state is NotAdvanced (a failure), never a guess.
+///
+/// - a finished hand is always "advanced".
+/// - raise: the hero's committed bet must read (reliably) at the raise-to amount (within `tol`),
+///   or at least have grown toward it — an unreadable bet is NotAdvanced.
+/// - call: the hero's bet grew, or the street advanced (a board card appeared), or the turn passed.
+/// - check: the turn passed or the street advanced.
+/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table.
+///
+/// The turn/finished signals come from UI templates the spin spec does not read yet (frame-blocked),
+/// so until those land, check/fold fall back to the board/hole signals and otherwise fail closed.
+fn verify_advanced(
+    before: &Value,
+    after: &Value,
+    mv: &Move,
+    hero: &str,
+    tol: f64,
+) -> VerifyOutcome {
+    use VerifyOutcome::{Advanced, NotAdvanced};
+    if finished_flag(after) == Some(true) {
+        return Advanced;
+    }
+    let turn_passed = to_act_flag(after) == Some(false);
+    let board_grew = arr_len(after, "board") > arr_len(before, "board");
+    match mv {
+        Move::RaiseTo(target) => match hero_num(after, hero, "bet") {
+            None => NotAdvanced(
+                "hero bet is unreadable after the raise — cannot confirm the chips moved".into(),
+            ),
+            Some(got) => {
+                let want = clamp_to_stack(*target, hero_num(before, hero, "stack"));
+                if (got - want).abs() <= tol
+                    || hero_num(before, hero, "bet").is_some_and(|b0| got > b0 + tol)
+                {
+                    Advanced
+                } else {
+                    NotAdvanced(format!("hero bet reads {got}, not the raise-to {want}"))
+                }
+            }
+        },
+        Move::Call => {
+            if turn_passed || board_grew {
+                return Advanced;
+            }
+            match (hero_num(before, hero, "bet"), hero_num(after, hero, "bet")) {
+                (Some(b0), Some(b1)) if b1 > b0 + tol => Advanced,
+                _ => NotAdvanced(
+                    "could not confirm the call committed chips or advanced the street".into(),
+                ),
+            }
+        }
+        Move::Check => {
+            if turn_passed || board_grew {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "could not confirm the check passed the action (needs the turn/board signal)"
+                        .into(),
+                )
+            }
+        }
+        Move::Fold => {
+            let hole_gone = arr_len(before, "hole") > 0 && arr_len(after, "hole") == 0;
+            if turn_passed || hole_gone {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "could not confirm the fold left the hand (needs the turn/hole signal)".into(),
+                )
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod shape_tests {
     use super::*;
@@ -1308,6 +1777,8 @@ mod observe_tests {
         // suppressed in restricted modes by default rather than silently executed.
         assert_eq!(op_tier("drag"), OpTier::Commit);
         assert_eq!(op_tier("buy_in"), OpTier::Commit);
+        // OPERATE: `act` is a commit, so observe/dry-run suppress it (never a live move).
+        assert_eq!(op_tier("act"), OpTier::Commit);
     }
 
     #[test]
@@ -1326,5 +1797,410 @@ mod observe_tests {
         assert!(!allowed(op_tier("click"), RunMode::DryRun)); // dry-run suppresses commits
         assert!(allowed(op_tier("click"), RunMode::Live));
         assert!(allowed(op_tier("list"), RunMode::DryRun));
+        // OPERATE: an `act` move runs only live; observe + dry-run suppress it.
+        assert!(!allowed(op_tier("act"), RunMode::Observe));
+        assert!(!allowed(op_tier("act"), RunMode::DryRun));
+        assert!(allowed(op_tier("act"), RunMode::Live));
+    }
+}
+
+#[cfg(test)]
+mod operate_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    // --- pure logic: move → GUI action sequence ---------------------------------------
+
+    fn targets() -> ControlTargets {
+        // the spin3max control geometry (glance [x0,y0,x1,y1] → [x,y,w,h]).
+        ControlTargets {
+            fold: Some(RegionInfo {
+                x: 718,
+                y: 699,
+                w: 187,
+                h: 45,
+            }),
+            check: Some(RegionInfo {
+                x: 910,
+                y: 699,
+                w: 178,
+                h: 45,
+            }),
+            call: Some(RegionInfo {
+                x: 908,
+                y: 699,
+                w: 180,
+                h: 45,
+            }),
+            raise: Some(RegionInfo {
+                x: 1096,
+                y: 699,
+                w: 180,
+                h: 45,
+            }),
+            bet_field: Some(RegionInfo {
+                x: 1176,
+                y: 666,
+                w: 90,
+                h: 28,
+            }),
+        }
+    }
+
+    #[test]
+    fn parse_move_reads_each_kind() {
+        assert_eq!(parse_move(&json!({"move": "fold"})).unwrap(), Move::Fold);
+        assert_eq!(parse_move(&json!({"move": "check"})).unwrap(), Move::Check);
+        assert_eq!(parse_move(&json!({"move": "call"})).unwrap(), Move::Call);
+        assert_eq!(
+            parse_move(&json!({"move": "raise", "size": 60})).unwrap(),
+            Move::RaiseTo(60.0)
+        );
+        // allin/bet map to a raise-to; a numeric string size (rendered ${num:}) is accepted.
+        assert_eq!(
+            parse_move(&json!({"move": "allin", "size": "40"})).unwrap(),
+            Move::RaiseTo(40.0)
+        );
+        // a raise with no size, and an unknown move, are errors.
+        assert!(parse_move(&json!({"move": "raise"})).is_err());
+        assert!(parse_move(&json!({"move": "wiggle"})).is_err());
+        assert!(parse_move(&json!({})).is_err());
+    }
+
+    #[test]
+    fn format_bet_size_is_money_safe() {
+        assert_eq!(format_bet_size(60.0, None).unwrap(), "60");
+        assert_eq!(format_bet_size(0.5, None).unwrap(), "0.5");
+        assert_eq!(format_bet_size(1.25, None).unwrap(), "1.25");
+        // clamp DOWN to the stack (all-in), never up.
+        assert_eq!(format_bet_size(100.0, Some(60.0)).unwrap(), "60");
+        // never clamp up: a size below the stack is unchanged.
+        assert_eq!(format_bet_size(20.0, Some(60.0)).unwrap(), "20");
+        // reject: NaN, infinity, zero, negative, and a sub-cent size that rounds to zero.
+        assert!(format_bet_size(f64::NAN, None).is_err());
+        assert!(format_bet_size(f64::INFINITY, None).is_err());
+        assert!(format_bet_size(0.0, None).is_err());
+        assert!(format_bet_size(-5.0, None).is_err());
+        assert!(format_bet_size(0.004, None).is_err());
+    }
+
+    #[test]
+    fn plan_actions_builds_the_right_sequence() {
+        // a single click at the CENTRE of each button.
+        assert_eq!(
+            plan_actions(&Move::Fold, &targets(), None).unwrap(),
+            vec![PlannedAction::Click {
+                x: 811,
+                y: 721,
+                button: MouseButton::Left
+            }]
+        );
+        assert_eq!(
+            plan_actions(&Move::Call, &targets(), None).unwrap(),
+            vec![PlannedAction::Click {
+                x: 998,
+                y: 721,
+                button: MouseButton::Left
+            }]
+        );
+        // a raise = click bet_field centre → type the size → click raise centre.
+        assert_eq!(
+            plan_actions(&Move::RaiseTo(60.0), &targets(), Some("60")).unwrap(),
+            vec![
+                PlannedAction::Click {
+                    x: 1221,
+                    y: 680,
+                    button: MouseButton::Left
+                },
+                PlannedAction::Type { text: "60".into() },
+                PlannedAction::Click {
+                    x: 1186,
+                    y: 721,
+                    button: MouseButton::Left
+                },
+            ]
+        );
+        // an unconfigured target is an error (no wild click).
+        let bare = ControlTargets::default();
+        assert!(plan_actions(&Move::Fold, &bare, None).is_err());
+        assert!(plan_actions(&Move::RaiseTo(60.0), &bare, Some("60")).is_err());
+    }
+
+    // --- verify-after-act -------------------------------------------------------------
+
+    fn na(o: &VerifyOutcome) -> bool {
+        matches!(o, VerifyOutcome::NotAdvanced(_))
+    }
+
+    #[test]
+    fn verify_raise_confirms_only_when_the_bet_lands() {
+        let before = json!({"players": [{"id": "1", "stack": 100.0, "bet": 0.0}]});
+        let landed = json!({"players": [{"id": "1", "stack": 40.0, "bet": 60.0}]});
+        assert_eq!(
+            verify_advanced(&before, &landed, &Move::RaiseTo(60.0), "1", 0.5),
+            VerifyOutcome::Advanced
+        );
+        // an UNREADABLE bet after the raise cannot confirm → failure, never a guess.
+        let unreadable = json!({"players": [{"id": "1", "stack": null, "bet": null}]});
+        assert!(na(&verify_advanced(
+            &before,
+            &unreadable,
+            &Move::RaiseTo(60.0),
+            "1",
+            0.5
+        )));
+        // the click did not land (bet unchanged, far from the ask) → failure.
+        assert!(na(&verify_advanced(
+            &before,
+            &before,
+            &Move::RaiseTo(60.0),
+            "1",
+            0.5
+        )));
+    }
+
+    #[test]
+    fn verify_call_check_fold_signals() {
+        let p0 = json!({"players": [{"id": "1", "stack": 100.0, "bet": 10.0}], "board": [], "hole": ["Ah", "Kd"]});
+        // call: hero bet grew.
+        let called = json!({"players": [{"id": "1", "stack": 50.0, "bet": 60.0}], "board": []});
+        assert_eq!(
+            verify_advanced(&p0, &called, &Move::Call, "1", 0.5),
+            VerifyOutcome::Advanced
+        );
+        // call: the street advanced (a board card appeared).
+        let street = json!({"players": [{"id": "1", "stack": 50.0, "bet": 0.0}], "board": ["2c", "7d", "9h"]});
+        assert_eq!(
+            verify_advanced(&p0, &street, &Move::Call, "1", 0.5),
+            VerifyOutcome::Advanced
+        );
+        // call: nothing changed → failure.
+        assert!(na(&verify_advanced(&p0, &p0, &Move::Call, "1", 0.5)));
+
+        // check: the turn passed (action-bar template, once captured).
+        let passed = json!({"to_act": false, "players": [{"id": "1", "stack": 100.0, "bet": 10.0}], "board": []});
+        assert_eq!(
+            verify_advanced(&p0, &passed, &Move::Check, "1", 0.5),
+            VerifyOutcome::Advanced
+        );
+        // check: no signal → failure (fail-closed until the turn template lands).
+        assert!(na(&verify_advanced(&p0, &p0, &Move::Check, "1", 0.5)));
+
+        // fold: the hero's hole cards left the table.
+        let folded =
+            json!({"players": [{"id": "1", "stack": 100.0, "bet": 10.0}], "board": [], "hole": []});
+        assert_eq!(
+            verify_advanced(&p0, &folded, &Move::Fold, "1", 0.5),
+            VerifyOutcome::Advanced
+        );
+        assert!(na(&verify_advanced(&p0, &p0, &Move::Fold, "1", 0.5)));
+
+        // a finished hand is always "advanced", for any move.
+        let done = json!({"finished": true});
+        assert_eq!(
+            verify_advanced(&p0, &done, &Move::Fold, "1", 0.5),
+            VerifyOutcome::Advanced
+        );
+    }
+
+    #[test]
+    fn can_act_now_refuses_only_a_visible_not_our_turn() {
+        assert!(can_act_now(&json!({"to_act": false})).is_err());
+        assert!(can_act_now(&json!({"to_act": true})).is_ok());
+        assert!(can_act_now(&json!({})).is_ok()); // unknown turn → proceed (verify still gates)
+    }
+
+    #[test]
+    fn parse_control_reads_targets_hero_and_tol() {
+        let tr = json!({
+            "seats": [{"id": "1"}, {"id": "2"}],
+            "control": {
+                "verify_tol": 1.0,
+                "targets": {"fold": [718, 699, 187, 45], "bet_field": [1176, 666, 90, 28]}
+            }
+        });
+        let (ctl, hero, tol) = parse_control(tr.as_object().unwrap(), "t").unwrap();
+        let ctl = ctl.unwrap();
+        assert_eq!(center(ctl.fold.as_ref().unwrap()), (811, 721));
+        assert!(ctl.check.is_none());
+        assert_eq!(hero, "1"); // default = first seat
+        assert_eq!(tol, 1.0);
+        // no control section ⇒ read-only (None), hero defaults to the first seat.
+        let (none, hero2, _) =
+            parse_control(json!({"seats": [{"id": "3"}]}).as_object().unwrap(), "t").unwrap();
+        assert!(none.is_none());
+        assert_eq!(hero2, "3");
+    }
+
+    #[cfg(feature = "vnc")]
+    #[test]
+    fn host_is_trusted_local_gates_cleartext_vnc() {
+        // loopback / private / link-local (incl. the lab's docker bridge) are safe for cleartext.
+        for h in [
+            "localhost",
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.19.0.3",
+            "192.168.1.5",
+            "169.254.0.1",
+            "::1",
+            "[::1]",
+            "fe80::1",
+            "fc00::1",
+        ] {
+            assert!(host_is_trusted_local(h), "{h} should be trusted-local");
+        }
+        // public / unclassifiable hosts are NOT trusted — they need `insecure: true`.
+        for h in ["8.8.8.8", "203.0.113.5", "vnc.example.com"] {
+            assert!(!host_is_trusted_local(h), "{h} must not be trusted-local");
+        }
+    }
+
+    // --- integration: the `act` op drives the backend AND fails closed when unverifiable ----
+
+    #[derive(Default)]
+    struct Record {
+        clicks: Vec<(u32, u32)>,
+        typed: Vec<String>,
+    }
+
+    struct RecordingBackend {
+        rec: Arc<Mutex<Record>>,
+    }
+
+    impl GuiBackend for RecordingBackend {
+        fn capture_gray(&mut self) -> Result<GrayImage, String> {
+            Ok(GrayImage::new(2, 2))
+        }
+        fn save_debug_capture(&mut self) -> Result<String, String> {
+            Ok("test".into())
+        }
+        fn click_at(&mut self, x: u32, y: u32, _b: MouseButton) -> Result<(), String> {
+            self.rec.lock().unwrap().clicks.push((x, y));
+            Ok(())
+        }
+        fn type_text(&mut self, text: &str) -> Result<(), String> {
+            self.rec.lock().unwrap().typed.push(text.to_string());
+            Ok(())
+        }
+        fn scroll(&mut self, _d: ScrollDir, _a: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn prepare_template(
+            &mut self,
+            _alias: &str,
+            _file: &str,
+            _region: Option<(u32, u32, u32, u32)>,
+            _mode: MatchMode,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        fn find_template(&mut self, _p: f32, _a: &str) -> Result<Option<(u32, u32, f32)>, String> {
+            Ok(None)
+        }
+    }
+
+    fn headless_reader() -> StateReader {
+        StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![],
+            seats: vec![SeatCfg {
+                id: "1".into(),
+                stack_slot: "p1_stack".into(),
+                bet_slot: Some("p1_bet".into()),
+            }],
+            hole_slots: vec![],
+            board_slots: vec![],
+        }
+    }
+
+    #[test]
+    fn act_raise_dispatches_the_sequence_then_fails_closed_when_unverifiable() {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        let mut t = DesktopTransport::for_test(
+            backend,
+            headless_reader(),
+            Some(targets()),
+            "1".into(),
+            0.5,
+        );
+
+        let r = t.call(
+            &json!({"op": "act", "move": "raise", "size": 60}),
+            &Vars::new(),
+        );
+
+        // the proven sequence reached the backend: click bet_field centre, type "60", click raise.
+        {
+            let g = rec.lock().unwrap();
+            assert_eq!(g.clicks, vec![(1221, 680), (1186, 721)]);
+            assert_eq!(g.typed, vec!["60".to_string()]);
+        }
+        // but the headless reader cannot read a bet, so the move is NOT verified → an error, not
+        // a false success (money-safety: a read that can't confirm is a failure).
+        assert!(r.is_err(), "unverifiable act must fail, got {r:?}");
+    }
+
+    #[test]
+    fn act_without_a_control_section_is_an_error() {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        let mut t = DesktopTransport::for_test(backend, headless_reader(), None, "1".into(), 0.5);
+        let r = t.call(&json!({"op": "act", "move": "fold"}), &Vars::new());
+        assert!(r.is_err());
+        // nothing was clicked — a read-only connector never operates.
+        assert!(rec.lock().unwrap().clicks.is_empty());
+    }
+
+    #[test]
+    fn act_is_suppressed_in_observe_mode() {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        let mut t = DesktopTransport::for_test(
+            backend,
+            headless_reader(),
+            Some(targets()),
+            "1".into(),
+            0.5,
+        );
+        t.mode = RunMode::Observe;
+        let r = t
+            .call(&json!({"op": "act", "move": "fold"}), &Vars::new())
+            .unwrap();
+        assert_eq!(r["simulated"], json!(true));
+        // observe mode never touches the backend.
+        assert!(rec.lock().unwrap().clicks.is_empty());
+    }
+}
+
+#[cfg(test)]
+impl DesktopTransport {
+    /// build a transport around a test backend + a headless reader, bypassing the live GUI, so the
+    /// `act` dispatch/verify path can be exercised off a VM.
+    fn for_test(
+        backend: Box<dyn GuiBackend>,
+        reader: StateReader,
+        control: Option<ControlTargets>,
+        hero: String,
+        verify_tol: f64,
+    ) -> DesktopTransport {
+        DesktopTransport {
+            backend,
+            templates: HashMap::new(),
+            actions: HashMap::new(),
+            reader,
+            button_puck: None,
+            seat_anchors: vec![],
+            button_max_dist: 120,
+            mode: RunMode::Live,
+            lobby_rows: vec![],
+            control,
+            hero,
+            verify_tol,
+        }
     }
 }
