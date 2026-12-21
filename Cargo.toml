@@ -9,3 +9,9 @@ resolver = "2"
 opt-level = 3
 lto = true
 codegen-units = 1
+
+[profile.dev]
+# faster dev/test builds: line tables are enough for backtraces and skip most debuginfo generation.
+# Release above is left untouched on purpose — its opt-level 3 / LTO / codegen-units 1 is a deliberate
+# solver-runtime choice, not to be traded for build speed.
+debug = "line-tables-only"

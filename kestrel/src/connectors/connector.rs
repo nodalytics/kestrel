@@ -485,6 +485,13 @@ impl HttpTransport {
         } else {
             0
         });
+        // ureq runs rustls with no built-in provider (see Cargo.toml), so install the ring crypto
+        // provider as this process's default once before the first TLS request. Idempotent: it
+        // returns Err if a default is already set, which we ignore. ring (deprecated alias, allowed
+        // as in gossip's net.rs): aws-lc-rs's post-quantum support needs cmake + nasm on Windows,
+        // which is exactly the C build this change drops.
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
             // no redirects: the connector's headers (an API key) would go wherever the platform pointed; a 3xx comes
