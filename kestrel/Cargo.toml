@@ -39,13 +39,21 @@ yaml-rust2 = { version = "0.13.2", default-features = false }
 rustautogui = "2.5.0"
 # VNC/RFB transport: capture the framebuffer and inject input from OUTSIDE the guest (over the
 # network), so ScreenShield cannot see the automation. Sync client, matches the ureq/sync style.
-vnc = "0.4"
+# Optional (behind the `vnc` feature, on by default): a build with `--no-default-features` drops
+# the dependency and the `type: vnc` transport, keeping the in-guest rustautogui backend.
+vnc = { version = "0.4", optional = true }
 # Pure-Rust image ops for card/number recognition (decode, resize, crop) and the glyph
 # pipeline (Otsu, gaussian, connected components) — no OpenCV, no OCR
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 imageproc = { version = "0.27.0", default-features = false }
 # private, owner-only temp dir for screen captures (avoids predictable /tmp paths)
 tempfile = "3"
+
+[features]
+# the VNC/RFB desktop backend is on by default; `--no-default-features` drops the `vnc` crate and
+# the `type: vnc` transport (the in-guest rustautogui backend is unaffected).
+default = ["vnc"]
+vnc = ["dep:vnc"]
 
 # Windows: the access token's file and folder get an owner-only access list (no mode bits there)
 [target.'cfg(windows)'.dependencies]

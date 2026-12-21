@@ -18,5 +18,6 @@ pub mod read_eval;
 pub mod server;
 pub mod session;
 pub mod store;
+#[cfg(feature = "vnc")]
 pub mod vnc;
 pub mod yaml;
