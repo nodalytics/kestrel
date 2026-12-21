@@ -5,7 +5,11 @@
 #   sh docker/deploy.sh [--local] [TAG]        TAG: main (default), a version (0.4.0) or sha-abc1234
 set -eu
 cd "$(dirname "$0")"
-export KESTREL_PACK="${KESTREL_PACK:-$HOME/research/blueprint/pack}"
+# the default heads-up pack (headsup-pack-run10) and earlier ones offered beside it (packs/run2: headsup-pack-run2)
+export KESTREL_PACK="${KESTREL_PACK:-$HOME/kestrel-packs/pack}"
+export KESTREL_PACKS="${KESTREL_PACKS:-$HOME/kestrel-packs/packs}"
+[ -f "$KESTREL_PACK/tree.tsv" ] || { echo "no heads-up pack at $KESTREL_PACK (gh release download headsup-pack-run10)" >&2; exit 1; }
+mkdir -p "$KESTREL_PACKS"
 if [ "${1:-}" = "--local" ]; then
   shift
   (cd .. && docker build -q -t kestrel:local .)
