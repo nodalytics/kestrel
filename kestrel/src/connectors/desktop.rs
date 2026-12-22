@@ -714,22 +714,35 @@ impl DesktopTransport {
         // the state doc stays M1-identical.
         let tracker = match tr.get("tracker") {
             None => None,
-            Some(t) => match t.get("chip_tol") {
-                None => Some(HandTracker::default()),
-                // validate the tolerance at LOAD: a non-finite or negative chip_tol would defeat the
-                // reconciliation comparisons (NaN compares false ⇒ nothing ever Fails) — reject it.
-                Some(v) => {
-                    let tol = v
-                        .as_f64()
-                        .filter(|x| x.is_finite() && *x >= 0.0)
-                        .ok_or_else(|| {
-                            format!(
-                                "transport.tracker.chip_tol must be a finite, non-negative number, got {v}"
-                            )
-                        })?;
-                    Some(HandTracker::with_chip_tol(tol))
-                }
-            },
+            Some(t) => {
+                let base = match t.get("chip_tol") {
+                    None => HandTracker::default(),
+                    // validate the tolerance at LOAD: a non-finite or negative chip_tol would defeat
+                    // the reconciliation comparisons (NaN compares false ⇒ nothing ever Fails) — reject.
+                    Some(v) => {
+                        let tol = v
+                            .as_f64()
+                            .filter(|x| x.is_finite() && *x >= 0.0)
+                            .ok_or_else(|| {
+                                format!(
+                                    "transport.tracker.chip_tol must be a finite, non-negative number, got {v}"
+                                )
+                            })?;
+                        HandTracker::with_chip_tol(tol)
+                    }
+                };
+                // optional: derive the blinds from the clean-start bet pattern when the client never
+                // displays them (e.g. ACR spins). Off by default — fail-closed to a blind read.
+                let derive = match t.get("derive_blinds_from_bets") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        format!(
+                            "transport.tracker.derive_blinds_from_bets must be a boolean, got {v}"
+                        )
+                    })?,
+                };
+                Some(base.derive_blinds_from_bets(derive))
+            }
         };
 
         Ok(DesktopTransport {
