@@ -70,7 +70,7 @@ use serde_json::{json, Value};
 use super::card_vision::{CardConfig, CardRecognizer};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader};
-use super::hand_tracker::{FrameState, HandTracker, SeatFrame, SynthAction};
+use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
 use super::ui_vision::UiMatcher;
 
@@ -882,14 +882,23 @@ impl DesktopTransport {
 
         // re-read the table now, so the move is planned and confirmed against a fresh frame.
         let before = self.read_state()?;
-        // fail-closed (security review #2): with the action-log synthesizer active, a null `hand`
-        // means this frame did not reconcile with the felt (or no clean hand is tracked). Acting on
-        // it would act on a stale/contradicted log, so refuse BEFORE planning any GUI action.
-        if self.tracker.is_some() && before.get("hand").is_none_or(Value::is_null) {
-            return Err(
-                "refusing to act: the synthesized hand did not reconcile this frame (hand is null)"
-                    .into(),
-            );
+        // fail-closed (security review #2/#3): with the action-log synthesizer active, act ONLY on a
+        // POSITIVELY reconciled frame of a hand in play (NewHand/Reconciled) — never on an
+        // Inconclusive (felt reads incomplete), Failed (contradicted the felt) or NoHand frame, and
+        // never merely because the emitted hand id is non-null. Refuse BEFORE planning any GUI action.
+        //
+        // NOT covered here (documented live-loop prerequisite — see the PR body): binding the action
+        // to the hand id + action count the DECISION was made on, so a hand that ADVANCED between
+        // the decision and the click is refused. That TOCTOU binding needs the SESSION to pass the
+        // decided values through the act route; the session side is not built in this read-only
+        // milestone, so the act path is NOT "live-ready" until it lands.
+        if let Some(tracker) = self.tracker.as_ref() {
+            let outcome = tracker.last_outcome();
+            if !act_outcome_ok(outcome) {
+                return Err(format!(
+                    "refusing to act: this frame is not a positively reconciled hand in play ({outcome:?})"
+                ));
+            }
         }
         can_act_now(&before)?;
 
@@ -1547,13 +1556,16 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
     let fs = FrameState::parse(doc);
-    if tracker.observe(&fs) {
-        doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
-        doc["actions"] = actions_to_json(tracker.actions());
-    } else {
+    if tracker.observe(&fs) == FrameOutcome::Failed {
         // reconciliation failed: withhold the decision inputs (session.rs idles on a null hand).
         doc["hand"] = Value::Null;
         doc["actions"] = json!([]);
+    } else {
+        // NewHand / Reconciled / Inconclusive / NoHand: surface the best-effort log (design A4 — a
+        // non-contradicted hand is read-surfaced even when the gate could not verify it; the ACT
+        // path separately requires a positively reconciled frame via the tracker's last_outcome).
+        doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
+        doc["actions"] = actions_to_json(tracker.actions());
     }
     if let Some(arr) = doc.get_mut("players").and_then(Value::as_array_mut) {
         for entry in arr.iter_mut() {
@@ -1932,6 +1944,13 @@ fn raise_ceiling(doc: &Value, hero: &str) -> Option<f64> {
     Some(hero_num(doc, hero, "stack")? + hero_num(doc, hero, "bet")?)
 }
 
+/// Whether the act path may proceed on a frame with this tracker verdict (security review): only a
+/// POSITIVELY reconciled hand in play, or a cleanly-started deal — never an inconclusive, failed, or
+/// no-hand frame, and never inferred merely from a non-null hand id.
+fn act_outcome_ok(o: FrameOutcome) -> bool {
+    matches!(o, FrameOutcome::Reconciled | FrameOutcome::NewHand)
+}
+
 /// format a raise-TO size for typing, money-safely. `current_bet` = chips the hero already has in
 /// front this street; `stack_behind` = the live stack still behind. A raise-TO is a street TOTAL,
 /// capped at the all-in ceiling (`current_bet + stack_behind`) and clamped DOWN to it (never up).
@@ -2105,22 +2124,24 @@ fn verify_advanced(
                 "hero bet is unreadable after the raise — cannot confirm the chips moved".into(),
             ),
             Some(got) => {
-                // the same all-in ceiling the plan used: a raise-TO clamps to stack+bet, not stack.
+                // ONE invariant closes the "did the raise land?" class (security review): a raise
+                // verifies IFF the hero's bet both (a) ROSE above the prior bet at CENT granularity
+                // — not the OCR match tolerance, so a true but tiny increase is not masked — AND
+                // (b) MATCHES the clamped/rounded amount actually typed, within `tol`. Any other
+                // observed bet (unchanged, or increased-but-wrong) is NotAdvanced, never a guess.
                 let want = match raise_ceiling(before, hero) {
                     Some(c) if *target > c => c,
                     _ => *target,
                 };
                 let b0 = hero_num(before, hero, "bet").unwrap_or(0.0);
-                // a successful raise STRICTLY increases the hero's bet (an unchanged — or
-                // unreadable-before — bet never verifies) AND does not exceed the all-in ceiling.
-                if got > b0 + tol && got <= want + tol {
+                let rose = (got * 100.0).round() > (b0 * 100.0).round();
+                let matches_typed = (got - want).abs() <= tol;
+                if rose && matches_typed {
                     Advanced
-                } else if got <= b0 + tol {
-                    NotAdvanced(format!(
-                        "hero bet {got} did not rise above the prior bet {b0} — the raise did not land"
-                    ))
                 } else {
-                    NotAdvanced(format!("hero bet reads {got}, above the raise-to ceiling {want}"))
+                    NotAdvanced(format!(
+                        "raise not confirmed: hero bet {got} (prior {b0}, raise-to {want}) did not both rise and match the typed amount"
+                    ))
                 }
             }
         },
@@ -2714,6 +2735,16 @@ mod operate_tests {
             "1",
             0.5
         )));
+        // an INCREASED but WRONG amount (bet rose to 40, but the raise-to was 60) must NOT verify —
+        // a rise alone is not enough; it must match the typed amount within tol (security review).
+        let wrong = json!({"players": [{"id": "1", "stack": 60.0, "bet": 40.0}]});
+        assert!(na(&verify_advanced(
+            &before,
+            &wrong,
+            &Move::RaiseTo(60.0),
+            "1",
+            0.5
+        )));
     }
 
     #[test]
@@ -2959,6 +2990,17 @@ mod operate_tests {
         assert!(rec.lock().unwrap().clicks.is_empty());
     }
 
+    /// The act path proceeds ONLY on a positively reconciled hand in play (NewHand/Reconciled) —
+    /// never on an inconclusive/failed/no-hand frame (security review #2/#3).
+    #[test]
+    fn act_outcome_policy_is_positive_reconciliation_only() {
+        assert!(act_outcome_ok(FrameOutcome::Reconciled));
+        assert!(act_outcome_ok(FrameOutcome::NewHand));
+        assert!(!act_outcome_ok(FrameOutcome::Inconclusive));
+        assert!(!act_outcome_ok(FrameOutcome::Failed));
+        assert!(!act_outcome_ok(FrameOutcome::NoHand));
+    }
+
     // ---- M2 action-log synthesis wiring (state op) ----
 
     /// one shaped preflop doc in exactly the shape `read_from` produces (players + hole + board +
@@ -2972,7 +3014,11 @@ mod operate_tests {
             ],
             "hole": ["Ah", "Kd"],
             "board": [],
-            "numbers": {"pot": {"value": pot, "text": "", "reliable": true}},
+            "numbers": {
+                "pot": {"value": pot, "text": "", "reliable": true},
+                "sb": {"value": 5.0, "text": "", "reliable": true},
+                "bb": {"value": 10.0, "text": "", "reliable": true},
+            },
             "button": "1",
         })
     }

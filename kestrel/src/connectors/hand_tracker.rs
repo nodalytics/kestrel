@@ -53,6 +53,39 @@ pub struct SynthAction {
     pub left: Option<f64>,
 }
 
+/// The tracker's explicit verdict on a single observed frame — what the connector may safely do
+/// with it. The STATE op surfaces a hand for every outcome EXCEPT `Failed`; the ACT path proceeds
+/// only on `NewHand`/`Reconciled` (a positively-reconciled hand in play), never on `Inconclusive`
+/// (felt reads incomplete — safe to read, not to act on), `Failed` (contradicts the felt), or
+/// `NoHand`. This makes "ok to act" an EXPLICIT positive verdict, not merely a non-null hand id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameOutcome {
+    /// no clean-started hand is tracked (nothing to surface or act on).
+    NoHand,
+    /// a clean-start deal began this frame, positively reconciled against the posted blinds.
+    NewHand,
+    /// an in-play hand whose synthesized log agrees with the felt (a COMPLETE chip check passed).
+    Reconciled,
+    /// an in-play hand the gate could not verify (felt reads incomplete) — surfaced as state, but
+    /// NOT safe to act on (design A4: never reject state for missing data, never act on an
+    /// unverified frame).
+    Inconclusive,
+    /// an in-play hand whose log contradicted the felt — this frame's advance was rolled back and
+    /// is never surfaced.
+    Failed,
+}
+
+/// Three-state result of the chip-conservation gate on an in-play frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReconcileState {
+    /// a COMPLETE invariant (a both-sides-read seat, or the full pot check) passed within tolerance.
+    Pass,
+    /// no complete invariant could be checked (the felt reads were incomplete).
+    Inconclusive,
+    /// a complete invariant was out of tolerance — the log contradicts the felt.
+    Fail,
+}
+
 /// One seat as read on a single frame. `stack`/`bet` are `None` when unread; `in_hand` is
 /// `None` when the fold signal was ambiguous (design §7).
 #[derive(Clone, Debug, PartialEq)]
@@ -111,6 +144,9 @@ pub struct HandTracker {
     seat_order: Vec<String>,
     /// chip tolerance for the reconciliation gate (config; preserved across `reset`).
     chip_tol: f64,
+    /// the verdict on the most recently observed frame (for the act path's positive-reconciliation
+    /// gate; see `FrameOutcome`).
+    last_outcome: FrameOutcome,
 }
 
 impl Default for HandTracker {
@@ -129,6 +165,7 @@ impl Default for HandTracker {
             button: None,
             seat_order: Vec::new(),
             chip_tol: DEFAULT_CHIP_TOL,
+            last_outcome: FrameOutcome::NoHand,
         }
     }
 }
@@ -142,20 +179,40 @@ impl HandTracker {
         }
     }
 
-    /// Consume one frame, updating the current hand (and starting a new one on a fresh deal).
+    /// Consume one frame, updating the current hand (and starting a new one on a fresh deal), and
+    /// return an explicit `FrameOutcome` verdict (what the connector may safely do with this frame):
     ///
-    /// Returns whether this frame's state is **trustworthy to surface** to the session: `true` for a
-    /// fresh deal or a frame whose synthesized log reconciles with the felt; `false` when the
-    /// reconciliation gate failed and this frame's advancement was rolled back. On `false` the caller
-    /// must WITHHOLD the decision inputs (emit a null hand) so play idles rather than acting on a log
-    /// that contradicts the chips on the table (design §8.6, fail-closed).
-    pub fn observe(&mut self, frame: &FrameState) -> bool {
+    /// - `NewHand` — a clean-start deal that also reconciled with the posted blinds began.
+    /// - `Reconciled` — an in-play hand whose synthesized log passed a COMPLETE chip-conservation
+    ///   check against the felt.
+    /// - `Inconclusive` — an in-play hand the gate could not verify (felt reads incomplete); the log
+    ///   is surfaced (design A4) but is NOT a safe basis to act on.
+    /// - `Failed` — an in-play hand whose log contradicted the felt; this frame's advance is rolled
+    ///   back and must be WITHHELD (the caller emits a null hand so play idles — design §8.6).
+    /// - `NoHand` — no clean-started hand is tracked.
+    ///
+    /// The last verdict is also stored (see [`HandTracker::last_outcome`]) for the act path's
+    /// positive-reconciliation gate.
+    pub fn observe(&mut self, frame: &FrameState) -> FrameOutcome {
+        let outcome = self.observe_inner(frame);
+        self.last_outcome = outcome;
+        outcome
+    }
+
+    fn observe_inner(&mut self, frame: &FrameState) -> FrameOutcome {
         if self.is_new_hand(frame) {
+            // A deal must also reconcile with the posted blinds: the forced-pot guard is applied to
+            // EVERY new-hand signal (hole-change and board-reset alike), not just the board-reset
+            // path. A frame whose pot contradicts the blinds/bets it would capture is a misread or a
+            // mid-hand join masquerading as a deal — start no hand rather than invent a history.
+            if !self.clean_start_reconciles(frame) {
+                return FrameOutcome::NoHand;
+            }
             self.begin_hand(frame);
-            return true;
+            return FrameOutcome::NewHand;
         }
         if !self.started {
-            return true; // no clean-started hand to attribute against (hand_id is None anyway)
+            return FrameOutcome::NoHand; // no clean-started hand to attribute against
         }
         // Snapshot the per-frame mutable state so the reconciliation gate can withhold (roll back)
         // this frame's advancement if the synthesized log ends up contradicting the felt.
@@ -168,17 +225,52 @@ impl HandTracker {
             self.street_max,
         );
         self.attribute(frame);
-        if !self.reconciles(frame) {
-            let (actions, last_bet, committed, in_hand, street, street_max) = snap;
-            self.actions = actions;
-            self.last_bet = last_bet;
-            self.committed = committed;
-            self.in_hand = in_hand;
-            self.street = street;
-            self.street_max = street_max;
-            return false; // withheld: the caller must not surface this hand/actions
+        match self.reconcile_state(frame) {
+            ReconcileState::Fail => {
+                let (actions, last_bet, committed, in_hand, street, street_max) = snap;
+                self.actions = actions;
+                self.last_bet = last_bet;
+                self.committed = committed;
+                self.in_hand = in_hand;
+                self.street = street;
+                self.street_max = street_max;
+                FrameOutcome::Failed // withheld: the caller must not surface this hand/actions
+            }
+            ReconcileState::Inconclusive => FrameOutcome::Inconclusive,
+            ReconcileState::Pass => FrameOutcome::Reconciled,
         }
-        true
+    }
+
+    /// The tracker's verdict on the most recently observed frame (see [`FrameOutcome`]). The act
+    /// path reads this to proceed only on a positively-reconciled frame.
+    pub fn last_outcome(&self) -> FrameOutcome {
+        self.last_outcome
+    }
+
+    /// A clean-start deal must reconcile with the posted blinds: the pot (when read) equals the
+    /// chips in front of the dealt-in seats plus antes (at a clean start each dealt-in seat's
+    /// contribution is exactly its posted bet, since `start_stack = stack + bet`). Returns `true`
+    /// when the pot or a dealt-in seat is unread (inconclusive — design A4: never reject for missing
+    /// data).
+    fn clean_start_reconciles(&self, f: &FrameState) -> bool {
+        let Some(pot) = f.pot else {
+            return true;
+        };
+        let mut sum = 0.0;
+        let mut n = 0u32;
+        for s in &f.seats {
+            if Self::dealt_in(s) {
+                match (s.stack, s.bet) {
+                    (Some(_), Some(bet)) => {
+                        sum += bet;
+                        n += 1;
+                    }
+                    _ => return true, // a dealt-in seat not fully read → inconclusive
+                }
+            }
+        }
+        let ante_total = f.ante.unwrap_or(0.0) * f64::from(n);
+        (sum + ante_total - pot).abs() <= self.chip_tol
     }
 
     /// Reconciliation gate (design §8.6): does the synthesized log's chip accounting agree with the
@@ -192,20 +284,40 @@ impl HandTracker {
     ///   tolerance of the read pot — checked only when the pot and every dealt-in seat's current
     ///   stack are read.
     ///
-    /// Returns `true` when inconclusive (inputs unread) — the gate never rejects for missing data
-    /// (design A4); it only fails a COMPLETE check that is out of tolerance.
+    /// Returns `true` when the gate did not FAIL (it passed a complete check, or was inconclusive —
+    /// the gate never rejects for missing data, design A4). Kept for callers that only need the
+    /// pass/withhold decision; [`HandTracker::reconcile_state`] distinguishes pass from inconclusive.
     pub fn reconciles(&self, f: &FrameState) -> bool {
+        self.reconcile_state(f) != ReconcileState::Fail
+    }
+
+    /// Three-state reconciliation (design §8.6): does the synthesized log's chip accounting agree
+    /// with the felt (the independently-read pot and stacks)? The money-safety value-add over the
+    /// C++ prior art.
+    ///
+    /// - **Stack invariant:** for each seat read on both sides, the log's implied contribution
+    ///   (`committed + last_bet`) must be within tolerance of what left its stack
+    ///   (`start_stack − stack_read`).
+    /// - **Pot invariant:** the chips that left all dealt-in stacks (plus antes) must be within
+    ///   tolerance of the read pot — checked only when the pot and every dealt-in seat's current
+    ///   stack are read.
+    ///
+    /// `Pass` requires at least one COMPLETE check within tolerance; `Inconclusive` when no complete
+    /// check could run (inputs unread); `Fail` when a complete check is out of tolerance.
+    fn reconcile_state(&self, f: &FrameState) -> ReconcileState {
         let tol = self.chip_tol;
+        let mut ran_complete = false;
         // Stack invariant, per seat read on both sides.
         for s in &f.seats {
             let (Some(start), Some(stack)) = (self.start_stack(&s.id), s.stack) else {
                 continue;
             };
+            ran_complete = true;
             let log_c = self.committed.get(&s.id).copied().unwrap_or(0.0)
                 + self.last_bet.get(&s.id).copied().unwrap_or(0.0);
             let felt_c = start - stack;
             if (log_c - felt_c).abs() > tol {
-                return false;
+                return ReconcileState::Fail;
             }
         }
         // Pot invariant: only when the pot and every dealt-in seat's current stack are read.
@@ -222,15 +334,20 @@ impl HandTracker {
                 }
             }
             if complete {
+                ran_complete = true;
                 // start_stack is pre-blind (includes the blind), so blinds are already in `sum`;
                 // antes are not reflected in `bet`, so add them separately.
                 let ante_total = f.ante.unwrap_or(0.0) * self.start_stacks.len() as f64;
                 if (sum + ante_total - pot).abs() > tol {
-                    return false;
+                    return ReconcileState::Fail;
                 }
             }
         }
-        true
+        if ran_complete {
+            ReconcileState::Pass
+        } else {
+            ReconcileState::Inconclusive
+        }
     }
 
     /// Seat ids in play order starting at the first-to-act for `street`, so several deltas in one
@@ -376,14 +493,22 @@ impl HandTracker {
         self.start_stacks.get(id).copied()
     }
 
-    /// A clean new deal: board empty, hero hole read, and no pre-deal voluntary action.
+    /// A clean new deal: board empty, a COMPLETE two-card hero hole read, the big blind read, and no
+    /// pre-deal voluntary action.
     fn is_new_hand(&self, f: &FrameState) -> bool {
         if !f.board.is_empty() {
             return false; // a clean start has an empty board
         }
-        if f.hole.is_empty() {
-            return false; // no hero cards read → can't anchor a deal
+        // Require a COMPLETE two-card hole read before a hole change can signal a new deal: a
+        // partial (or spurious >2) read is not a reliable deal signal (security review).
+        if f.hole.len() != 2 {
+            return false;
         }
+        // The big blind MUST be read to anchor the clean-start guards; without it we cannot tell a
+        // fresh deal from a mid-hand join, so fail closed (start no hand) rather than guess.
+        let Some(bb) = f.bb else {
+            return false;
+        };
         // Primary: the hero's hole cards differ from the tracked hand. Secondary: the board reset
         // to empty after we had reached a later street (board only grows within a hand).
         let primary = f.hole != self.hero_cards;
@@ -392,23 +517,21 @@ impl HandTracker {
             return false;
         }
         // A clean start also means no voluntary action yet: no seat has put in MORE than the big
-        // blind. We'd otherwise join mid-hand and invent a history, so (when the bb was read) treat
-        // an over-the-BB bet as a mid-hand join.
-        if let Some(bb) = f.bb {
-            for s in &f.seats {
-                if let Some(bet) = s.bet {
-                    if bet > bb {
-                        return false;
-                    }
+        // blind. We'd otherwise join mid-hand and invent a history.
+        for s in &f.seats {
+            if let Some(bet) = s.bet {
+                if bet > bb {
+                    return false;
                 }
             }
         }
         // Secondary (board-reset) guard: a genuine fresh deal has only the blinds+antes in the pot.
         // When the pot was read and clearly exceeds that, an empty board is a transient board
-        // misread mid-hand, not a new deal. The primary signal is NOT gated: changed hole cards are
-        // a new deal regardless of the pot.
+        // misread mid-hand, not a new deal. (The exact forced-pot reconciliation in
+        // `clean_start_reconciles` now guards BOTH signals; this upper bound stays as a cheap first
+        // cut on the board-reset path.)
         if secondary && !primary {
-            if let (Some(pot), Some(bb)) = (f.pot, f.bb) {
+            if let Some(pot) = f.pot {
                 let forced = f.sb.unwrap_or(0.0) + bb + f.ante.unwrap_or(0.0);
                 if pot > forced + bb {
                     return false;
@@ -567,9 +690,100 @@ mod tests {
         let mut f = clean_preflop(&["Ah", "Kd"]);
         // seat "3" busted out: stack 0 and not in the hand.
         f.seats[2] = seat("3", Some(0.0), Some(0.0), Some(false));
-        t.observe(&f);
+        // this contrived busted-BB frame's pot is not blind-consistent; drop it so the clean-start
+        // gate is inconclusive (this test is about start-stack capture, not pot reconciliation).
+        f.pot = None;
+        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
         assert_eq!(t.start_stack("3"), None); // no pre-blind for a seat not in the hand
         assert_eq!(t.start_stack("1"), Some(200.0)); // the others still captured
+    }
+
+    #[test]
+    fn new_hand_requires_two_hole_cards() {
+        let mut t = HandTracker::default();
+        // a one-card (partial) hole read is NOT a new deal, even on an empty board with bb read.
+        assert_eq!(t.observe(&clean_preflop(&["Ah"])), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+        // a complete two-card hole starts the hand.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        assert_eq!(t.hand_id(), Some("1".into()));
+    }
+
+    #[test]
+    fn new_hand_requires_bb_read() {
+        let mut t = HandTracker::default();
+        let mut f = clean_preflop(&["Ah", "Kd"]);
+        f.bb = None; // bb unread ⇒ cannot anchor the clean-start guards ⇒ no hand
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+        f.bb = Some(10.0);
+        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
+        assert_eq!(t.hand_id(), Some("1".into()));
+    }
+
+    #[test]
+    fn clean_start_pot_must_reconcile() {
+        let mut t = HandTracker::default();
+        // a frame whose pot (999) contradicts the posted blinds (5+10=15) is a misread / mid-hand
+        // join masquerading as a deal — start no hand (forced-pot guard on the hole-change signal).
+        let mut f = clean_preflop(&["Ah", "Kd"]);
+        f.pot = Some(999.0);
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+        // a blind-consistent pot starts the hand.
+        f.pot = Some(15.0);
+        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
+        assert_eq!(t.hand_id(), Some("1".into()));
+    }
+
+    #[test]
+    fn observe_reports_explicit_outcomes() {
+        let mut t = HandTracker::default();
+        assert_eq!(t.last_outcome(), FrameOutcome::NoHand); // nothing observed yet
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // an in-play raise (seat 3 to 60: stack 90→40, pot 65) reconciles.
+        let raise = FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(40.0), Some(60.0), Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(65.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        assert_eq!(t.observe(&raise), FrameOutcome::Reconciled);
+        assert_eq!(t.last_outcome(), FrameOutcome::Reconciled);
+        // the same raise but with a contradicting pot → Failed (withheld, rolled back).
+        let mut bad = raise.clone();
+        bad.pot = Some(999.0);
+        assert_eq!(t.observe(&bad), FrameOutcome::Failed);
+        // an in-play frame with the pot and every stack unread → Inconclusive (design A4).
+        let unread = FrameState {
+            seats: vec![
+                seat("1", None, None, Some(true)),
+                seat("2", None, None, Some(true)),
+                seat("3", None, None, Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: None,
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        assert_eq!(t.observe(&unread), FrameOutcome::Inconclusive);
     }
 
     /// a preflop frame (board empty, hole unchanged so it is NOT a new deal) with the given seats.
