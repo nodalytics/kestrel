@@ -1,0 +1,20 @@
+{
+  "fields": {
+    "hole": ["6d", "Jd"],
+    "board": [],
+    "players": [
+      {"id": "1", "stack": 205.0},
+      {"id": "2", "stack": 270.0},
+      {"id": "3", "stack": 294.0}
+    ],
+    "button": "3",
+    "to_act": true,
+    "finished": false
+  },
+  "raw": {
+    "numbers/pot/value": 131.0,
+    "numbers/p1_bet/value": 15.0,
+    "numbers/p2_bet/value": 30.0,
+    "numbers/p3_bet/value": 86.0
+  }
+}

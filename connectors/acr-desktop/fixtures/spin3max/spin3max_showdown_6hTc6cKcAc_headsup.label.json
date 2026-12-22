@@ -1,0 +1,17 @@
+{
+  "fields": {
+    "hole": ["3h", "2c"],
+    "board": ["6h", "10c", "6c", "Kc", "Ac"],
+    "players": [
+      {"id": "1", "stack": 0.0},
+      {"id": "2", "stack": 900.0},
+      {"id": "3", "stack": null}
+    ],
+    "button": "2",
+    "to_act": false,
+    "finished": true
+  },
+  "raw": {
+    "numbers/pot/value": 10.0
+  }
+}
