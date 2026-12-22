@@ -26,7 +26,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use image::{imageops::FilterType, GrayImage, Luma};
+use image::{imageops::FilterType, GrayImage, Luma, RgbImage};
 use imageproc::contrast::otsu_level;
 use imageproc::region_labelling::{connected_components, Connectivity};
 
@@ -51,6 +51,53 @@ impl Default for DigitConfig {
             margin: 0.08,
         }
     }
+}
+
+/// Preprocessing for the WHITE-ITALIC pot font (ACR spin "Total : N": white italic digits with an
+/// orange drop-shadow, on a dark pill). Isolates the glyphs by a per-pixel "white" test — bright
+/// AND achromatic — which drops the orange shadow (big channel spread), the dark/green/blue felt
+/// (low min channel), AND, via the high brightness floor, the faint anti-aliased pixels that bridge
+/// adjacent italic digits (the glyph cores sit ~255; the inter-digit bridge is dimmer). Dropping the
+/// bridge is what lets the connected-component splitter see one component per digit — upright-font
+/// Otsu thresholding keeps the bridge and merges touching digits into one unreadable blob.
+#[derive(Clone, Copy, Debug)]
+pub struct ItalicPrep {
+    /// min(R,G,B) must be ≥ this. High (keeps near-white cores, drops the dimmer inter-digit bridge).
+    pub white_min: u8,
+    /// max(R,G,B) − min(R,G,B) must be ≤ this (achromatic: drops the high-spread orange shadow).
+    pub spread_max: u8,
+}
+
+impl Default for ItalicPrep {
+    fn default() -> Self {
+        // Calibrated against the spin-pot capture set (values 10/20/30/45/50/80/131): white_min 240
+        // is the lowest floor that separates EVERY touching 2-digit pair into two components while
+        // the glyph cores (~255) survive intact — measured bridge brightness tops out ~234, so 240
+        // sits in the gap with headroom. spread_max 45 admits the near-grey anti-aliased glyph edges
+        // yet still rejects the orange shadow (spread ~240). A merge that slips through still reads
+        // as an over-wide blob that fails the Dice threshold → null (money-safe), never a wrong value.
+        ItalicPrep {
+            white_min: 240,
+            spread_max: 45,
+        }
+    }
+}
+
+/// Binary mask (255 = white glyph pixel, 0 = background) of a COLOUR crop by the [`ItalicPrep`]
+/// "white" test. Used by the white-italic read/harvest path; see [`ItalicPrep`].
+pub fn white_mask(color: &RgbImage, prep: ItalicPrep) -> GrayImage {
+    let mut out = GrayImage::new(color.width(), color.height());
+    for (o, p) in out.pixels_mut().zip(color.pixels()) {
+        let (r, g, b) = (p[0], p[1], p[2]);
+        let mn = r.min(g).min(b);
+        let mx = r.max(g).max(b);
+        o[0] = if mn >= prep.white_min && mx - mn <= prep.spread_max {
+            255
+        } else {
+            0
+        };
+    }
+    out
 }
 
 /// result of reading one number region.
@@ -95,9 +142,42 @@ impl DigitReader {
             .collect()
     }
 
-    /// read one number region (grayscale, tightly cropped around the amount text).
+    /// read one number region (grayscale, tightly cropped around the amount text, upright white-on-
+    /// dark font).
     pub fn read(&self, region: &GrayImage) -> NumberReading {
-        let comps = segment(region);
+        self.assemble(segment(region))
+    }
+
+    /// read one WHITE-ITALIC number region (ACR spin "Total : N", cropped to just the digits, after
+    /// the "Total :" prefix) from the COLOUR crop. The glyphs are isolated by the [`ItalicPrep`]
+    /// white test; see [`segment_white_italic`]. Same money-safe acceptance as [`read`](Self::read):
+    /// a glyph that cannot be confidently called a digit (e.g. an absent 6/7/9 template) rejects the
+    /// whole read (`value: None`) rather than matching the nearest present digit.
+    pub fn read_white_italic(&self, color: &RgbImage, prep: ItalicPrep) -> NumberReading {
+        self.assemble(segment_white_italic(color, prep))
+    }
+
+    /// Per-glyph diagnostic for the white-italic path: for each tall glyph (left→right), the best
+    /// digit char, its Dice score, and the runner-up char's score. For calibrating the acceptance
+    /// threshold/margin and auditing the missing-digit (6/7/9) safe-reject. Not used at read time.
+    #[doc(hidden)]
+    pub fn white_italic_glyph_scores(
+        &self,
+        color: &RgbImage,
+        prep: ItalicPrep,
+    ) -> Vec<(char, f64, f64)> {
+        let mut comps = segment_white_italic(color, prep);
+        comps.retain(|c| c.is_tall);
+        comps
+            .iter()
+            .map(|c| classify(&c.glyph, &self.templates))
+            .collect()
+    }
+
+    /// classify the segmented glyphs and assemble them into a number, with the money-safe decimal
+    /// and completeness rules. Shared by [`read`](Self::read) and
+    /// [`read_white_italic`](Self::read_white_italic) so both paths apply the identical acceptance.
+    fn assemble(&self, comps: Vec<Comp>) -> NumberReading {
         let mut hits: Vec<(i64, char)> = Vec::new();
         let mut reliable = true;
         for c in comps.iter().filter(|c| c.is_tall) {
@@ -193,10 +273,29 @@ fn otsu_bright(img: &GrayImage) -> GrayImage {
     out
 }
 
+/// segment an upright white-on-dark number region: 4× CatmullRom upscale, bright-Otsu threshold,
+/// then connected components.
 fn segment(region: &GrayImage) -> Vec<Comp> {
     let big = resize_scale(region, 4.0, 4.0, FilterType::CatmullRom);
-    let binary = otsu_bright(&big);
-    let labels = connected_components(&binary, Connectivity::Eight, Luma([0u8]));
+    components(&otsu_bright(&big))
+}
+
+/// segment a WHITE-ITALIC number region (the ACR spin pot) from the COLOUR crop. The white test
+/// runs at NATIVE resolution so the high brightness floor breaks the inter-digit bridge BEFORE any
+/// interpolation; the 4× upscale then uses Nearest (CatmullRom would re-interpolate a bridge across
+/// the gap). The 4× factor matches [`segment`] so [`components`]' area/height thresholds apply
+/// unchanged, and templates harvested through this same path match what the reader produces.
+fn segment_white_italic(color: &RgbImage, prep: ItalicPrep) -> Vec<Comp> {
+    let mask = white_mask(color, prep);
+    let big = resize_scale(&mask, 4.0, 4.0, FilterType::Nearest);
+    components(&big)
+}
+
+/// connected-component extraction shared by both segmenters: labels the bright pixels of an already-
+/// binarized, 4×-upscaled region and returns the tall glyph / decimal-dot components, each normalized
+/// to a 64×64 canvas.
+fn components(binary: &GrayImage) -> Vec<Comp> {
+    let labels = connected_components(binary, Connectivity::Eight, Luma([0u8]));
     let h = binary.height() as i64;
 
     // per-label bbox + area
@@ -277,10 +376,28 @@ fn classify(glyph: &GrayImage, templates: &[(char, GrayImage)]) -> (char, f64, f
 
 // ---- harvest (produce templates matching this reader's normalization) ----
 
-/// Harvest one normalized glyph per digit (and the leading `$`, if present) from a number region
-/// whose value string is known. Appends to `into` (multiple samples per digit are fine).
+/// Harvest one normalized glyph per digit (and the leading `$`, if present) from an upright white-on-
+/// dark number region whose value string is known. Appends to `into` (multiple samples per digit are
+/// fine).
 pub fn harvest_number(region: &GrayImage, value: &str, into: &mut Vec<(char, GrayImage)>) {
-    let comps = segment(region);
+    harvest_comps(segment(region), value, into)
+}
+
+/// Harvest white-italic glyphs (ACR spin pot) from a labelled COLOUR number crop, through the SAME
+/// [`segment_white_italic`] path the reader uses, so the templates match read-time glyphs. Pot values
+/// are integers (no `$`/decimal), so this expects exactly one tall glyph per digit.
+pub fn harvest_number_white_italic(
+    color: &RgbImage,
+    value: &str,
+    prep: ItalicPrep,
+    into: &mut Vec<(char, GrayImage)>,
+) {
+    harvest_comps(segment_white_italic(color, prep), value, into)
+}
+
+/// shared glyph harvester: align the tall components to the known digit string (accounting for a
+/// leading `$`) and append each labelled 64×64 glyph. Skips rather than mislabels on a count mismatch.
+fn harvest_comps(comps: Vec<Comp>, value: &str, into: &mut Vec<(char, GrayImage)>) {
     let tall: Vec<&Comp> = comps.iter().filter(|c| c.is_tall).collect();
     let digits: Vec<char> = value.chars().filter(|c| c.is_ascii_digit()).collect();
     if tall.len() < digits.len() {
@@ -396,6 +513,68 @@ mod tests {
         let out = reader.read(&r);
         assert!(!out.reliable);
         assert_eq!(out.value, None);
+    }
+
+    // ---- white-italic (ACR spin pot) path -------------------------------
+
+    /// the per-pixel "white" test keeps near-white glyph pixels and drops BOTH the orange
+    /// drop-shadow (high channel spread) and the dark/green felt (low min channel).
+    #[test]
+    fn white_mask_drops_orange_and_felt_keeps_white() {
+        use image::{Rgb, RgbImage};
+        let mut c = RgbImage::from_pixel(20, 20, Rgb([10, 60, 40])); // dark green felt
+        for y in 4..16 {
+            for x in 4..9 {
+                c.put_pixel(x, y, Rgb([250, 250, 250])); // white glyph
+            }
+            for x in 10..15 {
+                c.put_pixel(x, y, Rgb([250, 140, 10])); // orange drop-shadow
+            }
+        }
+        let m = white_mask(&c, ItalicPrep::default());
+        assert_eq!(m.get_pixel(6, 10)[0], 255, "white glyph kept");
+        assert_eq!(m.get_pixel(12, 10)[0], 0, "orange shadow dropped");
+        assert_eq!(m.get_pixel(0, 0)[0], 0, "green felt dropped");
+    }
+
+    /// harvest white-italic templates from a labelled colour number, then read it back: the orange
+    /// drop-shadow trailing each glyph must be isolated out, not merged into the glyph.
+    #[test]
+    fn harvest_then_read_white_italic_round_trips_ignoring_orange() {
+        use image::{Rgb, RgbImage};
+        let white = Rgb([252, 252, 252]);
+        let orange = Rgb([250, 140, 10]);
+        let mut c = RgbImage::from_pixel(60, 30, Rgb([8, 40, 30])); // dark felt
+        for y in 4..26 {
+            for x in 8..11 {
+                c.put_pixel(x, y, white); // thin bar -> '1'
+            }
+            for x in 11..13 {
+                c.put_pixel(x, y, orange); // its drop-shadow
+            }
+            for x in 34..50 {
+                c.put_pixel(x, y, white); // wide block -> '2'
+            }
+            for x in 50..52 {
+                c.put_pixel(x, y, orange); // its drop-shadow
+            }
+        }
+        let prep = ItalicPrep::default();
+        let mut tmpl = Vec::new();
+        harvest_number_white_italic(&c, "12", prep, &mut tmpl);
+        assert!(
+            tmpl.iter().any(|t| t.0 == '1') && tmpl.iter().any(|t| t.0 == '2'),
+            "harvested both white glyphs, got {:?}",
+            tmpl.iter().map(|t| t.0).collect::<Vec<_>>()
+        );
+        let reader = DigitReader::from_templates(tmpl, DigitConfig::default());
+        let out = reader.read_white_italic(&c, prep);
+        assert!(
+            out.reliable,
+            "white-italic round-trip should be reliable: {out:?}"
+        );
+        assert_eq!(out.text, "12");
+        assert_eq!(out.value, Some(12.0));
     }
 
     /// Local-only end-to-end check: harvest digit templates from labelled ACR stack regions in

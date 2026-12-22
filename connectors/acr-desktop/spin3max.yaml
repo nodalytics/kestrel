@@ -69,6 +69,23 @@ transport:
   # --- number recognition (committed digit templates; money-safe: a bad read is null) ---
   numbers:
     digits_dir: connectors/acr-desktop/templates/digits
+    # The pot is WHITE ITALIC on a dark pill (see the `pot` slot below): a separate italic template
+    # set + the colour-frame white-isolation preprocessing. white_min/spread_max isolate the white
+    # glyphs (dropping the orange drop-shadow and the felt) AND, via the high brightness floor, break
+    # the faint anti-aliased bridge that makes adjacent italic digits touch, so each digit segments
+    # cleanly. Calibrated against the spin-pot capture set (zero-wrong gate).
+    italic_digits_dir: connectors/acr-desktop/templates/pot_digits
+    italic_white_min: 240
+    italic_spread_max: 45
+    # Acceptance tuned for the MISSING-DIGIT (6/7/9) safe-reject, which is the money-safety crux here.
+    # Measured on the capture set: a genuine pot digit (its own template present) scores Dice ~1.00,
+    # while a glyph whose digit has NO template (proxied by withholding each of the 7 present digits in
+    # turn) matches its nearest impostor at most ~0.77. italic_threshold 0.85 sits in that gap, so a
+    # pot containing a 6/7/9 (no template yet) SAFE-REJECTS (reads null) instead of inventing a present
+    # digit — e.g. a '5' with its template withheld matched '8' at 0.75 (read "48") at the default 0.70
+    # floor; 0.85 rejects it. A margin of 0.08 still rejects a genuinely confusable pair.
+    italic_threshold: 0.85
+    italic_margin: 0.08
     slots:
       # per-seat stacks (hero = seat 1). CALIBRATED against the maximized 1280x800 spin captures
       # (zero-wrong read gate): hero bottom, seat 2 top-left, seat 3 top-right.
@@ -79,9 +96,17 @@ transport:
       p1_bet: [602, 491, 38, 19]     # hero "15"   (606-632, 492-508)
       p2_bet: [395, 269, 36, 19]     # top-left "30" (398-425, 270-285)
       p3_bet: [843, 269, 38, 19]     # top-right "86" (845-878, 270-286)
-      # pot "Total : <n>": read only the number after the colon. The spin pot is italic+gold, so a
-      # reject (null) here is expected and money-safe; stacks/bets are the reliable number reads.
-      pot: [654, 290, 40, 19]        # "131" (655-690, 292-307), colon at ~648 excluded
+      # pot "Total : <n>": read only the number after the "Total :" prefix. White italic on a dark
+      # pill, so it uses the `white_italic` style (italic templates + colour white-isolation above).
+      # The slot starts at x=658 (just RIGHT of the colon, whose right dot ends ~657) and is wide
+      # enough for 1-3 digits (digits measured at x659..680, y293..307 across the capture set).
+      # COVERAGE GAP (money-safety): the capture set only exposes pot digits {0,1,2,3,4,5,8}; 6,7,9
+      # have NO italic template yet (need fresh captures with those pot values). A pot containing a
+      # missing digit SAFE-REJECTS (reads null) rather than matching a present digit — never a wrong
+      # pot. Add 6/7/9 templates when captured, exactly like the incremental card-deck harvests.
+      pot:
+        rect: [658, 290, 32, 19]     # "131" fits x659..680; starts after the colon (~657)
+        style: white_italic
       # Spin blinds/ante live in the HUD, not at a fixed felt slot glance read. Calibrate against a
       # frame that shows the blind HUD, then uncomment these and the sb/bb/ante fields below.
       # sb: [0, 0, 10, 10]        # TODO(calibrate from HUD)
