@@ -4,6 +4,8 @@
 // the loops index several arrays by hand and action, as the C++ does, so the two read line for line
 #![allow(clippy::needless_range_loop)]
 
+use std::collections::BTreeMap;
+
 use rayon::prelude::*;
 
 use super::buckets::river_buckets;
@@ -422,6 +424,45 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// the gadget's alternative value for each opponent hand (see HUBlueprint::gadget), given our reach r_us
+    fn gadget_values(&self, root: i32, r_us: &[f32]) -> Vec<f32> {
+        let mut cbv = vec![0.0f32; self.b.n];
+        match self.bp.gadget {
+            1 => self.eval([false; 2], root, 1 - self.us, r_us, &mut cbv),
+            2 => cbv.fill(-1e30),
+            _ => self.best_response(false, root, 1 - self.us, r_us, &mut cbv),
+        }
+        cbv
+    }
+
+    /// counterfactual values for trav when each player p plays the re-solve (sub[p]) or the blueprint
+    fn eval(&self, sub: [bool; 2], id: i32, trav: i32, ro: &[f32], out: &mut [f32]) {
+        let nd = &self.t[id as usize];
+        let n = self.b.n;
+        if nd.kind != 0 {
+            return self.terminal(id, trav, ro, out);
+        }
+        let sp = sub[nd.player as usize];
+        let (mut child, mut reach) = (vec![0.0f32; n], vec![0.0f32; n]);
+        out[..n].fill(0.0);
+        for a in 0..nd.children.len() {
+            if nd.player == trav {
+                self.eval(sub, nd.children[a], trav, ro, &mut child);
+                for i in 0..n {
+                    out[i] += self.strat(sp, true, id, i, a) * child[i];
+                }
+            } else {
+                for i in 0..n {
+                    reach[i] = ro[i] * self.strat(sp, true, id, i, a);
+                }
+                self.eval(sub, nd.children[a], trav, &reach, &mut child);
+                for i in 0..n {
+                    out[i] += child[i];
+                }
+            }
+        }
+    }
+
     fn solve(
         &mut self,
         root: i32,
@@ -469,34 +510,80 @@ impl<'a> Resolver<'a> {
 }
 
 impl HUBlueprint {
-    /// the re-solved strategy of the river subgame at root, for every holding at target: 1326 x 6 (combo-major)
-    pub(crate) fn river_resolve(
+    /// diagnostic: re-solve the river at root for us, then us's value per unit of joint reach (chips) when us plays
+    /// (the re-solve, the blueprint) and the opponent the blueprint, on the unfloored ranges r0, r1
+    pub(crate) fn river_eval(
         &self,
         root: i32,
-        target: i32,
+        us: i32,
         board: &[i32],
         r0: &[f64],
         r1: &[f64],
-    ) -> Option<Vec<f32>> {
-        if board.len() != 5 {
+    ) -> Option<(f64, f64)> {
+        let mut rs = Resolver::new(self, board);
+        let n = rs.b.n;
+        if n == 0 || rs.b.bucket.iter().any(|&b| b < 0) {
             return None;
         }
-        for id in [root, target] {
-            if id < 0
-                || id as usize >= self.nodes.len()
-                || self.nodes[id as usize].kind != 0
-                || self.nodes[id as usize].street != 3
-            {
-                return None;
-            }
+        rs.us = us;
+        let u = us as usize;
+        let r: [Vec<f32>; 2] = [
+            (0..n).map(|i| r0[rs.b.hand[i]] as f32).collect(),
+            (0..n).map(|i| r1[rs.b.hand[i]] as f32).collect(),
+        ];
+        let cbv = rs.gadget_values(root, &r[u]);
+        rs.solve(
+            root,
+            &r[u],
+            &r[1 - u],
+            &cbv,
+            self.resolve_iters,
+            self.min_reach as f32,
+        );
+        let mut mass = vec![0.0f32; n];
+        compatible(&rs.b, &r[1 - u], &mut mass);
+        let norm: f64 = (0..n).map(|i| r[u][i] as f64 * mass[i] as f64).sum();
+        if norm <= 0.0 {
+            return None;
+        }
+        let mut v = vec![0.0f32; n];
+        let mut val = |sub: [bool; 2]| {
+            rs.eval(sub, root, us, &r[1 - u], &mut v);
+            (0..n).map(|i| r[u][i] as f64 * v[i] as f64).sum::<f64>() / norm
+        };
+        let mut sub = [false; 2];
+        sub[u] = true;
+        let re = val(sub);
+        Some((re, val([false; 2])))
+    }
+
+    /// the re-solved strategies of the river subgame at root for player us, at every one of us's nodes in it: node
+    /// -> 1326 x 6 (combo-major). Nothing in it depends on the river's actions, so one solve serves the hand
+    pub(crate) fn river_resolve(
+        &self,
+        root: i32,
+        us: i32,
+        board: &[i32],
+        r0: &[f64],
+        r1: &[f64],
+    ) -> Option<BTreeMap<i32, Vec<f32>>> {
+        if board.len() != 5 || !(0..2).contains(&us) {
+            return None;
+        }
+        if root < 0
+            || root as usize >= self.nodes.len()
+            || self.nodes[root as usize].kind != 0
+            || self.nodes[root as usize].street != 3
+        {
+            return None;
         }
         let mut rs = Resolver::new(self, board);
         let n = rs.b.n;
         if n == 0 || rs.b.bucket.iter().any(|&b| b < 0) {
             return None;
         }
-        rs.us = self.nodes[target as usize].player;
-        let us = rs.us as usize;
+        rs.us = us;
+        let us = us as usize;
         let r: [Vec<f32>; 2] = [
             (0..n).map(|i| r0[rs.b.hand[i]] as f32).collect(),
             (0..n).map(|i| r1[rs.b.hand[i]] as f32).collect(),
@@ -509,8 +596,7 @@ impl HUBlueprint {
         if top <= 0.0 {
             return None;
         }
-        let mut cbv = vec![0.0f32; n];
-        rs.best_response(false, root, 1 - rs.us, &r[us], &mut cbv);
+        let cbv = rs.gadget_values(root, &r[us]);
         rs.solve(
             root,
             &r[us],
@@ -519,16 +605,20 @@ impl HUBlueprint {
             self.resolve_iters,
             self.min_reach as f32,
         );
-        if rs.at.get(target as usize).is_none_or(|&o| o == NONE) {
-            return None;
-        }
-        let mut out = vec![0.0f32; 1326 * 6];
-        let na = self.nodes[target as usize].children.len();
-        for i in 0..n {
-            for a in 0..na {
-                out[rs.b.hand[i] * 6 + a] = rs.strat(true, true, target, i, a);
+        let mut all = BTreeMap::new();
+        for (id, &o) in rs.at.iter().enumerate() {
+            let nd = &self.nodes[id];
+            if o == NONE || nd.player != rs.us {
+                continue;
             }
+            let mut out = vec![0.0f32; 1326 * 6];
+            for i in 0..n {
+                for a in 0..nd.children.len() {
+                    out[rs.b.hand[i] * 6 + a] = rs.strat(true, true, id as i32, i, a);
+                }
+            }
+            all.insert(id as i32, out);
         }
-        Some(out)
+        Some(all)
     }
 }

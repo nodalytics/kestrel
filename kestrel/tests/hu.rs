@@ -2,7 +2,8 @@
 //!  1. an off-tree bet keeps one mapping for the whole hand with deterministic=false (production);
 //!  2. the TexasSolver spot's effective stack is the smaller of the two players' (a stand-in console_solver records
 //!     the input script Kestrel writes; unix only);
-//!  3. the defence floor on re-solved river spots can be switched off (set_resolve_floor), and is on by default.
+//!  3. the defence floor on re-solved river spots can be switched off (set_resolve_floor), and is on by default;
+//!  4. the re-solve's gadget values decide whether it gives back value to the blueprint it re-solves.
 
 mod common;
 
@@ -258,6 +259,70 @@ fn resolve_floor_is_on_by_default_and_switches_off() -> Result<(), String> {
             &format!("floor off: {floored_off} re-solved spots floored"),
         );
     }
+    c.finish();
+    Ok(())
+}
+
+/// check 4, the gadget's alternative values: with the opponent's best response to the blueprint (mode 0) the
+/// re-solve gives back value against the blueprint itself; with the blueprint's own values (mode 1) it does not.
+/// Exact subgame values on the floor vectors' river spots, both seats, no card luck
+#[test]
+fn blueprint_gadget_values_beat_best_response_values_against_the_blueprint() -> Result<(), String> {
+    let mut c = Checks::new();
+    let g = Game::default();
+    let pack = common::pack();
+    let file = common::testdata().join("vectors_headsup_floor.json");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut bp = HUBlueprint::new(pack.as_path(), 0.05, 0.9, None)?;
+    bp.set_resolve(200, 0.02);
+    let (mut sum, mut n, mut seen) = ([0.0f64; 2], 0, BTreeSet::new());
+    for cs in v["cases"].as_array().into_iter().flatten() {
+        let action = cs["action"].as_str().unwrap_or("");
+        let streets: Vec<&str> = action.split('/').collect();
+        if cs["board"].as_array().map_or(0, Vec::len) != 5 || streets.len() < 4 {
+            continue;
+        }
+        // the river's root: the line before the river, the big blind (ACPC 0) to act
+        let pre = streets[..3].join("/") + "/";
+        if !seen.insert((pre.clone(), strings(&cs["board"]))) {
+            continue;
+        }
+        let Ok(Some(sp)) = spot(&pre, 0, &strings(&cs["hole"]), &strings(&cs["board"]), &g) else {
+            continue;
+        };
+        let mut got = [[0.0f64; 2]; 2];
+        let mut ok = true;
+        for mode in 0..2u8 {
+            bp.set_resolve_gadget(mode);
+            for (k, other) in [false, true].into_iter().enumerate() {
+                match bp.river_eval_last(&sp, other, 0.02) {
+                    Some((re, blue)) => got[mode as usize][k] = (re - blue) / 100.0,
+                    None => ok = false,
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        for m in 0..2 {
+            sum[m] += got[m][0] + got[m][1];
+        }
+        n += 2;
+        if n >= 24 {
+            break;
+        }
+    }
+    let (br, blue) = (sum[0] / n.max(1) as f64, sum[1] / n.max(1) as f64);
+    c.check(n >= 12, &format!("{n} river roots valued (12 at least)"));
+    c.check(
+        blue > br,
+        &format!("re-solve minus blueprint, bb a river: blueprint values {blue:+.3}, best-response values {br:+.3}"),
+    );
+    c.check(
+        blue > -0.05,
+        &format!("blueprint values do not lose to the blueprint ({blue:+.3} bb a river)"),
+    );
     c.finish();
     Ok(())
 }

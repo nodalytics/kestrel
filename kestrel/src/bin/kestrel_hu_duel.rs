@@ -2,7 +2,7 @@
 //! duplicate deals with the seats swapped; 200bb, blinds 50/100. Prints A's bb/100 with a 95% interval.
 //! Both packs must share one card abstraction: the bucket tables are loaded once per process.
 //! kestrel_hu_duel --a PACK --b PACK [--pairs 20000] [--threads 8] [--seed 0] [--solver none|kestrel-river]
-//!                 [--resolve-iters 500]
+//!                 [--resolve-iters 500] [--solver-for both|a|b] [--resolve-gadget br|blueprint|none]
 
 use std::path::Path;
 use std::time::Instant;
@@ -13,6 +13,7 @@ use kestrel::core::random::Mt64;
 
 const STACK: i64 = 20000;
 const BOARD_N: [usize; 4] = [0, 3, 4, 5];
+const GADGETS: [&str; 3] = ["br", "blueprint", "none"];
 
 struct Opts {
     a: String,
@@ -22,6 +23,9 @@ struct Opts {
     seed: u64,
     solver: String,
     iters: i32,
+    // which packs re-solve: "both", or only "a" (the re-solve against its own blueprint when a == b)
+    solver_for: String,
+    gadget: u8,
 }
 
 #[derive(Default, Clone)]
@@ -34,11 +38,12 @@ struct Tally {
     calls: [u64; 2],
 }
 
-fn engine(pack: &str, o: &Opts, salt: u64) -> Result<HUBlueprint, String> {
+fn engine(pack: &str, o: &Opts, salt: u64, side: &str) -> Result<HUBlueprint, String> {
     let mut e = HUBlueprint::new(Path::new(pack), 0.05, 0.9, None)?;
     e.set_salt(salt);
-    if o.solver == "kestrel-river" {
+    if o.solver == "kestrel-river" && (o.solver_for == "both" || o.solver_for == side) {
         e.set_resolve(o.iters, 0.02);
+        e.set_resolve_gadget(o.gadget);
     }
     Ok(e)
 }
@@ -176,11 +181,13 @@ fn worker(o: &Opts, idx: Vec<usize>, k: usize) -> Result<Tally, String> {
         &o.a,
         o,
         o.seed.wrapping_mul(1000).wrapping_add(2 * k as u64 + 1),
+        "a",
     )?;
     let mut eb = engine(
         &o.b,
         o,
         o.seed.wrapping_mul(1000).wrapping_add(2 * k as u64 + 2),
+        "b",
     )?;
     let mut t = Tally::default();
     for i in idx {
@@ -213,6 +220,8 @@ fn main() {
         seed: 0,
         solver: "none".into(),
         iters: 500,
+        solver_for: "both".into(),
+        gadget: 0,
     };
     let mut k = 1;
     while k + 1 < args.len() {
@@ -235,6 +244,17 @@ fn main() {
                 Ok(())
             }
             "--resolve-iters" => v.parse().map(|x| o.iters = x).map_err(bad),
+            "--resolve-gadget" => match GADGETS.iter().position(|&g| g == v) {
+                Some(g) => {
+                    o.gadget = g as u8;
+                    Ok(())
+                }
+                None => Err(format!("bad --resolve-gadget {v}")),
+            },
+            "--solver-for" => {
+                o.solver_for = v;
+                Ok(())
+            }
             a => Err(format!("unknown option {a}")),
         };
         if let Err(e) = r {
@@ -243,8 +263,12 @@ fn main() {
         }
         k += 2;
     }
-    if o.a.is_empty() || o.b.is_empty() || !["none", "kestrel-river"].contains(&o.solver.as_str()) {
-        eprintln!("usage: kestrel_hu_duel --a PACK --b PACK [--pairs N] [--threads T] [--seed S] [--solver none|kestrel-river]");
+    if o.a.is_empty()
+        || o.b.is_empty()
+        || !["none", "kestrel-river"].contains(&o.solver.as_str())
+        || !["both", "a", "b"].contains(&o.solver_for.as_str())
+    {
+        eprintln!("usage: kestrel_hu_duel --a PACK --b PACK [--pairs N] [--threads T] [--seed S] [--solver none|kestrel-river] [--solver-for both|a|b]");
         std::process::exit(2);
     }
     let threads = o.threads.max(1);
@@ -288,6 +312,8 @@ fn main() {
     let out = serde_json::json!({
         "a": o.a, "b": o.b, "pairs": all.pair_bb.len(), "seed": o.seed, "solver": o.solver,
         "resolve_iters": if o.solver == "none" { serde_json::Value::Null } else { o.iters.into() },
+        "solver_for": o.solver_for,
+        "resolve_gadget": GADGETS[o.gadget as usize],
         "stack_bb": STACK / 100,
         "a_bb100": r2(mean * 100.0),
         "a_ci95": [r2((mean - half) * 100.0), r2((mean + half) * 100.0)],
