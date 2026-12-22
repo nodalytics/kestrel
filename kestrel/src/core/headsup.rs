@@ -125,7 +125,8 @@ pub struct HUBlueprint {
     avgf: Vec<f32>,
     pub(crate) resolve_iters: i32,
     pub(crate) min_reach: f64,
-    resolved: BTreeMap<String, Vec<f32>>,
+    // one river solve per hand and seat (keyed by the line before the river), read at each of our river nodes
+    resolved: BTreeMap<String, BTreeMap<i32, Vec<f32>>>,
     ts: TexasSolverConfig,
     use_ts: bool,
     ts_trees: BTreeMap<String, Value>,
@@ -133,6 +134,10 @@ pub struct HUBlueprint {
     // per engine, so off-tree mappings differ between runs (within a hand they are fixed: see decide)
     salt: u64,
     resolve_floor: bool,
+    last_history: Vec<Step>,
+    // the re-solve's gadget values: 0 the opponent's best response to the blueprint, 1 the blueprint's own values
+    // (the opponent playing it), 2 none (unsafe)
+    pub(crate) gadget: u8,
 }
 
 /// split as the C++ does with getline: nothing from "", and no empty last piece after a trailing separator
@@ -274,6 +279,8 @@ impl HUBlueprint {
             resolve_iters: 0,
             min_reach: 0.02,
             resolved: BTreeMap::new(),
+            last_history: vec![],
+            gadget: 0,
             ts: TexasSolverConfig::default(),
             use_ts: false,
             ts_trees: BTreeMap::new(),
@@ -292,6 +299,46 @@ impl HUBlueprint {
     /// re-solve's formal safety guarantee). Off, the re-solve is only purified
     pub fn set_resolve_floor(&mut self, on: bool) {
         self.resolve_floor = on;
+    }
+    /// diagnostic: after decide() at a river spot, (re-solve, blueprint) value for the player to act, in chips per
+    /// unit of joint reach, against the blueprint on the blueprint's ranges; min_reach sets the solve's range floor
+    pub fn river_eval_last(
+        &mut self,
+        s: &HUSpot,
+        other: bool,
+        min_reach: f64,
+    ) -> Option<(f64, f64)> {
+        let ans = self.decide(s, false, 0);
+        let mut root = ans.node;
+        for h in self.last_history.iter() {
+            if h.board_n == 5 {
+                root = h.node;
+                break;
+            }
+        }
+        if root < 0 {
+            return None;
+        }
+        let before: Vec<Step> = self
+            .last_history
+            .iter()
+            .filter(|h| h.board_n < 5)
+            .copied()
+            .collect();
+        let (r0, r1) = (
+            self.reach(&before, 0, &s.board),
+            self.reach(&before, 1, &s.board),
+        );
+        let keep = self.min_reach;
+        self.min_reach = min_reach;
+        let us = if other { 1 - s.me } else { s.me };
+        let out = self.river_eval(root, us, &s.board, &r0, &r1);
+        self.min_reach = keep;
+        out
+    }
+    /// the re-solve's gadget values (see the field): 0 best response, 1 the blueprint's own, 2 none
+    pub fn set_resolve_gadget(&mut self, mode: u8) {
+        self.gadget = mode;
     }
     pub fn resolve_floor(&self) -> bool {
         self.resolve_floor
@@ -446,6 +493,7 @@ impl HUBlueprint {
                 });
             }
         }
+        self.last_history = history.clone();
         let n = &self.nodes[node as usize];
         let p = s.me as usize;
         if n.kind != 0 || n.player != s.me || n.street != s.streets.len() as i32 - 1 {
@@ -482,25 +530,30 @@ impl HUBlueprint {
                 if h.board_n == 5 && root == node {
                     root = h.node;
                 }
-                key += &format!("{}:{},", h.node, h.child);
+                if h.board_n < 5 {
+                    key += &format!("{}:{},", h.node, h.child);
+                }
             }
             for c in &s.board {
                 key += &format!("/{c}");
             }
+            key += &format!("|{root}|{}", s.me);
+            // the solve's inputs (root, seat, ranges before the river) do not depend on the river's actions, so one
+            // solve serves every river decision of the hand
             if !self.resolved.contains_key(&key) {
                 let before: Vec<Step> = history.iter().filter(|h| h.board_n < 5).copied().collect();
                 let (r0, r1) = (
                     self.reach(&before, 0, &s.board),
                     self.reach(&before, 1, &s.board),
                 );
-                if let Some(out) = self.river_resolve(root, node, &s.board, &r0, &r1) {
-                    if self.resolved.len() > 64 {
+                if let Some(out) = self.river_resolve(root, s.me, &s.board, &r0, &r1) {
+                    if self.resolved.len() >= 16 {
                         self.resolved.clear();
                     }
                     self.resolved.insert(key.clone(), out);
                 }
             }
-            if let Some(res) = self.resolved.get(&key) {
+            if let Some(res) = self.resolved.get(&key).and_then(|m| m.get(&node)) {
                 let (lo, hi) = (s.hole[0].min(s.hole[1]), s.hole[0].max(s.hole[1]));
                 let combo = (lo * 51 - lo * (lo - 1) / 2 + (hi - lo - 1)) as usize;
                 let mut r = vec![0.0f64; k];

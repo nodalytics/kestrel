@@ -49,6 +49,7 @@ fn usage() -> i32 {
        kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]
                      heads-up: --model hu-blueprint (the pack, the default) or hu-blueprint-NAME (packs/NAME)
                      [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]
+                     [--resolve-gadget br|blueprint|none]  (kestrel-river's gadget values)
                      (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)
                      [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]
                      table connectors (codec structured): --model <9-max model folder> [--tournaments N]
@@ -1093,6 +1094,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
         let mut db_path = s(&data_dir().join("kestrel.db"));
         let mut ts = TexasSolverConfig::default();
         let mut resolve_floor = true;
+        let mut gadget: Option<u8> = None; // the engine's default unless given
         let mut salt: Option<u64> = None; // the off-tree mappings' salt: random unless fixed (to reproduce a session)
         let mut k = 3;
         while k + 1 < args.len() {
@@ -1109,6 +1111,14 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 "--solver" => plan.solver = v,
                 "--resolve-iters" => iters = stoi(&v)?,
                 "--resolve-floor" => resolve_floor = v == "on" || v == "1" || v == "true",
+                "--resolve-gadget" => {
+                    gadget = Some(match v.as_str() {
+                        "br" => 0,
+                        "blueprint" => 1,
+                        "none" => 2,
+                        _ => return Err(format!("--resolve-gadget {v}: br, blueprint or none")),
+                    })
+                }
                 "--observe" => plan.observe = v == "on" || v == "1" || v == "true",
                 "--search-samples" => samples = stoi(&v)?.clamp(1024, 4096),
                 "--db" => db_path = if v == "off" { String::new() } else { v },
@@ -1225,6 +1235,9 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
         if plan.solver == "kestrel-river" {
             engine.set_resolve(iters, 0.02);
             engine.set_resolve_floor(resolve_floor);
+            if let Some(g) = gadget {
+                engine.set_resolve_gadget(g);
+            }
         }
         if plan.solver == "texassolver" {
             engine.set_texassolver(ts);
