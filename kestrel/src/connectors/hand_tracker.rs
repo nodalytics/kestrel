@@ -171,8 +171,15 @@ impl Default for HandTracker {
 }
 
 impl HandTracker {
-    /// Build a tracker with an explicit reconciliation chip tolerance.
+    /// Build a tracker with an explicit reconciliation chip tolerance. A non-finite or negative
+    /// value is clamped to the default (a NaN tolerance would make every `> tol` comparison false
+    /// and defeat the gate); callers that read config should also validate it at load.
     pub fn with_chip_tol(chip_tol: f64) -> Self {
+        let chip_tol = if chip_tol.is_finite() && chip_tol >= 0.0 {
+            chip_tol
+        } else {
+            DEFAULT_CHIP_TOL
+        };
         HandTracker {
             chip_tol,
             ..HandTracker::default()
@@ -289,63 +296,79 @@ impl HandTracker {
         self.seat_order.clear();
     }
 
-    /// Three-state clean-start reconciliation: the pot must equal the chips in front of the dealt-in
-    /// seats plus antes (at a clean start each dealt-in seat's contribution is exactly its posted
-    /// bet, since `start_stack = stack + bet`). `Pass` ONLY when the pot AND the blinds were read,
-    /// EVERY seat's dealt-in status is known, every dealt-in seat's stack AND bet were read, at least
-    /// two seats are dealt in, the chips in front are ONLY the posted blinds (no voluntary pre-action
-    /// — a limp/raise/stray blind rejects the deal), and the pot check passed. `Inconclusive` when
-    /// anything needed is unread. `Fail` when a complete check is out of tolerance OR a seat has
-    /// voluntary chips in front (not a fresh deal).
+    /// Three-state clean-start reconciliation against the POSTED BLINDS, by button-relative position
+    /// (design §8.4; security review R6). A genuine fresh pre-action deal has EXACTLY the small blind
+    /// at its seat, the big blind at its seat, and ZERO in front of everyone else; the pot equals
+    /// SB+BB (+antes). This rejects a limp/open/straddle (an extra or oversized bet) and a pot where
+    /// action already happened — which an "every nonzero bet is some blind, count ≤ 2" check would
+    /// wrongly accept (e.g. heads-up `[bb, bb]`).
+    ///
+    /// `Pass` ONLY when the pot, blinds and button were read, EVERY seat's dealt-in status is known,
+    /// every dealt-in seat's stack+bet were read, ≥2 seats are dealt in, each seat's bet equals its
+    /// button-relative expected blind (0 for non-blinds), and the pot check passed. `Inconclusive`
+    /// when anything needed is unread OR the tolerance is too coarse to tell the blinds apart. `Fail`
+    /// when a bet or the pot is out of tolerance.
     fn clean_start_state(&self, f: &FrameState) -> ReconcileState {
         let Some(pot) = f.pot else {
             return ReconcileState::Inconclusive;
         };
-        // The blinds anchor the "no voluntary action yet" check; without them we cannot tell a fresh
-        // deal from an in-progress pot, so withhold.
-        let (Some(sb), Some(bb)) = (f.sb, f.bb) else {
+        // Blinds + button anchor the position check; without them we cannot validate a fresh deal.
+        let (Some(sb), Some(bb), Some(button)) = (f.sb, f.bb, f.button.as_ref()) else {
             return ReconcileState::Inconclusive;
         };
         let tol = self.chip_tol;
-        let mut sum = 0.0;
-        let mut n = 0u32;
-        let mut nonzero = 0u32;
-        for s in &f.seats {
-            // Every seat's dealt-in status must be KNOWN to baseline the deal (we must not miss a
-            // dealt-in player, nor count one that is out).
-            if s.in_hand.is_none() {
-                return ReconcileState::Inconclusive;
-            }
-            if Self::dealt_in(s) {
-                match (s.stack, s.bet) {
-                    (Some(_), Some(bet)) => {
-                        if bet != 0.0 {
-                            // At a genuine clean start ONLY the blinds are in front: every nonzero
-                            // bet is exactly the SB or the BB. Anything else is voluntary action
-                            // (a limp, an open, a straddle) → this is not a fresh pre-action deal.
-                            nonzero += 1;
-                            if (bet - sb).abs() > tol && (bet - bb).abs() > tol {
-                                return ReconcileState::Fail;
-                            }
-                        }
-                        sum += bet;
-                        n += 1;
-                    }
-                    _ => return ReconcileState::Inconclusive, // a dealt-in seat not fully read
-                }
-            }
-        }
-        if n < 2 {
-            // A real hand has at least two dealt-in seats; fewer read is not a positively
-            // reconcilable deal (likely a mid-read frame), so withhold rather than baseline it.
+        // The tolerance must sit WELL BELOW the blind scale, or blind-equality is meaningless (a
+        // non-blind 0 could read as a blind, or SB as BB). Withhold rather than trust a coarse gate.
+        let gap = (bb - sb).abs();
+        if !(tol.is_finite() && tol >= 0.0) || tol >= sb || (gap > 0.0 && tol >= gap) {
             return ReconcileState::Inconclusive;
         }
-        if nonzero > 2 {
-            // More than two seats with chips in front: at least one limped/called — action already
-            // happened, so this is not a clean pre-action start.
-            return ReconcileState::Fail;
+        // Classify every seat; collect the dealt-in seats in table order. A seat shown OUT
+        // (`in_hand: false`) is accepted only when POSITIVELY out — a read stack of 0 (busted).
+        // A folded-but-chipped (or unread-stack) seat means action already happened (a prior fold)
+        // or is ambiguous → not a clean pre-action deal (R6 #c).
+        let mut dealt: Vec<&SeatFrame> = Vec::new();
+        for s in &f.seats {
+            match s.in_hand {
+                None => return ReconcileState::Inconclusive, // dealt-in status must be known
+                Some(false) => match s.stack {
+                    Some(st) if st <= 0.0 => {} // busted: legitimately out of a fresh deal
+                    _ => return ReconcileState::Inconclusive, // folded-but-chipped / unread ⇒ not clean
+                },
+                Some(true) => dealt.push(s),
+            }
         }
-        let ante_total = f.ante.unwrap_or(0.0) * f64::from(n);
+        let n = dealt.len();
+        if n < 2 {
+            return ReconcileState::Inconclusive; // a real hand has ≥2 dealt-in seats
+        }
+        // Button-relative blind seats (heads-up: the button IS the small blind).
+        let Some(btn) = dealt.iter().position(|s| &s.id == button) else {
+            return ReconcileState::Inconclusive; // button not among the dealt-in seats
+        };
+        let (sb_idx, bb_idx) = if n == 2 {
+            (btn, (btn + 1) % n)
+        } else {
+            ((btn + 1) % n, (btn + 2) % n)
+        };
+        let mut sum = 0.0;
+        for (i, s) in dealt.iter().enumerate() {
+            let (Some(_stack), Some(bet)) = (s.stack, s.bet) else {
+                return ReconcileState::Inconclusive; // a dealt-in seat not fully read
+            };
+            let expected = if i == sb_idx {
+                sb
+            } else if i == bb_idx {
+                bb
+            } else {
+                0.0 // every non-blind seat must have nothing in front at a clean start
+            };
+            if (bet - expected).abs() > tol {
+                return ReconcileState::Fail; // wrong/extra chips in front ⇒ not a fresh pre-action deal
+            }
+            sum += bet;
+        }
+        let ante_total = f.ante.unwrap_or(0.0) * n as f64;
         if (sum + ante_total - pot).abs() <= tol {
             ReconcileState::Pass
         } else {
@@ -815,15 +838,26 @@ mod tests {
     #[test]
     fn busted_seat_has_no_start_stack() {
         let mut t = HandTracker::default();
-        let mut f = clean_preflop(&["Ah", "Kd"]);
-        // seat "3" busted out: stack 0 and not in the hand.
-        f.seats[2] = seat("3", Some(0.0), Some(0.0), Some(false));
-        // only the two dealt-in seats contribute (0 + 5), so the pot is 5 for a blind-consistent,
-        // positively-reconciled deal (this test is about start-stack capture for a busted seat).
-        f.pot = Some(5.0);
+        // heads-up after seat "3" busted: button "1" posts the SB, seat "2" the BB; seat "3" is out
+        // (stack 0 → positively busted). A blind-consistent, positively-reconciled heads-up deal.
+        let f = FrameState {
+            seats: vec![
+                seat("1", Some(195.0), Some(5.0), Some(true)), // button = SB
+                seat("2", Some(90.0), Some(10.0), Some(true)), // BB
+                seat("3", Some(0.0), Some(0.0), Some(false)),  // busted, out
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(15.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
         assert_eq!(t.observe(&f), FrameOutcome::NewHand);
         assert_eq!(t.start_stack("3"), None); // no pre-blind for a seat not in the hand
-        assert_eq!(t.start_stack("1"), Some(200.0)); // the others still captured
+        assert_eq!(t.start_stack("1"), Some(200.0)); // 195 + 5 SB
+        assert_eq!(t.start_stack("2"), Some(100.0)); // 90 + 10 BB
     }
 
     #[test]
@@ -1596,6 +1630,76 @@ mod tests {
         let mut t = HandTracker::default();
         let mut f = clean_preflop(&["Ah", "Kd"]);
         f.seats[0].in_hand = None; // stack read, but dealt-in status unknown
+        assert_eq!(t.observe(&f), FrameOutcome::Inconclusive);
+        assert_eq!(t.hand_id(), None);
+    }
+
+    /// security review R6b #a (HIGH): a limp to the BB is NOT a clean start. Heads-up with both
+    /// seats showing the BB (the SB seat did not post the SB) is rejected by the button-relative
+    /// blind-position check (the old "every nonzero bet is some blind, count ≤ 2" accepted it).
+    #[test]
+    fn heads_up_double_bb_is_not_a_clean_start() {
+        let mut t = HandTracker::default();
+        let f = FrameState {
+            seats: vec![
+                seat("1", Some(190.0), Some(10.0), Some(true)), // button: should post SB 5, shows 10
+                seat("2", Some(90.0), Some(10.0), Some(true)),  // BB 10
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(20.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+    }
+
+    /// security review R6b #b: a chip tolerance that is not well below the blind scale cannot tell
+    /// the blinds apart, so the clean-start check is withheld (Inconclusive), never trusted.
+    #[test]
+    fn coarse_tolerance_withholds_the_clean_start() {
+        let mut t = HandTracker::with_chip_tol(6.0); // ≥ SB (5) and ≥ the blind gap (5)
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert_eq!(t.hand_id(), None);
+    }
+
+    /// `with_chip_tol` clamps a non-finite/negative tolerance to the default (a NaN tolerance would
+    /// make every `> tol` comparison false and defeat the gate).
+    #[test]
+    fn with_chip_tol_clamps_a_bad_tolerance() {
+        assert_eq!(
+            HandTracker::with_chip_tol(f64::NAN).chip_tol,
+            DEFAULT_CHIP_TOL
+        );
+        assert_eq!(HandTracker::with_chip_tol(-5.0).chip_tol, DEFAULT_CHIP_TOL);
+        assert_eq!(HandTracker::with_chip_tol(2.0).chip_tol, 2.0);
+    }
+
+    /// security review R6b #c: a seat shown out (`in_hand: false`) with chips still behind (a prior
+    /// fold, not a bust) means action already happened — not a fresh pre-action deal.
+    #[test]
+    fn a_folded_but_chipped_seat_is_not_a_clean_start() {
+        let mut t = HandTracker::default();
+        let f = FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(false)), // folded pre-frame, still chipped
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(90.0), Some(10.0), Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(15.0),
+            button: Some("2".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
         assert_eq!(t.observe(&f), FrameOutcome::Inconclusive);
         assert_eq!(t.hand_id(), None);
     }

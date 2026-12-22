@@ -687,12 +687,25 @@ impl DesktopTransport {
         // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
         // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
         // the state doc stays M1-identical.
-        let tracker = tr
-            .get("tracker")
-            .map(|t| match t.get("chip_tol").and_then(Value::as_f64) {
-                Some(tol) => HandTracker::with_chip_tol(tol),
-                None => HandTracker::default(),
-            });
+        let tracker = match tr.get("tracker") {
+            None => None,
+            Some(t) => match t.get("chip_tol") {
+                None => Some(HandTracker::default()),
+                // validate the tolerance at LOAD: a non-finite or negative chip_tol would defeat the
+                // reconciliation comparisons (NaN compares false ⇒ nothing ever Fails) — reject it.
+                Some(v) => {
+                    let tol = v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| {
+                            format!(
+                                "transport.tracker.chip_tol must be a finite, non-negative number, got {v}"
+                            )
+                        })?;
+                    Some(HandTracker::with_chip_tol(tol))
+                }
+            },
+        };
 
         Ok(DesktopTransport {
             backend,
