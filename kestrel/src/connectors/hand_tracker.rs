@@ -777,6 +777,87 @@ mod tests {
     }
 
     #[test]
+    fn mid_hand_join_starts_no_hand_then_recovers_on_a_clean_deal() {
+        let mut t = HandTracker::default();
+        // joined mid-hand: the first frame already has a flop.
+        let mut mid = clean_preflop(&["Ah", "Kd"]);
+        mid.board = vec!["2c".into(), "7d".into(), "9h".into()];
+        t.observe(&mid);
+        assert_eq!(t.hand_id(), None);
+        assert!(t.actions().is_empty());
+        // the next deal arrives clean (empty board, hole read) → the tracker recovers.
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        assert_eq!(t.hand_id(), Some("1".into()));
+    }
+
+    #[test]
+    fn over_bb_bet_on_the_first_frame_starts_no_hand() {
+        let mut t = HandTracker::default();
+        // board empty and hole read, but a seat has already put in MORE than the big blind →
+        // voluntary action already happened → we joined mid-hand, not at a clean deal.
+        let mut f = clean_preflop(&["Ah", "Kd"]);
+        f.seats[0] = seat("1", Some(140.0), Some(60.0), Some(true)); // 60 > bb 10
+        t.observe(&f);
+        assert_eq!(t.hand_id(), None);
+        assert!(t.actions().is_empty());
+    }
+
+    #[test]
+    fn board_reset_with_a_big_pot_is_a_misread_not_a_deal() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"])); // hand 1
+                                                  // a preflop open to 60 so there is a log (and a built-up pot) to preserve.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(200.0), Some(0.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(40.0), Some(60.0), Some(true)),
+        ]));
+        // to the flop: a new street, current bets back to 0, but the pot carries the preflop money.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(40.0), Some(0.0), Some(true)),
+            ],
+        ));
+        let before = t.actions().to_vec();
+        assert_eq!(before.len(), 1); // the preflop open raise
+                                     // a transient misread: the community cards flicker to empty, current bets read 0, hole
+                                     // unchanged — but the pot is far beyond the blinds. The secondary/board-reset guard treats
+                                     // this as a mid-hand board MISREAD, not a fresh deal: no new hand, and the log is preserved
+                                     // (no seat bet exceeds the bb here, so only the pot guard can reject it).
+        t.observe(&FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(40.0), Some(0.0), Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(135.0), // ≫ sb+bb+ante (+bb) = 30
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        });
+        assert_eq!(t.hand_id(), Some("1".into())); // still hand 1 — not a new deal
+        assert_eq!(t.actions(), before.as_slice()); // log preserved, no spurious action
+    }
+
+    #[test]
+    fn unread_stack_or_bet_captures_no_start_stack() {
+        let mut t = HandTracker::default();
+        let mut f = clean_preflop(&["Ah", "Kd"]);
+        f.seats[1] = seat("2", None, Some(5.0), Some(true)); // stack unread
+        f.seats[2] = seat("3", Some(90.0), None, Some(true)); // bet unread
+        t.observe(&f);
+        assert_eq!(t.start_stack("1"), Some(200.0)); // both read → captured
+        assert_eq!(t.start_stack("2"), None); // stack unread → withheld
+        assert_eq!(t.start_stack("3"), None); // bet unread → withheld
+    }
+
+    #[test]
     fn mid_hand_first_frame_starts_no_hand() {
         // a first frame with a flopped board is a mid-hand join: no clean start, no hand id.
         let mut t = HandTracker::default();
