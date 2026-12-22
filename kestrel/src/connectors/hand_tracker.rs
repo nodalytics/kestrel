@@ -375,6 +375,17 @@ impl HandTracker {
         let (sb, bb, derived) = match (f.sb, f.bb) {
             (Some(sb), Some(bb)) => (sb, bb, false),
             _ if self.derive_blinds => {
+                // A derived clean start needs a NON-BLIND dealt-in seat to witness "no action yet"
+                // (the empty-seat guard below). Heads-up (n == 2) BOTH dealt-in seats are blinds, so
+                // that guard is vacuous — AND the pot cross-check is vacuous too, because ACR's pot is
+                // the sum of the in-front bets, so `pot == sb + bb` holds for ANY reading. Nothing
+                // internal then separates a fresh `[sb, bb]` from a mid-action `[x, y]` with
+                // `x + y == pot` (a 3-bet or limp-raise). Without an external blind anchor that is
+                // unverifiable, so fail closed: decline a derived heads-up start (idle) until a
+                // blind-level anchor carried from a prior validated (3-max) deal is added.
+                if n < 3 {
+                    return ReconcileState::Inconclusive;
+                }
                 let (Some(sb), Some(bb)) = (dealt[sb_idx].bet, dealt[bb_idx].bet) else {
                     return ReconcileState::Inconclusive; // a blind seat's bet unread ⇒ cannot derive
                 };
@@ -393,13 +404,11 @@ impl HandTracker {
         if sb > bb + tol {
             return ReconcileState::Fail;
         }
-        // Derived clean start requires DISTINCT blinds. A real small blind is strictly below the big
-        // blind, so EQUAL blind-position bets are a limp (SB completed to the BB) or a raised-and-
-        // called pot — mid-action, not a fresh deal. Heads-up BOTH dealt-in seats are the blinds, so
-        // there is no non-blind seat to catch this and the pot cross-check alone would accept any
-        // matched pot: this is the guard that rejects a heads-up `[bb, bb]` (security review). The
-        // read-blind path keeps `sb <= bb` — its external blind values catch a limp via the per-seat
-        // check below, and some formats post equal forced bets, which must not be rejected there.
+        // Derived clean start requires DISTINCT blinds (a real small blind is strictly below the big
+        // blind). With heads-up already declined above (no non-blind witness), this catches an n>=3
+        // mis-read where the two blind seats read EQUAL (e.g. the SB mis-read as the BB) — a garble,
+        // not a fresh deal. The read-blind path keeps `sb <= bb` (its external blinds catch a limp via
+        // the per-seat check below, and some formats post equal forced bets, which must not be rejected).
         if derived && bb - sb <= tol {
             return ReconcileState::Fail;
         }
@@ -1014,54 +1023,65 @@ mod tests {
     }
 
     #[test]
-    fn derives_blinds_heads_up_when_undisplayed() {
-        // Heads-up: the button posts the SB. With the blinds undisplayed, derive SB from the button
-        // seat's bet and BB from the other — the busted third seat is out of a fresh deal.
-        let mut t = HandTracker::default().derive_blinds_from_bets(true);
-        let f = FrameState {
+    fn derived_heads_up_start_is_declined_without_an_anchor() {
+        // Heads-up (2 dealt-in seats) BOTH seats are blinds, so the empty-seat guard is vacuous AND
+        // the pot == sum(bets) cross-check is vacuous — a mid-action frame (a limp [10,10], or a
+        // distinct 3-bet / limp-raise like [10,30] or [30,90] whose pot matches) is indistinguishable
+        // from a fresh deal without an external blind anchor. So a DERIVED heads-up clean start is
+        // declined (Inconclusive, idle) regardless of the bets, including a would-be-legit [5,10]. A
+        // READ-blind heads-up deal still starts (see busted_seat_has_no_start_stack) — its blinds are
+        // external.
+        let hu = |sb_bet: f64, bb_bet: f64, pot: f64| FrameState {
             seats: vec![
-                seat("1", Some(195.0), Some(5.0), Some(true)), // button = SB
-                seat("2", Some(90.0), Some(10.0), Some(true)), // BB
-                seat("3", Some(0.0), Some(0.0), Some(false)),  // busted, out
+                seat("1", Some(200.0 - sb_bet), Some(sb_bet), Some(true)), // button = SB
+                seat("2", Some(200.0 - bb_bet), Some(bb_bet), Some(true)), // BB
+                seat("3", Some(0.0), Some(0.0), Some(false)),              // busted, out
             ],
             board: vec![],
             hole: vec!["Ah".into(), "Kd".into()],
-            pot: Some(15.0),
+            pot: Some(pot),
             button: Some("1".into()),
             sb: None,
             bb: None,
             ante: None,
         };
-        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
-        assert_eq!(t.start_stack("1"), Some(200.0)); // 195 + 5 SB
-        assert_eq!(t.start_stack("2"), Some(100.0)); // 90 + 10 BB
-        assert_eq!(t.start_stack("3"), None);
+        for (s, b, p) in [
+            (5.0, 10.0, 15.0),   // would-be-legit blinds
+            (10.0, 10.0, 20.0),  // limp (SB completed to the BB)
+            (10.0, 30.0, 40.0),  // distinct mid-action (security review)
+            (30.0, 90.0, 120.0), // distinct mid-action (security review)
+        ] {
+            let mut t = HandTracker::default().derive_blinds_from_bets(true);
+            assert_eq!(
+                t.observe(&hu(s, b, p)),
+                FrameOutcome::Inconclusive,
+                "derived heads-up [{s}, {b}] pot {p} must be declined (no anchor)"
+            );
+            assert_eq!(t.hand_id(), None);
+        }
     }
 
     #[test]
-    fn derived_heads_up_rejects_equal_blind_bets() {
-        // Heads-up, blinds undisplayed: BOTH dealt-in seats are blind seats, so there is no non-blind
-        // seat to catch mid-action and the pot cross-check passes for ANY matched pot. A limp (SB
-        // completes to the BB) or a raised-and-called pot shows EQUAL bets. A real heads-up deal
-        // always has DISTINCT blinds (SB < BB), so equal blind-position bets are mid-action, NOT a
-        // fresh deal — the derived path must reject them (security review: the heads-up `[bb, bb]`
-        // trap the read-blind path avoids via its external blind reference).
+    fn derived_three_max_rejects_equal_blind_bets() {
+        // With a non-blind witness (n>=3) the derived path runs. A mis-read where the two blind seats
+        // read EQUAL (here the SB mis-read as the BB) is a garble, not a fresh deal — the distinctness
+        // guard rejects it even though the button witnesses "no action" and the pot matches.
         let mut t = HandTracker::default().derive_blinds_from_bets(true);
-        let limp = FrameState {
+        let f = FrameState {
             seats: vec![
-                seat("1", Some(190.0), Some(10.0), Some(true)), // button/SB completed to the BB
-                seat("2", Some(90.0), Some(10.0), Some(true)),  // BB checked
-                seat("3", Some(0.0), Some(0.0), Some(false)),   // busted, out
+                seat("1", Some(200.0), Some(0.0), Some(true)), // button, empty (witness)
+                seat("2", Some(90.0), Some(10.0), Some(true)), // SB seat mis-read as 10
+                seat("3", Some(90.0), Some(10.0), Some(true)), // BB seat 10
             ],
             board: vec![],
             hole: vec!["Ah".into(), "Kd".into()],
-            pot: Some(20.0), // 10 + 10 — matches, but it is NOT a fresh deal
+            pot: Some(20.0),
             button: Some("1".into()),
             sb: None,
             bb: None,
             ante: None,
         };
-        assert_eq!(t.observe(&limp), FrameOutcome::NoHand);
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand); // distinctness => Fail => drop => NoHand
         assert_eq!(t.hand_id(), None);
     }
 
