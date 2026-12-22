@@ -9,6 +9,7 @@ pub mod digit_vision;
 pub mod gateway;
 pub mod gossip;
 pub mod grind;
+pub mod hand_tracker;
 pub mod http;
 pub use crate::core::json_util;
 pub mod observe_score;
