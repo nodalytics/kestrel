@@ -35,7 +35,7 @@ events:
     table_joined:
       reset: [/stacks]
       index: {/stacks: {at: /players, key: /seat, value: /stack}}
-      set: {/me: /seat}
+      set: {/me: /seat, /table: /table_id}
     player_joined: {set: {"/stacks/{seat}": /stack}}
     player_left: {unset: ["/stacks/{seat}"]}
     hand_start:
@@ -59,6 +59,7 @@ events:
 
 fields:                        # read from the table document
   me: /me
+  table: /table                # this table's id (table_joined): names the in-play hands shared at it
   hand: /hand
   players: {at: /start, entries: {id: "$key", stack: "$value"}}
   button: /button

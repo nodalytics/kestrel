@@ -34,8 +34,8 @@ from ninemax_platform import BOTS  # noqa: E402
 
 
 class Session:
-    def __init__(self, ws, a, rng, memory):
-        self.ws, self.a, self.rng, self.memory = ws, a, rng, memory
+    def __init__(self, ws, a, rng, memory, table_id):
+        self.ws, self.a, self.rng, self.memory, self.table_id = ws, a, rng, memory, table_id
         self.t, self.token = None, None
 
     async def send(self, m):
@@ -56,7 +56,7 @@ class Session:
             if self.t is not None:
                 return await self.send({"type": "error", "code": "already_seated"})
             self.t = MTT(str(m.get("name", "kestrel")), self.a.tables, self.a.paid, self.rng, self.a.field == "on",
-                         memory=self.memory)  # fmt: skip
+                         memory=self.memory, table=self.table_id)  # fmt: skip
             return await self.push()
         if kind != "action":
             return await self.send({"type": "error", "code": "unknown_message", "message": str(kind)})
@@ -92,12 +92,15 @@ async def main():
     if a.bots:
         BOTS[:] = a.bots.split(",")
     rng, memory = random.Random(a.seed), {}
+    tables_n = 0  # each connection is a new table; its id names the in-play hands at it
 
     async def handler(ws):
+        nonlocal tables_n
         if not hmac.compare_digest(ws.request.headers.get("Authorization", ""), f"Bearer {a.key}"):
             await ws.send(json.dumps({"type": "error", "code": "auth_failed", "message": "invalid key"}))
             return await ws.close(4001, "auth_failed")
-        s = Session(ws, a, rng, memory)
+        tables_n += 1
+        s = Session(ws, a, rng, memory, table_id=f"t-{tables_n}")
         async for raw in ws:
             try:
                 m = json.loads(raw)

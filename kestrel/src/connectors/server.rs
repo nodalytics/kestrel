@@ -1640,6 +1640,7 @@ fn table_thread(
         store: c.db.clone(),
         out_dir: format!("{}/{}-{}", c.o.out, t.id, t.spec.name),
         seed: (t.id as u64).wrapping_mul(7919),
+        gossip: c.gossip.clone(),
         ..Default::default()
     };
     if ["search", "search-robust", "search-exploit"].contains(&t.solver.as_str()) {

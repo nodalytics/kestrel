@@ -26,6 +26,7 @@ session:
 
 fields:                        # where each part of the table state is (JSON pointers)
   me: /you                     # our player id; or {value: "${env:KESTREL_..._USER}"} when the state does not say
+  table: /table                # this table's id: names the in-play hands shared at it
   hand: /hand/id
   players: {at: /hand/players, items: {id: /name, stack: /start_stack}}   # seat order, chips at the hand's start
   button: /hand/button

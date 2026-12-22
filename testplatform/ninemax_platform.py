@@ -72,7 +72,8 @@ def strength(hole, board):
 
 
 class Tournament:
-    def __init__(self, name, players, rng, ante=True, outbox=None, memory=None):
+    def __init__(self, name, players, rng, ante=True, outbox=None, memory=None, table=None):
+        self.table = table  # this table's id: it names the in-play hands Kestrels share at it
         self.use_ante, self.outbox, self.board_seen, self.last = ante, outbox, 0, None
         self.memory = (
             memory if memory is not None else {}
@@ -411,12 +412,14 @@ class Tournament:
         alive = len(self.ring)
         if self.me in self.places:
             p = self.places[self.me]
-            return {"you": self.me, "finished": True, "place": p, "prize": PAYOUTS[p - 1] if p <= len(PAYOUTS) else 0,
+            return {"you": self.me, "table": self.table, "finished": True, "place": p,
+                    "prize": PAYOUTS[p - 1] if p <= len(PAYOUTS) else 0,
                     "chips": self.chips.get(self.me, 0), "hands": self.hands}  # fmt: skip
         st = self.state
         i = self.order.index(self.me)
         return {
             "you": self.me,
+            "table": self.table,
             "finished": False,
             "last_hand": self.last,
             "payouts": PAYOUTS[:alive],
@@ -451,16 +454,19 @@ class Platform:
             {},
         )
         self.memory = {}  # the bots' state across tournaments
+        self.tables_n = 0  # each join makes a new table; its id names the in-play hands at it
 
     def handle(self, method, path, q, body):
         with self.lock:
             if method == "POST" and path == "/join":
                 tok = secrets.token_hex(8)
+                self.tables_n += 1
                 self.t[tok] = Tournament(
                     str(body.get("name", "kestrel")),
                     self.players,
                     self.rng,
                     memory=self.memory,
+                    table=f"t-{self.tables_n}",
                 )
                 return {"token": tok}
             t = self.t.get(

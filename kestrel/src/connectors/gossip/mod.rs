@@ -17,7 +17,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -86,7 +86,24 @@ pub struct Gossip {
     sink: Mutex<Option<EventSink>>,
     /// live events seen: id -> when, so each is delivered and relayed once
     seen_live: Mutex<HashMap<[u8; 16], i64>>,
+    /// in-play hands received from peers, memory only (not stored): (platform, table, hand) -> (when,
+    /// the seat's platform id -> its hole cards)
+    inplay: Mutex<BTreeMap<InPlayKey, InPlayTable>>,
 }
+
+/// one in-play inbox entry: when it was last seen, and the seat's platform id -> its hole cards
+type InPlayTable = (i64, BTreeMap<String, [String; 2]>);
+
+/// which (platform, table, hand) an in-play event describes
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InPlayKey {
+    pub platform: String,
+    pub table: String,
+    pub hand: String,
+}
+
+/// the live topic of in-play hand events
+pub const INPLAY_TOPIC: &str = "inplay";
 
 pub fn now_ms() -> i64 {
     SystemTime::now()
@@ -266,6 +283,7 @@ impl Gossip {
             net,
             sink: Mutex::new(None),
             seen_live: Mutex::new(HashMap::new()),
+            inplay: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -761,6 +779,22 @@ impl Gossip {
                 return None;
             }
         }
+        if l.topic == INPLAY_TOPIC {
+            if let Some((key, id, cards)) = inplay_envelope(&data) {
+                let mut g = lock(&self.inplay);
+                match g.get_mut(&key) {
+                    Some(e) => {
+                        e.0 = now;
+                        e.1.insert(id, cards);
+                    }
+                    None => {
+                        let mut seats = BTreeMap::new();
+                        seats.insert(id, cards);
+                        g.insert(key, (now, seats));
+                    }
+                }
+            }
+        }
         self.emit(
             json!({"type": "gossip", "event": "live", "origin": hex(&l.origin), "topic": l.topic,
                          "data": data, "at": l.at}),
@@ -770,6 +804,24 @@ impl Gossip {
         }
         l.hops -= 1;
         Some(l)
+    }
+
+    /// the in-play hands peers published for one (platform, table, hand): the seat's platform id ->
+    /// its hole cards. Nothing here is stored; an entry is kept only while hands are still arriving,
+    /// so a hand never leaks into the next one.
+    pub fn inplay(&self, key: &InPlayKey) -> BTreeMap<String, [String; 2]> {
+        let now = now_ms();
+        let mut g = lock(&self.inplay);
+        g.retain(|_, (at, _)| now - *at <= 2 * LIVE_SKEW_MS);
+        if g.len() > 512 {
+            let mut order: Vec<(InPlayKey, i64)> =
+                g.iter().map(|(k, (at, _))| (k.clone(), *at)).collect();
+            order.sort_by_key(|(_, at)| *at);
+            for (k, _) in order.into_iter().take(g.len() - 512) {
+                g.remove(&k);
+            }
+        }
+        g.get(key).map(|(_, m)| m.clone()).unwrap_or_default()
     }
 
     // ---- what the local API shows ----
@@ -853,6 +905,34 @@ impl Gossip {
         let info = result?;
         Ok(json!({"installed": info.name, "from": origin}))
     }
+}
+
+/// an in-play envelope: the emitter's own two cards for a (platform, table, hand), named by its own
+/// platform id — an event can carry no other seat's cards, so pinning it can only ever pin a Kestrel
+fn inplay_envelope(v: &Value) -> Option<(InPlayKey, String, [String; 2])> {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(|x| x.to_string());
+    let key = InPlayKey {
+        platform: s("platform")?,
+        table: s("table")?,
+        hand: s("hand")?,
+    };
+    if key.platform.is_empty() || key.table.is_empty() || key.hand.is_empty() {
+        return None;
+    }
+    let id = s("id")?;
+    if id.is_empty() {
+        return None;
+    }
+    let cards = v.get("cards")?.as_array()?;
+    if cards.len() != 2 {
+        return None;
+    }
+    let c0 = cards[0].as_str()?;
+    let c1 = cards[1].as_str()?;
+    if c0 == c1 || body::card_byte(c0).is_none() || body::card_byte(c1).is_none() {
+        return None;
+    }
+    Some((key, id, [c0.to_string(), c1.to_string()]))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {

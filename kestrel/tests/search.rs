@@ -8,6 +8,7 @@ use kestrel::core::buckets::{bucket_of, buckets_init, river_board, river_bucket}
 use kestrel::core::icm::{end_stacks, icm};
 use kestrel::core::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
 use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
+use kestrel::core::ninemax_spot::{ninemax_decide, NMAction, NMPlayer, NMSpot};
 use kestrel::core::random::{discrete, Mt64};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -351,4 +352,172 @@ fn river_buckets_by_board_are_bucket_of() {
         );
     }
     assert_eq!(checked, 1200);
+}
+
+/// in play: a co-seated Kestrel's hand is published to the fleet and pinned exactly — the search deals it to
+/// that seat in every deal, stops reading the seat, and the hero's call tracks the pinned hand
+fn part_inplay(c: &mut Checks, data: &str) -> Result<(), String> {
+    println!("inplay");
+    let net = Net::load(&format!("{data}/models/ninemax/nm25"))?;
+    let pin = |seat: usize, cards: [i32; 2]| {
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(seat, cards);
+        m
+    };
+    for (s0, s1) in [(30i64, 30i64), (12i64, 30i64)] {
+        let sp = shove_spot(&net, 0.0, s0, s1)?;
+        let opp = sp.hist[0].seat;
+        let cfg = |known: std::collections::BTreeMap<usize, [i32; 2]>| SearchConfig {
+            samples: 256,
+            min_ess: 0.0,
+            known,
+            ..Default::default()
+        };
+        let free = ninemax_search(
+            &net,
+            &sp.t,
+            &sp.ctx,
+            &sp.hist,
+            sp.hero,
+            [0, 5],
+            &[],
+            &cfg(std::collections::BTreeMap::new()),
+        )?;
+        // As Ah = 12*4+3, 12*4+2; 7s 2h = 5*4+3, 0*4+2
+        let aa = ninemax_search(
+            &net,
+            &sp.t,
+            &sp.ctx,
+            &sp.hist,
+            sp.hero,
+            [0, 5],
+            &[],
+            &cfg(pin(opp, [51, 50])),
+        )?;
+        let low = ninemax_search(
+            &net,
+            &sp.t,
+            &sp.ctx,
+            &sp.hist,
+            sp.hero,
+            [0, 5],
+            &[],
+            &cfg(pin(opp, [23, 2])),
+        )?;
+        c.check(
+            aa.ess == 256.0 && low.ess == 256.0,
+            &format!(
+                "{s0}bb vs {s1}bb: a pinned seat is not read, its moves carry no weight (ess {}/256)",
+                aa.ess
+            ),
+        );
+        c.check(
+            aa.q[1] < low.q[1],
+            &format!(
+                "{s0}bb vs {s1}bb: calling into a pinned AA is worth {:.4} bb, into a pinned 72o {:.4} bb",
+                aa.q[1],
+                low.q[1]
+            ),
+        );
+        c.check(
+            (aa.q[1] - free.q[1]).abs() > 1e-3,
+            &format!(
+                "{s0}bb vs {s1}bb: pinning the opponent to AA moves the call from {:.4} to {:.4} bb",
+                free.q[1],
+                aa.q[1]
+            ),
+        );
+        for (why, seat) in [("the hero", sp.hero), ("an empty seat", 3usize)] {
+            let e = ninemax_search(
+                &net,
+                &sp.t,
+                &sp.ctx,
+                &sp.hist,
+                sp.hero,
+                [0, 5],
+                &[],
+                &cfg(pin(seat, [51, 50])),
+            );
+            c.check(
+                matches!(&e, Err(x) if x.contains("a known hand is not a seated opponent")),
+                &format!("{s0}bb vs {s1}bb: pinning {why} is refused: {e:?}"),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn search_inplay() {
+    let data = setup();
+    let mut c = Checks::new();
+    part_inplay(&mut c, &data).expect("search");
+    c.finish();
+}
+
+/// a published hand that names nobody at the table is refused, not dealt
+#[test]
+fn a_known_hand_that_is_not_seated_is_refused() {
+    let data = setup();
+    let net = Net::load(&format!("{data}/models/ninemax/nm25")).expect("nm25");
+    let sp = NMSpot {
+        players: vec![
+            NMPlayer {
+                id: "A".into(),
+                stack: 3000.0,
+                bounty: 0.0,
+            },
+            NMPlayer {
+                id: "B".into(),
+                stack: 3000.0,
+                bounty: 0.0,
+            },
+            NMPlayer {
+                id: "C".into(),
+                stack: 3000.0,
+                bounty: 0.0,
+            },
+        ],
+        button: "B".into(),
+        me: "A".into(),
+        sb: 25.0,
+        bb: 50.0,
+        hole: ["8s".into(), "Ks".into()],
+        actions: vec![
+            NMAction {
+                player: "B".into(),
+                street: 0,
+                kind: "check".into(),
+                to: 0.0,
+                add: -1.0,
+                left: -1.0,
+            },
+            NMAction {
+                player: "C".into(),
+                street: 0,
+                kind: "call".into(),
+                to: 50.0,
+                add: -1.0,
+                left: -1.0,
+            },
+        ],
+        known: {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("D".to_string(), ["Ah".to_string(), "Kd".to_string()]);
+            m
+        },
+        ..Default::default()
+    };
+    let cfg = SearchConfig {
+        samples: 64,
+        min_ess: 0.0,
+        ..Default::default()
+    };
+    let adv = ninemax_decide(&net, &sp, Some(&cfg)).expect("decide");
+    assert!(
+        adv.error
+            .contains("a known hand for D is not a seated opponent"),
+        "the spot was not refused: {:?}",
+        adv.error
+    );
 }
