@@ -111,8 +111,68 @@ impl HandTracker {
     pub fn observe(&mut self, frame: &FrameState) {
         if self.is_new_hand(frame) {
             self.begin_hand(frame);
+            return;
         }
-        // Attribution (streets, folds, bet/raise/call, check-around) lands in Tasks 3–4.
+        if !self.started {
+            return; // no clean-started hand to attribute against
+        }
+        self.attribute(frame);
+    }
+
+    /// Attribute this frame's per-seat deltas to actions (design §8.4). Single-street here; street
+    /// transitions, the check-around and clockwise multi-action ordering land in Task 4.
+    fn attribute(&mut self, f: &FrameState) {
+        for s in &f.seats {
+            let id = &s.id;
+            let was_in = self.in_hand.get(id).copied().unwrap_or(false);
+            // A fold: a seat that was in the hand and is now CONFIDENTLY out. An unread/ambiguous
+            // in-hand signal (`None`) leaves the seat UNCHANGED — never a fold on a weak read.
+            if was_in && s.in_hand == Some(false) {
+                self.actions.push(SynthAction {
+                    player: id.clone(),
+                    street: self.street,
+                    kind: ActKind::Fold,
+                    to: None,
+                    left: None,
+                });
+                self.in_hand.insert(id.clone(), false);
+                continue;
+            }
+            let still_in = s.in_hand.unwrap_or(was_in);
+            // out of the hand, or an unread bet → no bet attribution (never a fabricated `to`).
+            let Some(cur) = s.bet.filter(|_| still_in) else {
+                continue;
+            };
+            let last = self.last_bet.get(id).copied().unwrap_or(0.0);
+            if cur <= last {
+                continue; // no rise → nothing to attribute this frame
+            }
+            let prev_max = self.street_max;
+            let (kind, left) = if cur > prev_max {
+                self.street_max = cur;
+                // all-in refinement: a new-max bet/raise that empties the actor's stack is an
+                // all-in. If the stack-to-zero is not read, the plain bet/raise still stands.
+                if s.stack == Some(0.0) {
+                    (ActKind::Allin, Some(0.0))
+                } else if prev_max <= 0.0 {
+                    (ActKind::Bet, None)
+                } else {
+                    (ActKind::Raise, None)
+                }
+            } else {
+                // rose only to (or below) the current max: a call — including a short all-in call,
+                // which stays a `call` (its `to` < max), never an `allin` (design §8.5).
+                (ActKind::Call, None)
+            };
+            self.actions.push(SynthAction {
+                player: id.clone(),
+                street: self.street,
+                kind,
+                to: Some(cur),
+                left,
+            });
+            self.last_bet.insert(id.clone(), cur);
+        }
     }
 
     /// Forget the current hand entirely (`hand_id()` returns to `None`).
@@ -294,6 +354,192 @@ mod tests {
         t.observe(&f);
         assert_eq!(t.start_stack("3"), None); // no pre-blind for a seat not in the hand
         assert_eq!(t.start_stack("1"), Some(200.0)); // the others still captured
+    }
+
+    /// a preflop frame (board empty, hole unchanged so it is NOT a new deal) with the given seats.
+    fn preflop_with(seats: Vec<SeatFrame>) -> FrameState {
+        FrameState {
+            seats,
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: None,
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        }
+    }
+
+    #[test]
+    fn open_raise_fold_call_single_actions() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"])); // BTN "1" 0, SB "2" 5, BB "3" 10
+                                                  // seat 3 opens to 60.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(200.0), Some(0.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(40.0), Some(60.0), Some(true)),
+        ]));
+        // seat 2 folds.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(200.0), Some(0.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(false)),
+            seat("3", Some(40.0), Some(60.0), Some(true)),
+        ]));
+        // seat 1 calls to 60.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(140.0), Some(60.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(false)),
+            seat("3", Some(40.0), Some(60.0), Some(true)),
+        ]));
+        assert_eq!(
+            t.actions(),
+            &[
+                SynthAction {
+                    player: "3".into(),
+                    street: 0,
+                    kind: ActKind::Raise,
+                    to: Some(60.0),
+                    left: None
+                },
+                SynthAction {
+                    player: "2".into(),
+                    street: 0,
+                    kind: ActKind::Fold,
+                    to: None,
+                    left: None
+                },
+                SynthAction {
+                    player: "1".into(),
+                    street: 0,
+                    kind: ActKind::Call,
+                    to: Some(60.0),
+                    left: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn three_bet_single_actions() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // seat 3 raises to 60.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(200.0), Some(0.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(40.0), Some(60.0), Some(true)),
+        ]));
+        // seat 1 three-bets to 180.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(20.0), Some(180.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(40.0), Some(60.0), Some(true)),
+        ]));
+        // seat 3 calls to 180.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(20.0), Some(180.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(10.0), Some(180.0), Some(true)),
+        ]));
+        assert_eq!(
+            t.actions(),
+            &[
+                SynthAction {
+                    player: "3".into(),
+                    street: 0,
+                    kind: ActKind::Raise,
+                    to: Some(60.0),
+                    left: None
+                },
+                SynthAction {
+                    player: "1".into(),
+                    street: 0,
+                    kind: ActKind::Raise,
+                    to: Some(180.0),
+                    left: None
+                },
+                SynthAction {
+                    player: "3".into(),
+                    street: 0,
+                    kind: ActKind::Call,
+                    to: Some(180.0),
+                    left: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn allin_raise_emits_allin_with_left_zero() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // seat 3 shoves: bet rises to a new max AND its stack is read 0.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(200.0), Some(0.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(0.0), Some(100.0), Some(true)),
+        ]));
+        assert_eq!(
+            t.actions(),
+            &[SynthAction {
+                player: "3".into(),
+                street: 0,
+                kind: ActKind::Allin,
+                to: Some(100.0),
+                left: Some(0.0)
+            }]
+        );
+    }
+
+    #[test]
+    fn short_allin_call_below_max_is_a_call_not_allin() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // seat 1 raises big to 100.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(100.0), Some(100.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(90.0), Some(10.0), Some(true)),
+        ]));
+        // seat 2 is all-in for only 40 (below the 100 max): a short all-in CALL, not `allin`.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(100.0), Some(100.0), Some(true)),
+            seat("2", Some(0.0), Some(40.0), Some(true)),
+            seat("3", Some(90.0), Some(10.0), Some(true)),
+        ]));
+        assert_eq!(
+            t.actions(),
+            &[
+                SynthAction {
+                    player: "1".into(),
+                    street: 0,
+                    kind: ActKind::Raise,
+                    to: Some(100.0),
+                    left: None
+                },
+                SynthAction {
+                    player: "2".into(),
+                    street: 0,
+                    kind: ActKind::Call,
+                    to: Some(40.0),
+                    left: None
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn unread_rising_bet_attributes_no_action() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // seat 3's bet is unread (None) — no action may be attributed, no `to` fabricated.
+        t.observe(&preflop_with(vec![
+            seat("1", Some(200.0), Some(0.0), Some(true)),
+            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("3", Some(40.0), None, Some(true)),
+        ]));
+        assert!(t.actions().is_empty());
     }
 
     #[test]
