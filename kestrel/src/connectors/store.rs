@@ -142,12 +142,12 @@ CREATE TABLE IF NOT EXISTS game_results (
   edge REAL NOT NULL           -- realized edge in ev units, for the prior
 );
 CREATE INDEX IF NOT EXISTS game_results_by_format ON game_results(format, id);
-INSERT OR IGNORE INTO meta VALUES ('schema', '3');
-UPDATE meta SET value = '3' WHERE key = 'schema';
+INSERT OR IGNORE INTO meta VALUES ('schema', '4');
+UPDATE meta SET value = '4' WHERE key = 'schema';
 "#;
 
 /// the schema this build writes; a database from a newer build is refused, not relabelled (a rollback after a deploy)
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 fn begin_session_in(
     c: &Connection,
@@ -228,6 +228,18 @@ fn add_hand_in(c: &Connection, session: i64, h: &Value) -> Result<i64, String> {
     Ok(c.last_insert_rowid())
 }
 
+/// practice hands recorded twice in one session: before table ids continued across restarts, a new table reused an
+/// old one's folder, session row and seed, and so replayed its tournaments exactly. Keeps the first copy. Only
+/// practice: a platform's records can match without being one hand (the same cards folded the same way)
+fn dedupe_practice_in(c: &Connection) -> Result<usize, String> {
+    c.execute(
+        "DELETE FROM hands WHERE connector = 'practice' AND id NOT IN \
+         (SELECT MIN(id) FROM hands WHERE connector = 'practice' GROUP BY session_id, data)",
+        [],
+    )
+    .map_err(db)
+}
+
 /// BEGIN, the work, then COMMIT, or ROLLBACK and the error
 fn in_transaction<T>(
     c: &Connection,
@@ -286,6 +298,7 @@ impl Store {
             )
             .map_err(db)?
             > 0;
+        let mut old = SCHEMA_VERSION;
         if has_meta {
             let v: Option<String> = c
                 .query_row("SELECT value FROM meta WHERE key = 'schema'", [], |r| {
@@ -294,6 +307,7 @@ impl Store {
                 .optional()
                 .map_err(db)?;
             let v = v.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+            old = v;
             if v > SCHEMA_VERSION {
                 return Err(format!(
                     "database {path} has schema {v}, newer than this Kestrel's {SCHEMA_VERSION}: use a newer \
@@ -302,6 +316,12 @@ impl Store {
             }
         }
         c.execute_batch(SCHEMA).map_err(db)?;
+        if old < 4 {
+            let n = dedupe_practice_in(&c)?;
+            if n > 0 {
+                eprintln!("kestreld: {path}: removed {n} repeated practice hands (schema 4)");
+            }
+        }
         Ok(Store {
             path: path.to_string(),
             db: Mutex::new(c),
@@ -345,6 +365,11 @@ impl Store {
 
     pub fn end_session(&self, session: i64, summary: &Value) -> Result<(), String> {
         end_session_in(&self.conn(), session, summary)
+    }
+
+    /// removes repeated practice hands (see dedupe_practice_in); returns how many
+    pub fn dedupe_practice(&self) -> Result<usize, String> {
+        dedupe_practice_in(&self.conn())
     }
 
     /// one line of hands.jsonl; returns its row id
@@ -771,5 +796,83 @@ mod game_result_tests {
         let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
         st.add_game_result("spin", "s", 5.0, 2.5, 0.123, 1).unwrap();
         assert_eq!(st.game_result_edges("spin").unwrap(), vec![0.123]);
+    }
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    fn count(st: &Store, sql: &str) -> i64 {
+        st.conn().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn upgrading_removes_replayed_practice_hands_only() {
+        let dir = std::env::temp_dir().join(format!("kstore-dedupe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let path = path.to_str().unwrap();
+        {
+            let st = Store::open(path).unwrap();
+            let p = st
+                .begin_session("practice", "practice", "nm25", "none", "/s/1-practice")
+                .unwrap();
+            let q = st
+                .begin_session("practice", "practice", "nm25", "none", "/s/2-practice")
+                .unwrap();
+            let s = st
+                .begin_session("session", "slumbot", "hu-blueprint", "none", "/s/3-slumbot")
+                .unwrap();
+            let a = json!({"connector": "practice", "hand": 1, "log": ["raise", "fold"]});
+            let b = json!({"connector": "practice", "hand": 2, "log": ["call"]});
+            let f = json!({"connector": "slumbot", "action": "f", "hole": ["3d", "2c"], "result_bb": -0.5});
+            // session p replayed its first two hands; q played one of the same hands once; slumbot folded the same
+            // cards twice in two different hands
+            for h in [&a, &b, &a, &b, &a] {
+                st.add_hand(p, h).unwrap();
+            }
+            st.add_hand(q, &a).unwrap();
+            st.add_hand(s, &f).unwrap();
+            st.add_hand(s, &f).unwrap();
+            assert_eq!(count(&st, "SELECT COUNT(*) FROM hands"), 8);
+            // as a database written before schema 4
+            st.conn()
+                .execute("UPDATE meta SET value = '3' WHERE key = 'schema'", [])
+                .unwrap();
+        }
+        let st = Store::open(path).unwrap();
+        assert_eq!(
+            count(&st, "SELECT COUNT(*) FROM hands WHERE session_id = 1"),
+            2,
+            "one copy of each replayed hand"
+        );
+        assert_eq!(
+            count(&st, "SELECT MIN(seq) FROM hands WHERE session_id = 1"),
+            1,
+            "the first copies are kept"
+        );
+        assert_eq!(
+            count(&st, "SELECT COUNT(*) FROM hands WHERE session_id = 2"),
+            1,
+            "another session's copy stays"
+        );
+        assert_eq!(
+            count(
+                &st,
+                "SELECT COUNT(*) FROM hands WHERE connector = 'slumbot'"
+            ),
+            2,
+            "platform hands stay"
+        );
+        assert_eq!(
+            count(
+                &st,
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'schema'"
+            ),
+            4
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

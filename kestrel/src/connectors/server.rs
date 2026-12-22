@@ -2130,7 +2130,7 @@ fn practice_thread(
         .clone();
     'tables: while !t.stopped() && lock(&t.st).done < t.hands {
         let mut cfg = pc.clone();
-        cfg.seed = (t.id as u64).wrapping_mul(1000003).wrapping_add(round);
+        cfg.seed = (t.id as u64).wrapping_mul(1000003).wrapping_add(round) ^ seed_salt();
         let lineup: Vec<PracticeSeat> = (0..names.len())
             .map(|k| {
                 let j = (k + if rotate { round as usize } else { 0 }) % names.len();
@@ -2377,7 +2377,7 @@ fn hu_practice_thread(
         db.begin_session("practice", "practice", model, "none", logdir)
             .unwrap_or(0)
     });
-    let mut rng = Mt64::new((t.id as u64).wrapping_mul(7919) ^ 0x5EED);
+    let mut rng = Mt64::new((t.id as u64).wrapping_mul(7919) ^ 0x5EED ^ seed_salt());
     let (mut sum, mut sum2, mut n) = (0.0f64, 0.0f64, 0i64); // player 0's result per hand, bb
     let publish = |ev: &mut Value| {
         ev["table"] = json!(t.id);
@@ -2393,7 +2393,8 @@ fn hu_practice_thread(
         Mt64::new(
             (t.id as u64)
                 .wrapping_mul(1_000_003)
-                .wrapping_add(hand as u64),
+                .wrapping_add(hand as u64)
+                ^ seed_salt(),
         )
         .shuffle(&mut deck);
         let pos = ["BTN/SB", "BB"];
@@ -2613,6 +2614,21 @@ fn hu_practice_thread(
         }
     }
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice", "status": status}));
+}
+
+/// mixed into every practice seed, fresh each server start: a table that gets an id an earlier run used (after
+/// --clear-data, or on another computer) deals new cards instead of replaying that table's hands
+fn seed_salt() -> u64 {
+    static SALT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SALT.get_or_init(|| {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let mut x = t ^ ((std::process::id() as u64) << 32);
+        x ^= x >> 33; // splitmix-style finish: nearby start times give unrelated salts
+        x = x.wrapping_mul(0xff51afd7ed558ccd);
+        x ^ (x >> 33)
+    })
 }
 
 fn practice_act(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
