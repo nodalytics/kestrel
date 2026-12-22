@@ -144,6 +144,10 @@ pub struct HandTracker {
     seat_order: Vec<String>,
     /// chip tolerance for the reconciliation gate (config; preserved across `reset`).
     chip_tol: f64,
+    /// when set, a clean-start deal whose blinds are not displayed (`sb`/`bb` unread) derives them
+    /// from the clean-start bet pattern — the two blind-position bets (config; preserved across
+    /// `reset`). Off by default: fail-closed to a blind read. See `clean_start_state`.
+    derive_blinds: bool,
     /// the verdict on the most recently observed frame (for the act path's positive-reconciliation
     /// gate; see `FrameOutcome`).
     last_outcome: FrameOutcome,
@@ -165,6 +169,7 @@ impl Default for HandTracker {
             button: None,
             seat_order: Vec::new(),
             chip_tol: DEFAULT_CHIP_TOL,
+            derive_blinds: false,
             last_outcome: FrameOutcome::NoHand,
         }
     }
@@ -184,6 +189,13 @@ impl HandTracker {
             chip_tol,
             ..HandTracker::default()
         }
+    }
+
+    /// Enable deriving unread blinds from the clean-start bet pattern (see `clean_start_state`).
+    /// Chainable onto `with_chip_tol` or `default`. Off by default (fail-closed to a blind read).
+    pub fn derive_blinds_from_bets(mut self, on: bool) -> Self {
+        self.derive_blinds = on;
+        self
     }
 
     /// Consume one frame, updating the current hand (and starting a new one on a fresh deal), and
@@ -321,17 +333,11 @@ impl HandTracker {
         let Some(pot) = f.pot else {
             return ReconcileState::Inconclusive;
         };
-        // Blinds + button anchor the position check; without them we cannot validate a fresh deal.
-        let (Some(sb), Some(bb), Some(button)) = (f.sb, f.bb, f.button.as_ref()) else {
+        let tol = self.chip_tol;
+        // The button anchors the position check; without it we cannot validate a fresh deal.
+        let Some(button) = f.button.as_ref() else {
             return ReconcileState::Inconclusive;
         };
-        let tol = self.chip_tol;
-        // The tolerance must sit WELL BELOW the blind scale, or blind-equality is meaningless (a
-        // non-blind 0 could read as a blind, or SB as BB). Withhold rather than trust a coarse gate.
-        let gap = (bb - sb).abs();
-        if !(tol.is_finite() && tol >= 0.0) || tol >= sb || (gap > 0.0 && tol >= gap) {
-            return ReconcileState::Inconclusive;
-        }
         // Classify every seat; collect the dealt-in seats in table order. A seat shown OUT
         // (`in_hand: false`) is accepted only when POSITIVELY out — a read stack of 0 (busted).
         // A folded-but-chipped (or unread-stack) seat means action already happened (a prior fold)
@@ -360,6 +366,52 @@ impl HandTracker {
         } else {
             ((btn + 1) % n, (btn + 2) % n)
         };
+        // Resolve the blinds: read when the client displays them; otherwise, when derivation is
+        // enabled, the two blind-position bets at a clean pre-action deal ARE the blinds. Derivation
+        // makes the per-seat blind-equality check below self-referential for the two blind seats, so
+        // the money safety rests on the INDEPENDENT guards that follow: every non-blind seat empty,
+        // `sb ≤ bb`, and the independently-read pot equal to `sb + bb (+ antes)`. Without a read blind
+        // and without derivation, fail closed.
+        let (sb, bb, derived) = match (f.sb, f.bb) {
+            (Some(sb), Some(bb)) => (sb, bb, false),
+            _ if self.derive_blinds => {
+                // A derived clean start needs a NON-BLIND dealt-in seat to witness "no action yet"
+                // (the empty-seat guard below). Heads-up (n == 2) BOTH dealt-in seats are blinds, so
+                // that guard is vacuous — AND the pot cross-check is vacuous too, because ACR's pot is
+                // the sum of the in-front bets, so `pot == sb + bb` holds for ANY reading. Nothing
+                // internal then separates a fresh `[sb, bb]` from a mid-action `[x, y]` with
+                // `x + y == pot` (a 3-bet or limp-raise). Without an external blind anchor that is
+                // unverifiable, so fail closed: decline a derived heads-up start (idle) until a
+                // blind-level anchor carried from a prior validated (3-max) deal is added.
+                if n < 3 {
+                    return ReconcileState::Inconclusive;
+                }
+                let (Some(sb), Some(bb)) = (dealt[sb_idx].bet, dealt[bb_idx].bet) else {
+                    return ReconcileState::Inconclusive; // a blind seat's bet unread ⇒ cannot derive
+                };
+                (sb, bb, true)
+            }
+            _ => return ReconcileState::Inconclusive, // blinds undisplayed and derivation off
+        };
+        // The tolerance must sit WELL BELOW the blind scale, or blind-equality is meaningless (a
+        // non-blind 0 could read as a blind, or SB as BB). Withhold rather than trust a coarse gate.
+        let gap = (bb - sb).abs();
+        if !(tol.is_finite() && tol >= 0.0) || tol >= sb || (gap > 0.0 && tol >= gap) {
+            return ReconcileState::Inconclusive;
+        }
+        // Structural guard (replaces the external-value position check that derivation makes
+        // circular): the small blind cannot exceed the big blind at a clean pre-action deal.
+        if sb > bb + tol {
+            return ReconcileState::Fail;
+        }
+        // Derived clean start requires DISTINCT blinds (a real small blind is strictly below the big
+        // blind). With heads-up already declined above (no non-blind witness), this catches an n>=3
+        // mis-read where the two blind seats read EQUAL (e.g. the SB mis-read as the BB) — a garble,
+        // not a fresh deal. The read-blind path keeps `sb <= bb` (its external blinds catch a limp via
+        // the per-seat check below, and some formats post equal forced bets, which must not be rejected).
+        if derived && bb - sb <= tol {
+            return ReconcileState::Fail;
+        }
         let mut sum = 0.0;
         for (i, s) in dealt.iter().enumerate() {
             let (Some(_stack), Some(bet)) = (s.stack, s.bet) else {
@@ -626,8 +678,10 @@ impl HandTracker {
     /// Forget the current hand entirely (`hand_id()` returns to `None`).
     pub fn reset(&mut self) {
         let chip_tol = self.chip_tol;
+        let derive_blinds = self.derive_blinds;
         *self = HandTracker {
             chip_tol,
+            derive_blinds,
             ..HandTracker::default()
         };
     }
@@ -664,9 +718,16 @@ impl HandTracker {
         if f.hole.len() != 2 {
             return false;
         }
-        // The big blind MUST be read to anchor the clean-start guards; without it we cannot tell a
-        // fresh deal from a mid-hand join, so fail closed (start no hand) rather than guess.
-        let Some(bb) = f.bb else {
+        // The big blind anchors the clean-start guards. It is normally read; when the client never
+        // displays it AND blind derivation is enabled, use a provisional big blind = the largest bet
+        // in front (the presumed BB at a fresh deal) for the cheap first-cut guards below. The exact
+        // validation (exactly two blind seats, every other seat empty, pot == sb+bb, sb ≤ bb) lives
+        // in `clean_start_state`, the money-safe gate. Without a read bb and without derivation, fail
+        // closed (start no hand) rather than guess.
+        let Some(bb) = f.bb.or_else(|| {
+            self.derive_blinds
+                .then(|| f.seats.iter().filter_map(|s| s.bet).fold(0.0_f64, f64::max))
+        }) else {
             return false;
         };
         // Primary: the hero's hole cards differ from the tracked hand. Secondary: the board reset
@@ -893,6 +954,135 @@ mod tests {
         f.bb = Some(10.0);
         assert_eq!(t.observe(&f), FrameOutcome::NewHand);
         assert_eq!(t.hand_id(), Some("1".into()));
+    }
+
+    /// a clean preflop frame with the blinds NOT displayed (sb/bb unread) — the ACR-spin case.
+    fn clean_preflop_no_blind_display(hole: &[&str]) -> FrameState {
+        let mut f = clean_preflop(hole);
+        f.sb = None;
+        f.bb = None;
+        f
+    }
+
+    #[test]
+    fn derives_blinds_from_clean_start_bets_when_undisplayed() {
+        // The client never shows the blinds (sb/bb unread). With derivation on, the two nonzero
+        // bets at a clean deal ARE the blinds (SB=5 at button+1, BB=10 at button+2, others 0), and
+        // the independently-read pot (15) validates them — so the hand starts.
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        let f = clean_preflop_no_blind_display(&["Ah", "Kd"]);
+        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
+        assert_eq!(t.hand_id(), Some("1".into()));
+        // pre-blind stacks still captured (stack + the blind in front).
+        assert_eq!(t.start_stack("1"), Some(200.0)); // button, no blind
+        assert_eq!(t.start_stack("2"), Some(100.0)); // 95 + 5 SB
+        assert_eq!(t.start_stack("3"), Some(100.0)); // 90 + 10 BB
+    }
+
+    #[test]
+    fn derive_flag_off_keeps_requiring_a_blind_read() {
+        // The SAME unread-blind frame must NOT start a hand with a default tracker: derivation is
+        // strictly opt-in, so the existing fail-closed-to-a-blind-read behaviour is preserved.
+        let mut t = HandTracker::default();
+        let f = clean_preflop_no_blind_display(&["Ah", "Kd"]);
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+    }
+
+    #[test]
+    fn derived_blinds_fail_when_pot_disagrees() {
+        // Derivation makes the per-seat blind check self-referential, so the independently-read pot
+        // is the real guard: a pot that does not equal the derived sb+bb drops the deal (the bets
+        // were mis-read, or this is not a clean pre-action frame).
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        let mut f = clean_preflop_no_blind_display(&["Ah", "Kd"]);
+        f.pot = Some(20.0); // ≠ 5 + 10
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+        // positive control: the SAME frame with a blind-consistent pot DOES start — so the drop
+        // above is the pot cross-check biting, not merely the absent blind display.
+        f.pot = Some(15.0);
+        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
+    }
+
+    #[test]
+    fn derived_blinds_reject_reversed_order() {
+        // The sb ≤ bb structural guard replaces the external-value position check that derivation
+        // makes circular: a frame where the small-blind seat has MORE in front than the big-blind
+        // seat is not a clean deal, even though the pot (10+5=15) would otherwise match.
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        let mut f = clean_preflop_no_blind_display(&["Ah", "Kd"]);
+        f.seats[1].bet = Some(10.0); // SB seat (button+1) over the BB seat
+        f.seats[2].bet = Some(5.0);
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+        // positive control: the normal order (SB ≤ BB) with the same pot DOES start.
+        f.seats[1].bet = Some(5.0);
+        f.seats[2].bet = Some(10.0);
+        assert_eq!(t.observe(&f), FrameOutcome::NewHand);
+    }
+
+    #[test]
+    fn derived_heads_up_start_is_declined_without_an_anchor() {
+        // Heads-up (2 dealt-in seats) BOTH seats are blinds, so the empty-seat guard is vacuous AND
+        // the pot == sum(bets) cross-check is vacuous — a mid-action frame (a limp [10,10], or a
+        // distinct 3-bet / limp-raise like [10,30] or [30,90] whose pot matches) is indistinguishable
+        // from a fresh deal without an external blind anchor. So a DERIVED heads-up clean start is
+        // declined (Inconclusive, idle) regardless of the bets, including a would-be-legit [5,10]. A
+        // READ-blind heads-up deal still starts (see busted_seat_has_no_start_stack) — its blinds are
+        // external.
+        let hu = |sb_bet: f64, bb_bet: f64, pot: f64| FrameState {
+            seats: vec![
+                seat("1", Some(200.0 - sb_bet), Some(sb_bet), Some(true)), // button = SB
+                seat("2", Some(200.0 - bb_bet), Some(bb_bet), Some(true)), // BB
+                seat("3", Some(0.0), Some(0.0), Some(false)),              // busted, out
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(pot),
+            button: Some("1".into()),
+            sb: None,
+            bb: None,
+            ante: None,
+        };
+        for (s, b, p) in [
+            (5.0, 10.0, 15.0),   // would-be-legit blinds
+            (10.0, 10.0, 20.0),  // limp (SB completed to the BB)
+            (10.0, 30.0, 40.0),  // distinct mid-action (security review)
+            (30.0, 90.0, 120.0), // distinct mid-action (security review)
+        ] {
+            let mut t = HandTracker::default().derive_blinds_from_bets(true);
+            assert_eq!(
+                t.observe(&hu(s, b, p)),
+                FrameOutcome::Inconclusive,
+                "derived heads-up [{s}, {b}] pot {p} must be declined (no anchor)"
+            );
+            assert_eq!(t.hand_id(), None);
+        }
+    }
+
+    #[test]
+    fn derived_three_max_rejects_equal_blind_bets() {
+        // With a non-blind witness (n>=3) the derived path runs. A mis-read where the two blind seats
+        // read EQUAL (here the SB mis-read as the BB) is a garble, not a fresh deal — the distinctness
+        // guard rejects it even though the button witnesses "no action" and the pot matches.
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        let f = FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)), // button, empty (witness)
+                seat("2", Some(90.0), Some(10.0), Some(true)), // SB seat mis-read as 10
+                seat("3", Some(90.0), Some(10.0), Some(true)), // BB seat 10
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(20.0),
+            button: Some("1".into()),
+            sb: None,
+            bb: None,
+            ante: None,
+        };
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand); // distinctness => Fail => drop => NoHand
+        assert_eq!(t.hand_id(), None);
     }
 
     #[test]

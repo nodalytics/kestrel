@@ -172,6 +172,17 @@ transport:
         "2": [352, 240, 42, 24]   # top-left puck slot             -> 0.94 when top-left has it
         "3": [910, 270, 42, 24]   # top-right puck slot            -> 0.93 when top-right has it
 
+  # --- action-log synthesizer (M2): the pure HandTracker consumes the shaped frame and emits the
+  #     structured codec's hand id + action log + pre-blind stacks.
+  # derive_blinds_from_bets: the spin client never shows the current blinds at a fixed felt slot (see
+  #   the numbers.pot note above), so at a clean PRE-ACTION deal the tracker DERIVES sb/bb from the two
+  #   blind-position bets (SB at button+1, BB at button+2 / the button heads-up), validated by the
+  #   independently-read pot (pot == sb+bb) and an sb<=bb structural guard. This only makes the tracker
+  #   START a hand on a spin; it does NOT make the act path live (Finding 1 fold-corroboration remains
+  #   a pre-live blocker). Off would leave the tracker idle on every spin frame (blinds never read).
+  tracker:
+    derive_blinds_from_bets: true
+
 # Field mapping Kestrel reads. me/players/hole/board/sb/bb/ante are offline-gated (recognition);
 # button/to_act/finished are frame-matched by the `ui:` block above (also offline-gradeable once its
 # templates are captured and slots calibrated).
