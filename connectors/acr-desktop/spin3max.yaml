@@ -27,6 +27,8 @@ transport:
   cards:
     ranks_dir: connectors/acr-desktop/templates/ranks
     suits_dir: connectors/acr-desktop/templates/suits
+    # HERO hole cards read their suit from a SEPARATE template set + crop (see hero_slots below).
+    hero_suits_dir: connectors/acr-desktop/templates/suits_hero
     # ACR spin/VM skin: crop the suit pip straight off the card (glance's "simulator" profile).
     # The generic corner walk clips the pip on these tight card rects and misreads the suit.
     profile: simulator
@@ -36,17 +38,23 @@ transport:
     # can never come out a red heart). Within a colour class the shape (d<->h, c<->s) must still
     # clear the threshold + margin below.
     # Money-safe acceptance, tuned against the capture set (zero-wrong gate):
-    #  - suit_threshold 0.92: the committed suit templates were harvested from full BOARD pips, so a
-    #    correctly-read board suit scores ~1.0 and reads. The hero cards are clipped at the name
-    #    banner, leaving only a tiny corner pip: colour reads the hero pip correctly (red/black), but
-    #    the clipped pip's within-pair SHAPE is unreliable (tops ~0.77), below 0.92, so HERO suits
-    #    REJECT (null) rather than risk a within-colour misread (e.g. a diamond read as a heart).
-    #    Hero holes are therefore a deliberate safe reject — do not lower this to force them.
+    #  - suit_threshold 0.92: the board suit templates were harvested from full BOARD (centre) pips,
+    #    so a correctly-read board suit scores ~1.0 and reads. The HERO hole cards are clipped at the
+    #    player name banner, so their big centre pip is a fragment — but the small TOP-CORNER pip
+    #    (just under the rank glyph) is clean and fully visible. The hero slots therefore read with a
+    #    separate top-corner crop (SuitProfile::SimulatorHero) against hero-specific templates
+    #    (suits_hero/), harvested from that same pip, so a correct hero suit scores ~1.0 too.
+    #    Money-safety: the hero set has NO spade template yet, so a hero spade (classified black by
+    #    the colour gate) has only the club template of its colour and, failing 0.92, REJECTS rather
+    #    than ever reading a club. Close the spade case later by adding a hero spade template.
     #  - rank_threshold/rank_floor 0.85: bare felt / watermark produced stray rank matches up to 0.847
     #    (board slots on a preflop table); 0.85 rejects those while every real rank here reads >= 0.86.
     rank_threshold: 0.85
     rank_floor: 0.85
     suit_threshold: 0.92
+    # HERO hole slots: suit read from the clean top-corner pip (suits_hero/ templates). Ranks are
+    # read the same as any slot.
+    hero_slots: [hole1, hole2]
     slots:
       # hero hole cards (ported from glance my1 [594,550,660,620], my2 [656,548,728,620])
       hole1: [594, 550, 66, 70]

@@ -413,6 +413,10 @@ pub struct StateReader {
     hole_slots: Vec<String>,
     /// card slots emitted as the `board` code array (empty ⇒ no `board` key)
     board_slots: Vec<String>,
+    /// card slots that read as HERO hole cards — the suit comes from the clean top-corner pip via
+    /// [`CardRecognizer::recognize_color_hero`], not the board/centre pip. Empty ⇒ every card slot
+    /// reads the board way (unchanged behaviour for specs without `cards.hero_slots`).
+    hero_card_slots: std::collections::HashSet<String>,
     /// optional frame-based UI matching for the `button`/`to_act`/`finished` keys. Produced off the
     /// SAME static frame as cards/numbers (so the offline gate grades them), unlike the live
     /// rustautogui template search. `None` ⇒ no UI section ⇒ those keys are never emitted.
@@ -1028,6 +1032,7 @@ impl StateReader {
         // optional card recognition: template dirs + named card slots on screen
         let mut card_recognizer = None;
         let mut card_slots = Vec::new();
+        let mut hero_card_slots = std::collections::HashSet::new();
         if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
             let ranks_dir = cards
                 .get("ranks_dir")
@@ -1050,12 +1055,24 @@ impl StateReader {
             cfg.profile = super::card_vision::SuitProfile::from_str_opt(
                 cards.get("profile").and_then(Value::as_str),
             );
-            let rec = CardRecognizer::load(
+            let mut rec = CardRecognizer::load(
                 std::path::Path::new(ranks_dir),
                 std::path::Path::new(suits_dir),
                 cfg,
             )
             .map_err(|e| format!("{name}: {e}"))?;
+            // optional HERO suit template set (top-corner pip) + the slots that read with it.
+            if let Some(hdir) = cards.get("hero_suits_dir").and_then(Value::as_str) {
+                rec.load_hero_suits(std::path::Path::new(hdir))
+                    .map_err(|e| format!("{name}: {e}"))?;
+            }
+            if let Some(hs) = cards.get("hero_slots").and_then(Value::as_array) {
+                for v in hs {
+                    if let Some(s) = v.as_str() {
+                        hero_card_slots.insert(s.to_string());
+                    }
+                }
+            }
             card_recognizer = Some(rec);
             if let Some(slots) = cards.get("slots").and_then(Value::as_object) {
                 for (sname, r) in slots.iter() {
@@ -1170,6 +1187,7 @@ impl StateReader {
             seats,
             hole_slots,
             board_slots,
+            hero_card_slots,
             ui,
         })
     }
@@ -1227,7 +1245,13 @@ impl StateReader {
                 // the SAME slot in colour, for the suit-pip colour classifier.
                 let color_crop =
                     color.map(|c| imageops::crop_imm(c, slot.x, slot.y, slot.w, slot.h).to_image());
-                let card = rec.recognize_color(&crop, color_crop.as_ref());
+                // hero hole slots read the suit from the clean top-corner pip; all others read the
+                // board/centre pip. Rank reading is identical either way.
+                let card = if self.hero_card_slots.contains(name) {
+                    rec.recognize_color_hero(&crop, color_crop.as_ref())
+                } else {
+                    rec.recognize_color(&crop, color_crop.as_ref())
+                };
                 doc["cards"][name] = json!({
                     "rank": card.rank,
                     "suit": card.suit,
@@ -1953,6 +1977,7 @@ mod shape_tests {
             ],
             hole_slots: vec!["hole1".into(), "hole2".into()],
             board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
             ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(1, 1));
@@ -2041,6 +2066,7 @@ mod ui_tests {
             seats: vec![],
             hole_slots: vec![],
             board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
             ui: Some(ui),
         }
     }
@@ -2128,6 +2154,7 @@ mod ui_tests {
             seats: vec![],
             hole_slots: vec![],
             board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
             ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(4, 4));
@@ -2491,6 +2518,7 @@ mod operate_tests {
             }],
             hole_slots: vec![],
             board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
             ui: None,
         }
     }

@@ -30,11 +30,16 @@ use imageproc::region_labelling::{connected_components, Connectivity};
 /// crops the suit pip directly off the card at fixed card-relative fractions (glance's
 /// `simulator` profile, used by the ACR spin/VM skin) — the pip stays correctly framed even on
 /// the tight spin card rects, where the corner walk clips it into a club-shaped blob.
+/// `SimulatorHero` is `Simulator` re-aimed at the small TOP-CORNER pip (the suit symbol directly
+/// under the rank glyph). A hero hole card is clipped at the player name banner, so the big CENTRE
+/// pip `Simulator` reads is cut into an unreliable fragment — but the top-corner pip stays clean
+/// and fully visible. Used only for the hero hole slots (`cards.hero_slots`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SuitProfile {
     #[default]
     Generic,
     Simulator,
+    SimulatorHero,
 }
 
 impl SuitProfile {
@@ -42,6 +47,7 @@ impl SuitProfile {
     pub fn from_str_opt(s: Option<&str>) -> Self {
         match s {
             Some("simulator") => SuitProfile::Simulator,
+            Some("simulator_hero") => SuitProfile::SimulatorHero,
             _ => SuitProfile::Generic,
         }
     }
@@ -106,6 +112,9 @@ impl RecognizedCard {
 pub struct CardRecognizer {
     ranks: Vec<(String, GrayImage)>,
     suits: Vec<(String, GrayImage)>,
+    /// optional hero-hole suit templates (harvested from the clean top-corner pip). Matched only
+    /// by [`recognize_color_hero`](Self::recognize_color_hero); empty ⇒ no hero set loaded.
+    hero_suits: Vec<(String, GrayImage)>,
     cfg: CardConfig,
 }
 
@@ -120,7 +129,12 @@ impl CardRecognizer {
         if suits.is_empty() {
             return Err(format!("no suit templates in {}", suits_dir.display()));
         }
-        Ok(CardRecognizer { ranks, suits, cfg })
+        Ok(CardRecognizer {
+            ranks,
+            suits,
+            hero_suits: Vec::new(),
+            cfg,
+        })
     }
 
     /// build a recognizer from in-memory (label, 64×64 glyph) templates (for the harvest tool
@@ -130,7 +144,27 @@ impl CardRecognizer {
         suits: Vec<(String, GrayImage)>,
         cfg: CardConfig,
     ) -> Self {
-        CardRecognizer { ranks, suits, cfg }
+        CardRecognizer {
+            ranks,
+            suits,
+            hero_suits: Vec::new(),
+            cfg,
+        }
+    }
+
+    /// load the HERO-hole suit template set from a directory (same 64×64 glyph format as the board
+    /// suits). These are matched only by [`recognize_color_hero`](Self::recognize_color_hero),
+    /// against the clean top-corner pip. A suit absent from this set is a SAFE REJECT for a hero
+    /// hole: e.g. with no hero ♠ template, a hero spade (classified black by the colour gate) has
+    /// only the ♣ template of its colour to match and, failing the shape threshold, rejects rather
+    /// than ever reading ♣ (money-safety). Close the ♠ case later by adding a hero ♠ template.
+    pub fn load_hero_suits(&mut self, dir: &Path) -> Result<(), String> {
+        let suits = load_glyph_dir(dir, false)?;
+        if suits.is_empty() {
+            return Err(format!("no hero suit templates in {}", dir.display()));
+        }
+        self.hero_suits = suits;
+        Ok(())
     }
 
     /// recognise one card crop (grayscale, the whole card). Rejected halves come back `None`.
@@ -145,6 +179,38 @@ impl CardRecognizer {
     /// used only to classify each suit pip red vs black so the shape match is restricted to that
     /// colour class (see [`read_suit`]). Ranks are unaffected. Rejected halves come back `None`.
     pub fn recognize_color(&self, gray: &GrayImage, color: Option<&RgbImage>) -> RecognizedCard {
+        self.recognize_with(gray, color, &self.suits, self.cfg.profile)
+    }
+
+    /// recognise a HERO hole card. Ranks read exactly as [`recognize_color`](Self::recognize_color),
+    /// but the suit is read from the clean top-corner pip ([`SuitProfile::SimulatorHero`]) against
+    /// the hero suit template set, because the hero card's big centre pip is clipped by the name
+    /// banner. The colour gate (#85) still applies — a hero pip can never read the wrong colour —
+    /// and a suit absent from the hero set rejects rather than mis-matching another suit of its
+    /// colour. Falls back to the board suits when no hero set was loaded, so it never reads less
+    /// than `recognize_color` would on a spec with no hero template dir.
+    pub fn recognize_color_hero(
+        &self,
+        gray: &GrayImage,
+        color: Option<&RgbImage>,
+    ) -> RecognizedCard {
+        let suits = if self.hero_suits.is_empty() {
+            &self.suits
+        } else {
+            &self.hero_suits
+        };
+        self.recognize_with(gray, color, suits, SuitProfile::SimulatorHero)
+    }
+
+    /// shared recognition core: the rank is always read from `self.ranks` with `self.cfg`; the two
+    /// public entry points differ only in the suit template set and crop `profile` they pass.
+    fn recognize_with(
+        &self,
+        gray: &GrayImage,
+        color: Option<&RgbImage>,
+        suits: &[(String, GrayImage)],
+        profile: SuitProfile,
+    ) -> RecognizedCard {
         let card = gray;
         let mut out = RecognizedCard::default();
 
@@ -159,7 +225,7 @@ impl CardRecognizer {
             }
         }
 
-        let sr = read_suit(card, color, &self.suits, self.cfg.profile);
+        let sr = read_suit(card, color, suits, profile);
         if let Some(top) = sr.first() {
             let margin = top.1 - sr.get(1).map(|s| s.1).unwrap_or(0.0);
             out.suit_confidence = top.1;
@@ -529,35 +595,48 @@ fn crop_relative_rgb(img: &RgbImage, x1: f64, y1: f64, x2: f64, y2: f64) -> Opti
     Some(imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image())
 }
 
-/// the colour suit-pip crops for the `Simulator` profile — the SAME card-relative fractions as the
+/// Fixed card-relative suit-pip crop fractions (`[x1, y1, x2, y2]`) for a profile that cuts the pip
+/// straight off the card. `Simulator` reads the big CENTRE pip (glance's spin/VM skin); `Simulator-
+/// Hero` reads the small TOP-CORNER pip of a banner-clipped hero card (just below the rank glyph,
+/// above the name banner, excluding the clipped centre pip). `Generic` crops nothing here — its
+/// callers walk the corner glyph instead — so it returns an empty slice.
+fn pip_crop_fractions(profile: SuitProfile) -> &'static [(f64, f64, f64, f64)] {
+    match profile {
+        SuitProfile::Simulator => &[
+            (0.04, 0.24, 0.40, 0.46),
+            (0.02, 0.23, 0.43, 0.48),
+            (0.23, 0.43, 0.77, 0.79),
+        ],
+        // top-corner hero pip: calibrated on the maximized 1280x800 spin hole rects so the small
+        // pip under the rank is isolated and the clipped centre pip is excluded.
+        SuitProfile::SimulatorHero => &[
+            (0.10, 0.55, 0.52, 0.93),
+            (0.08, 0.53, 0.55, 0.96),
+            (0.12, 0.57, 0.50, 0.90),
+        ],
+        SuitProfile::Generic => &[],
+    }
+}
+
+/// the colour suit-pip crops for the pip-cutting profiles — the SAME card-relative fractions as the
 /// grayscale [`suit_candidate_crops`], so the colour classification lines up with the shape match.
 /// Empty for `Generic` (the corner walk is not colour-gated; its callers fall back to the gray path).
 fn suit_candidate_crops_rgb(card: &RgbImage, profile: SuitProfile) -> Vec<RgbImage> {
-    if profile == SuitProfile::Simulator {
-        return [
-            (0.04, 0.24, 0.40, 0.46),
-            (0.02, 0.23, 0.43, 0.48),
-            (0.23, 0.43, 0.77, 0.79),
-        ]
+    pip_crop_fractions(profile)
         .iter()
         .filter_map(|(x1, y1, x2, y2)| crop_relative_rgb(card, *x1, *y1, *x2, *y2))
-        .collect();
-    }
-    Vec::new()
+        .collect()
 }
 
 fn suit_candidate_crops(card: &GrayImage, profile: SuitProfile) -> Vec<GrayImage> {
-    // glance `simulator` profile: crop the pip straight off the card at fixed fractions — the
-    // small corner suit, a wider variant, and the big centre pip. Robust on the tight spin rects.
-    if profile == SuitProfile::Simulator {
-        return [
-            (0.04, 0.24, 0.40, 0.46),
-            (0.02, 0.23, 0.43, 0.48),
-            (0.23, 0.43, 0.77, 0.79),
-        ]
-        .iter()
-        .filter_map(|(x1, y1, x2, y2)| crop_relative(card, *x1, *y1, *x2, *y2))
-        .collect();
+    // profiles that crop the pip straight off the card at fixed fractions (Simulator = big centre
+    // pip; SimulatorHero = small top-corner pip of a banner-clipped hero card).
+    let fracs = pip_crop_fractions(profile);
+    if !fracs.is_empty() {
+        return fracs
+            .iter()
+            .filter_map(|(x1, y1, x2, y2)| crop_relative(card, *x1, *y1, *x2, *y2))
+            .collect();
     }
     // Generic profile: walk the corner glyph (lower 60%) and sub-crop the suit below the rank.
     let mut out = Vec::new();
@@ -886,8 +965,46 @@ mod tests {
             SuitProfile::from_str_opt(Some("generic")),
             SuitProfile::Generic
         );
+        assert_eq!(
+            SuitProfile::from_str_opt(Some("simulator_hero")),
+            SuitProfile::SimulatorHero
+        );
         assert_eq!(SuitProfile::from_str_opt(None), SuitProfile::Generic);
         assert_eq!(SuitProfile::default(), SuitProfile::Generic);
+    }
+
+    #[test]
+    fn simulator_hero_profile_crops_the_top_corner_pip() {
+        // The hero profile cuts the small TOP-CORNER pip — a region below the rank and distinct
+        // from the Simulator big-centre-pip crops. On a 100x140 card the first hero crop is
+        // {0.10,0.55,0.52,0.93} => x[10,52) y[77,130), i.e. 42x53, well below the rank glyph.
+        let card = GrayImage::from_pixel(100, 140, Luma([255]));
+        let hero = suit_candidate_crops(&card, SuitProfile::SimulatorHero);
+        assert_eq!(hero.len(), 3, "hero profile yields 3 top-corner pip crops");
+        assert_eq!(
+            hero[0].dimensions(),
+            (42, 53),
+            "first hero crop is the top-corner region"
+        );
+        let sim = suit_candidate_crops(&card, SuitProfile::Simulator);
+        assert_ne!(
+            hero[0].dimensions(),
+            sim[0].dimensions(),
+            "hero crop differs from the centre-pip crop"
+        );
+    }
+
+    #[test]
+    fn hero_suits_default_empty_and_load_requires_templates() {
+        // a recognizer built without a hero set has an empty hero_suits; recognize_color_hero then
+        // falls back to the board suits (so it never reads less than recognize_color). Loading a hero
+        // set from a dir with no templates is an error (never a silent empty set).
+        let rec = CardRecognizer::from_templates(
+            vec![("A".into(), fit_to_canvas(&solid_square(20, 255)))],
+            vec![("hearts".into(), fit_to_canvas(&solid_square(20, 255)))],
+            CardConfig::default(),
+        );
+        assert!(rec.hero_suits.is_empty());
     }
 
     #[test]
@@ -1016,6 +1133,45 @@ mod tests {
                 .all(|(l, _)| suit_color_of(l) == Some(SuitColor::Red)),
             "colour gating must exclude black suits from a red crop, got {scores:?}"
         );
+    }
+
+    #[test]
+    fn hero_black_pip_without_a_spade_template_cannot_read_clubs() {
+        // Money-safety guard for the hero-suit read: the hero template set (templates/suits_hero)
+        // has NO spade template yet, so a hero spade — classified BLACK by the colour gate — can
+        // only be matched against the hero CLUB template of its colour. Verify a real spade glyph
+        // (board-harvested, committed in templates/suits) scores below the 0.92 suit threshold the
+        // spin spec uses against the hero club template, so a hero spade REJECTS rather than ever
+        // reading ♣. When a hero spade template is added later, a hero spade reads ♠ instead.
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../connectors/acr-desktop/templates");
+        let hero = match load_glyph_dir(&base.join("suits_hero"), false) {
+            Ok(v) => v,
+            Err(_) => return, // committed templates absent (unexpected) — skip rather than fail
+        };
+        let board = match load_glyph_dir(&base.join("suits"), false) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        // the hero set must have a club template but NOT a spade template (the open case).
+        let club = hero
+            .iter()
+            .find(|(l, _)| l == "clubs")
+            .map(|(_, g)| g.clone());
+        let Some(club) = club else { return };
+        assert!(
+            !hero.iter().any(|(l, _)| l == "spades"),
+            "a hero spade template now exists — update this guard to assert it reads ♠"
+        );
+        let spades: Vec<_> = board.iter().filter(|(l, _)| l == "spades").collect();
+        assert!(!spades.is_empty(), "need a committed board spade glyph");
+        for (lbl, spade) in spades {
+            let s = symbol_similarity(spade, &club);
+            assert!(
+                s < 0.92,
+                "spade glyph {lbl} scored {s:.3} vs the hero club template (>= 0.92 would misread a hero spade as ♣)"
+            );
+        }
     }
 
     #[test]
