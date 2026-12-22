@@ -197,6 +197,15 @@ impl HandTracker {
     ///   read was missing/partial. The caller idles (emits a null hand) — unverified is not
     ///   actionable; it is not a contradiction, so the tracked hand survives and can reconcile on a
     ///   later complete frame.
+    ///
+    /// KNOWN LIMITATION (security review Finding 1 — must fix before the act path goes live): an
+    /// Inconclusive frame still accumulates this frame's attribution (design A4 "pass unread values
+    /// through"), so a *chip-neutral* phantom fold — an `in_hand` true→false vision misread, which
+    /// chip-conservation cannot catch and which `in_hand` never un-sets within a hand — persists and
+    /// can resurface on a later Pass frame as a fabricated fold. A blanket rollback on Inconclusive
+    /// would reverse A4 and drop legitimate actions first seen on a partial frame; the correct fix is
+    /// fold corroboration (make `in_hand` recoverable when a folded seat reads in again). See the
+    /// ignored repro `phantom_fold_on_an_inconclusive_frame_does_not_leak_into_a_later_reconciled_log`.
     /// - `Failed` — a hand whose log contradicted the felt; this frame's advance is rolled back and
     ///   the caller idles (design §8.6).
     /// - `NoHand` — no trustworthy hand is tracked (none started, a bogus deal was dropped, or the
@@ -884,6 +893,50 @@ mod tests {
         f.bb = Some(10.0);
         assert_eq!(t.observe(&f), FrameOutcome::NewHand);
         assert_eq!(t.hand_id(), Some("1".into()));
+    }
+
+    #[test]
+    #[ignore = "Finding 1 repro (CONFIRMED): fails today — a phantom fold on an Inconclusive frame \
+                leaks into a later reconciled log. Un-ignore when the fold-corroboration fix lands. \
+                Pre-live blocker: the act path must not be wired live until this passes."]
+    fn phantom_fold_on_an_inconclusive_frame_does_not_leak_into_a_later_reconciled_log() {
+        // Security review Finding 1: a transient in_hand true→false misread (phantom fold) recorded
+        // on a frame that does NOT positively reconcile must be rolled back, not left in the tracked
+        // state. A fold is chip-NEUTRAL, so chip-conservation on a later Pass frame cannot catch it —
+        // the ONLY defence is that an Inconclusive frame withholds (rolls back) its attribution.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // F1: still pre-action. Seat 2's stack is unread (→ Inconclusive) and seat 3's in_hand
+        // misreads false (a phantom fold). This frame must not mutate the tracked log.
+        let f1 = FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", None, Some(5.0), Some(true)),
+                seat("3", Some(90.0), Some(10.0), Some(false)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(15.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        assert_eq!(t.observe(&f1), FrameOutcome::Inconclusive);
+        // F2: a fully-read, consistent, still-pre-action frame positively reconciles — and must
+        // surface NO fabricated fold (seat 3 is in the hand; nobody has acted).
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Reconciled
+        );
+        assert!(
+            t.actions().is_empty(),
+            "phantom fold from an Inconclusive frame leaked into a reconciled log: {:?}",
+            t.actions()
+        );
     }
 
     #[test]
