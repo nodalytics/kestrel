@@ -19,9 +19,19 @@ const KINDS: [(&str, &str); 3] = [
 pub struct ResultsPage {
     kind: &'static str,
     groups: Vec<Value>,
-    pick: usize,
+    /// the picked row's kind|connector|model, not its index: rows re-sort by recency on every reload
+    pick: String,
     error: String,
     loaded: bool,
+}
+
+fn key(g: &Value) -> String {
+    format!(
+        "{}|{}|{}",
+        string(g, "kind"),
+        string(g, "connector"),
+        string(g, "model")
+    )
 }
 
 fn dash(s: String) -> String {
@@ -94,7 +104,7 @@ impl ResultsPage {
         ResultsPage {
             kind: "",
             groups: vec![],
-            pick: 0,
+            pick: String::new(),
             error: String::new(),
             loaded: false,
         }
@@ -123,7 +133,6 @@ impl ResultsPage {
         }
         self.error.clear();
         self.groups = arr(&r.body, "results").clone();
-        self.pick = self.pick.min(self.groups.len().saturating_sub(1));
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, c: &Client, pal: &Palette) {
@@ -131,7 +140,7 @@ impl ResultsPage {
             for (k, name) in KINDS {
                 if ui.selectable_label(self.kind == k, name).clicked() && self.kind != k {
                     self.kind = k;
-                    self.pick = 0;
+                    self.pick.clear();
                     self.groups.clear();
                     self.loaded = false;
                     self.reload(c);
@@ -157,11 +166,20 @@ impl ResultsPage {
             return;
         }
         if self.groups.is_empty() {
-            ui.label(muted(pal, "No sessions recorded yet."));
+            ui.label(muted(
+                pal,
+                "No hands with a result in big blinds yet. Practice tournaments are scored by finishing place, \
+                 so they are not counted here.",
+            ));
             return;
         }
         let w = ui.available_width();
-        let g = &self.groups[self.pick];
+        let at = self
+            .groups
+            .iter()
+            .position(|g| key(g) == self.pick)
+            .unwrap_or(0);
+        let g = &self.groups[at];
         let title = format!(
             "{} · {} · cumulative big blinds",
             dash(string(g, "model")),
@@ -171,6 +189,8 @@ impl ResultsPage {
         ui.add_space(12.0);
         let mut pick = None;
         card(ui, pal, "Every model and connector", |ui| {
+            // an interval wrapped over three lines breaks the rows apart; the columns widen to fit instead
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             TableBuilder::new(ui)
                 .id_salt("results_table")
                 .striped(true)
@@ -196,7 +216,7 @@ impl ResultsPage {
                     body.rows(22.0, self.groups.len(), |mut row| {
                         let i = row.index();
                         let r = &self.groups[i];
-                        row.set_selected(i == self.pick);
+                        row.set_selected(i == at);
                         let practice = if string(r, "kind") == "practice" {
                             " (practice)"
                         } else {
@@ -241,14 +261,16 @@ impl ResultsPage {
                     });
                 });
             ui.add_space(6.0);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.label(muted(
                 pal,
-                "The luck-adjusted rate takes the luck of the cards out (heads-up tables where the cards were shown) \
-                 and is the one to judge a model by; it pools finished sessions only.",
+                "The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose \
+                 cards were shown) and is the one to judge a model by. Practice tournaments are scored by \
+                 place, so they are left out.",
             ));
         });
         if let Some(i) = pick {
-            self.pick = i;
+            self.pick = key(&self.groups[i]);
         }
     }
 }

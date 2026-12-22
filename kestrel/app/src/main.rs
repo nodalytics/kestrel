@@ -10,7 +10,7 @@ mod theme;
 mod util;
 mod widgets;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
 use egui_extras::{Column, TableBuilder};
@@ -357,6 +357,14 @@ impl App {
                 if !r.err.is_empty() {
                     return;
                 }
+                // the server's list is the whole truth: a table it no longer reports has ended
+                let live: HashSet<i64> = arr(&r.body, "sessions")
+                    .iter()
+                    .map(|t| int(t, "id", 0))
+                    .collect();
+                self.tables.retain(|id, _| live.contains(id));
+                self.state.retain(|id, _| live.contains(id));
+                self.score.retain(|id, _| live.contains(id));
                 for t in arr(&r.body, "sessions") {
                     let id = int(t, "id", 0);
                     self.tables.insert(id, t.clone());
@@ -421,8 +429,14 @@ impl App {
                 }
                 self.refresh_tables();
             }
-            Tag::Act => {
+            Tag::Act(id) => {
                 if !r.err.is_empty() {
+                    // the move was refused, so the turn is still the player's: bring the buttons back
+                    if let Some(Value::Object(s)) = self.state.get_mut(&id) {
+                        if s.get("type").and_then(Value::as_str) == Some("practice_waiting") {
+                            s.insert("type".into(), json!("practice_your_turn"));
+                        }
+                    }
                     self.warn(r.err.clone());
                 }
             }
@@ -839,7 +853,7 @@ impl App {
                 self.client.post(
                     format!("/v1/practice/{id}/act"),
                     json!({"slot": slot}),
-                    Tag::Act,
+                    Tag::Act(id),
                 );
             }
         }
@@ -915,7 +929,13 @@ impl App {
         }
         let hidden = boolean(e, "hidden", false);
         if !arr(e, "options").is_empty() && !hidden {
-            let who = string_or(e, "name", &string(e, "pos"));
+            // a heads-up decision's pos is the ACPC seat: 0 the big blind, 1 the small blind (the button)
+            let seat = match e.get("pos").and_then(Value::as_i64) {
+                Some(0) => "big blind".to_string(),
+                Some(1) => "small blind".to_string(),
+                _ => string(e, "pos"),
+            };
+            let who = string_or(e, "name", &seat);
             let pos = if e.get("pos").is_some_and(Value::is_string) && e.get("name").is_some() {
                 format!(" · {}", string(e, "pos"))
             } else {
@@ -1538,16 +1558,19 @@ impl App {
             Key::Num8,
             Key::Num9,
         ];
+        // these change the Tables page, so they show it rather than act on it unseen
         for (k, key) in NUMS.iter().enumerate() {
             if pressed(*key) {
                 if let Some(id) = self.tables.keys().nth(k) {
                     self.selected = Some(*id);
                     self.grid = false;
+                    self.tab = Tab::Tables;
                 }
             }
         }
         if pressed(Key::G) {
             self.grid = !self.grid;
+            self.tab = Tab::Tables;
         }
         if pressed(Key::N) {
             self.open_new_table();

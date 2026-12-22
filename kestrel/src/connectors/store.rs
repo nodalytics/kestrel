@@ -633,7 +633,7 @@ impl Store {
                 "SELECT s.kind, s.connector, COALESCE(s.model, ''), COUNT(DISTINCT s.id), COUNT(h.result_bb), \
                  COALESCE(SUM(h.result_bb), 0), COALESCE(SUM(h.result_bb * h.result_bb), 0), MIN(s.started), \
                  MAX(COALESCE(h.recorded, s.started)) FROM sessions s LEFT JOIN hands h ON h.session_id = s.id \
-                 WHERE (?1 = '' OR s.kind = ?1) GROUP BY 1, 2, 3 ORDER BY MAX(COALESCE(h.recorded, s.started)) DESC",
+                 WHERE (?1 = '' OR s.kind = ?1) GROUP BY 1, 2, 3 HAVING COUNT(h.result_bb) > 0 ORDER BY MAX(COALESCE(h.recorded, s.started)) DESC",
             )
             .map_err(db)?;
         let mut rows = s.query([kind]).map_err(db)?;
@@ -1072,9 +1072,13 @@ mod results_tests {
         st.add_hand(p, &json!({"connector": "practice"})).unwrap();
         let hu: std::collections::HashMap<String, (i64, i64)> =
             [("slumbot".to_string(), (100, 20000))].into();
+        let z = st
+            .begin_session("practice", "practice", "nm30", "none", "/r/4")
+            .unwrap();
+        st.add_hand(z, &json!({"connector": "practice"})).unwrap();
         let all = st.results("", 1000, &hu).unwrap();
         let all = all.as_array().unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 2, "a group with no hand results (z) is left out");
         let g = all.iter().find(|g| g["model"] == "hu-blueprint").unwrap();
         assert_eq!(g["sessions"], 2);
         assert_eq!(g["hands"], 4);

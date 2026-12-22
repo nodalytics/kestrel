@@ -5,7 +5,9 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
@@ -120,7 +122,7 @@ pub enum Tag {
     Connectors,
     Network,
     StopTable,
-    Act,
+    Act(i64),
     NewSession,
     NewPractice {
         human: bool,
@@ -177,6 +179,8 @@ pub struct Client {
     ctx: eframe::egui::Context,
     child: Option<Child>,
     streaming: bool,
+    /// the newest event number seen (-1 before any): a reconnect resumes after it, so nothing between is lost
+    seq: Arc<AtomicI64>,
     health_in_flight: bool,
     last_poll: Option<Instant>,
     restart: Option<Restart>,
@@ -206,6 +210,7 @@ impl Client {
             ctx,
             child: None,
             streaming: false,
+            seq: Arc::new(AtomicI64::new(-1)),
             health_in_flight: false,
             last_poll: None,
             restart: None,
@@ -351,6 +356,11 @@ impl Client {
         }
         self.streaming = true;
         let (tx, ctx, port) = (self.tx.clone(), self.ctx.clone(), self.port);
+        let seq = self.seq.clone();
+        let path = match seq.load(Ordering::Relaxed) {
+            n if n >= 0 => format!("/v1/events?from={n}"),
+            _ => "/v1/events".to_string(),
+        };
         std::thread::spawn(move || {
             let mut buf: Vec<u8> = vec![];
             let mut on_chunk = |c: &[u8]| -> bool {
@@ -358,6 +368,13 @@ impl Client {
                 while let Some(k) = buf.windows(2).position(|w| w == b"\n\n") {
                     let block: Vec<u8> = buf.drain(..k + 2).collect();
                     let text = String::from_utf8_lossy(&block[..k]);
+                    if let Some(n) = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("id: "))
+                        .and_then(|n| n.trim().parse::<i64>().ok())
+                    {
+                        seq.store(n, Ordering::Relaxed);
+                    }
                     if let Some(p) = text.find("data: ") {
                         if let Ok(v @ Value::Object(_)) =
                             serde_json::from_str::<Value>(&text[p + 6..])
@@ -374,7 +391,7 @@ impl Client {
             let _ = http::request(
                 port,
                 "GET",
-                "/v1/events",
+                &path,
                 &[],
                 None,
                 (Duration::from_secs(2), Duration::from_secs(60)),
