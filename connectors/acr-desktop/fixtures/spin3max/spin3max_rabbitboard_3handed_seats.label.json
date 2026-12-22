@@ -1,0 +1,16 @@
+{
+  "fields": {
+    "board": [],
+    "players": [
+      {"id": "1", "stack": 270.0},
+      {"id": "2", "stack": 270.0},
+      {"id": "3", "stack": 360.0}
+    ],
+    "button": "1",
+    "to_act": false,
+    "finished": false
+  },
+  "raw": {
+    "numbers/pot/value": 30.0
+  }
+}

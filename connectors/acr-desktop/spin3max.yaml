@@ -30,6 +30,17 @@ transport:
     # ACR spin/VM skin: crop the suit pip straight off the card (glance's "simulator" profile).
     # The generic corner walk clips the pip on these tight card rects and misreads the suit.
     profile: simulator
+    # Money-safe acceptance, tuned against the capture set (zero-wrong gate):
+    #  - suit_threshold 0.92: the committed suit templates were harvested from full BOARD pips, so a
+    #    correctly-read board suit scores ~1.0. The hero cards are cropped off at the name banner, so
+    #    only a tiny corner pip remains and the best (wrong) hero suit match tops out at 0.889 — well
+    #    below 0.92, so hero suits REJECT (null) rather than misread. Raising this is the fix that
+    #    turns the one wrong read (6d->6c) into a safe reject.
+    #  - rank_threshold/rank_floor 0.85: bare felt / watermark produced stray rank matches up to 0.847
+    #    (board slots on a preflop table); 0.85 rejects those while every real rank here reads >= 0.86.
+    rank_threshold: 0.85
+    rank_floor: 0.85
+    suit_threshold: 0.92
     slots:
       # hero hole cards (ported from glance my1 [594,550,660,620], my2 [656,548,728,620])
       hole1: [594, 550, 66, 70]
@@ -45,16 +56,18 @@ transport:
   numbers:
     digits_dir: connectors/acr-desktop/templates/digits
     slots:
-      # per-seat stacks (hero = seat 1; ported from glance stacks.p1/p2/p3 [x0,y0,x1,y1])
-      p1_stack: [628, 653, 72, 21]
-      p2_stack: [248, 243, 70, 21]
-      p3_stack: [963, 243, 70, 21]
-      # per-seat current bets (ported from glance stacks.p1_bet/p2_bet/p3_bet)
-      p1_bet: [603, 490, 40, 20]
-      p2_bet: [336, 320, 34, 19]
-      p3_bet: [849, 270, 40, 20]
-      # pot (ported from glance stacks.pot [658,289,706,311])
-      pot: [658, 289, 48, 22]
+      # per-seat stacks (hero = seat 1). CALIBRATED against the maximized 1280x800 spin captures
+      # (zero-wrong read gate): hero bottom, seat 2 top-left, seat 3 top-right.
+      p1_stack: [640, 655, 52, 24]   # hero "205"  (measured 643-688, 657-677)
+      p2_stack: [262, 241, 48, 24]   # top-left "270" (266-305, 243-262)
+      p3_stack: [974, 241, 50, 24]   # top-right "294" (978-1018, 243-263)
+      # per-seat current bets (white-on-chip). CALIBRATED against the preflop my-turn capture.
+      p1_bet: [602, 491, 38, 19]     # hero "15"   (606-632, 492-508)
+      p2_bet: [395, 269, 36, 19]     # top-left "30" (398-425, 270-285)
+      p3_bet: [843, 269, 38, 19]     # top-right "86" (845-878, 270-286)
+      # pot "Total : <n>": read only the number after the colon. The spin pot is italic+gold, so a
+      # reject (null) here is expected and money-safe; stacks/bets are the reliable number reads.
+      pot: [654, 290, 40, 19]        # "131" (655-690, 292-307), colon at ~648 excluded
       # Spin blinds/ante live in the HUD, not at a fixed felt slot glance read. Calibrate against a
       # frame that shows the blind HUD, then uncomment these and the sb/bb/ante fields below.
       # sb: [0, 0, 10, 10]        # TODO(calibrate from HUD)
@@ -97,18 +110,28 @@ transport:
   #     (The transport also supports a LIVE rustautogui full-screen search for the button via
   #      `button_puck` / `seat_anchors`; that path is live-only, so the offline gate cannot cover it —
   #      prefer the `ui:` slots below for anything the regression gate must grade.)
-  # ui:
-  #   dir: connectors/acr-desktop/templates/ui   # grayscale UI templates (label = filename up to '_')
-  #   threshold: 0.6          # NCC acceptance (calibrate per skin)
-  #   button_margin: 0.05     # how far the best seat must beat the runner-up to be unambiguous
-  #   to_act:   { template: action_bar, slot: [0, 0, 10, 10] }   # TODO(calibrate): action-bar region
-  #   finished: { template: finished,   slot: [0, 0, 10, 10] }   # TODO(calibrate): hand-finished banner
-  #   button:
-  #     template: dealer
-  #     seats:                # TODO(calibrate): the dealer-puck slot near each seat
-  #       "1": [0, 0, 10, 10]
-  #       "2": [0, 0, 10, 10]
-  #       "3": [0, 0, 10, 10]
+  ui:
+    dir: connectors/acr-desktop/templates/ui   # grayscale UI templates (label = filename up to '_')
+    threshold: 0.6          # NCC acceptance (calibrated against the gate, below)
+    button_margin: 0.05     # how far the best seat must beat the runner-up to be unambiguous
+    # to_act: the amount-independent preset bar ("Min 1/2 3/4 Pot All-In") is present ONLY on hero's
+    #   turn; its region is empty felt in every other state, so it reads false off-turn (NCC ~0).
+    to_act:   { template: actionbar, slot: [905, 636, 366, 28] }
+    # finished: the showdown hand-rank text box (bottom-right) is shown only at a concluded showdown.
+    #   The region is empty felt between hands / on hero's turn, so it reads false there.
+    finished: { template: finished,  slot: [1192, 594, 84, 28] }
+    # button: the dealer puck ("D") is matched at each seat's fixed puck slot; the clear winner is the
+    #   button seat, else null (ambiguous/absent puck -> safe reject).
+    # The puck is a small disk: NCC is very alignment-sensitive, so each seat slot is centred on the
+    # puck exactly where it sits when that seat has the button (measured per capture). A ~4px miss
+    # drops the score from ~0.93 to ~0.35, so these are tight. An off-seat slot sees felt (score ~0),
+    # so the clear winner is unambiguous; no clear winner -> null (safe reject).
+    button:
+      template: dealer
+      seats:
+        "1": [704, 522, 42, 24]   # hero puck slot (bottom rail)   -> 0.69 when hero has it
+        "2": [352, 240, 42, 24]   # top-left puck slot             -> 0.94 when top-left has it
+        "3": [910, 270, 42, 24]   # top-right puck slot            -> 0.93 when top-right has it
 
 # Field mapping Kestrel reads. me/players/hole/board/sb/bb/ante are offline-gated (recognition);
 # button/to_act/finished are frame-matched by the `ui:` block above (also offline-gradeable once its
@@ -122,6 +145,6 @@ fields:
   # sb: /numbers/sb/value
   # bb: /numbers/bb/value
   # ante: /numbers/ante/value
-  # button: /button      # seat id of the dealer button (from ui.button)
-  # to_act: /to_act      # true when the action bar shows it is hero's turn (from ui.to_act)
-  # finished: /finished  # true when the hand-finished banner shows (from ui.finished)
+  button: /button      # seat id of the dealer button (from ui.button)
+  to_act: /to_act      # true when the action bar shows it is hero's turn (from ui.to_act)
+  finished: /finished  # true when the hand-finished banner shows (from ui.finished)

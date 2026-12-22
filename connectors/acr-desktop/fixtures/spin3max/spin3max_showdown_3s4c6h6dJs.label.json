@@ -1,0 +1,6 @@
+{
+  "fields": {
+    "board": ["3s", "4c", "6h", "6d", "Js"],
+    "to_act": false
+  }
+}
