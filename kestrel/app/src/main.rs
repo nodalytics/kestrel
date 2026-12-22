@@ -3,6 +3,7 @@
 //! `kestrel-app --tab NAME` opens on a tab.
 
 mod client;
+mod results;
 mod study;
 mod table_view;
 mod theme;
@@ -19,6 +20,7 @@ use client::{
     connectors_dir, models_dir, read_settings, settings_path, write_settings, Client, Msg, Reply,
     Run, Tag,
 };
+use results::ResultsPage;
 use study::{hand_log, OpponentsPage, ReviewPage, SpotPage, TrainerPage};
 use table_view::table_view;
 use theme::{palette, Palette};
@@ -30,6 +32,7 @@ const LOGO: &[u8] = include_bytes!("../assets/logo-mark-256.png");
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Tables,
+    Results,
     Review,
     Spot,
     Trainer,
@@ -40,8 +43,9 @@ enum Tab {
     Log,
 }
 
-const TABS: [(Tab, &str); 9] = [
+const TABS: [(Tab, &str); 10] = [
     (Tab::Tables, "Tables"),
+    (Tab::Results, "Results"),
     (Tab::Review, "Review"),
     (Tab::Spot, "Spot study"),
     (Tab::Trainer, "Trainer"),
@@ -139,6 +143,7 @@ struct App {
     spot: SpotPage,
     trainer: TrainerPage,
     opponents: OpponentsPage,
+    results: ResultsPage,
 }
 
 fn names(a: &[Value], keep: impl Fn(&Value) -> bool) -> Vec<String> {
@@ -270,6 +275,7 @@ impl App {
             spot: SpotPage::new(),
             trainer: TrainerPage::new(),
             opponents: OpponentsPage::new(),
+            results: ResultsPage::new(),
         };
         if let Some(t) = tab {
             if let Some((k, _)) = TABS.iter().find(|(_, n)| n.eq_ignore_ascii_case(&t)) {
@@ -317,6 +323,7 @@ impl App {
             self.refresh_connectors();
             self.load_settings();
             self.opponents.reload(&self.client);
+            self.results.reload(&self.client);
         }
     }
 
@@ -427,6 +434,7 @@ impl App {
             Tag::Opponents | Tag::OpponentsPlatform(_) | Tag::OpponentsLike { .. } => {
                 self.opponents.on_reply(&r, &self.client)
             }
+            Tag::Results(_) => self.results.on_reply(&r),
             Tag::SpotDecide(_) | Tag::Icm { trainer: false, .. } => self.spot.on_reply(&r),
             Tag::TrainerDecide(_) | Tag::Icm { trainer: true, .. } => self.trainer.on_reply(&r),
         }
@@ -622,6 +630,9 @@ impl App {
                     );
                 }
                 if r.clicked() {
+                    if t == Tab::Results && self.tab != t {
+                        self.results.reload(&self.client);
+                    }
                     self.tab = t;
                 }
             }
@@ -1703,6 +1714,7 @@ impl eframe::App for App {
                 Tab::Spot => self.spot.ui(ui, &self.client, &p, self.dark),
                 Tab::Trainer => self.trainer.ui(ui, &self.client, &p, self.dark),
                 Tab::Opponents => self.opponents.ui(ui, &self.client, &p),
+                Tab::Results => self.results.ui(ui, &self.client, &p),
                 Tab::Models => self.models_page(ui),
                 Tab::Connectors => self.connectors_page(ui),
                 Tab::Settings => self.settings_page(ui),

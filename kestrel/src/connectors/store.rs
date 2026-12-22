@@ -10,6 +10,7 @@ use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 
+use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::net::{cosine, EMBED_DIM};
 
 fn now_utc() -> String {
@@ -84,6 +85,8 @@ pub struct Spot {
 pub struct Store {
     path: String,
     db: Mutex<Connection>,
+    /// each heads-up hand's luck terms by hand id (an exact pre-flop equity costs ~2 ms, so results computes each once)
+    luck: Mutex<std::collections::HashMap<i64, Option<LuckHand>>>,
 }
 
 const SCHEMA: &str = r#"
@@ -325,6 +328,7 @@ impl Store {
         Ok(Store {
             path: path.to_string(),
             db: Mutex::new(c),
+            luck: Mutex::new(Default::default()),
         })
     }
 
@@ -614,6 +618,161 @@ impl Store {
         Ok(Value::Array(out))
     }
 
+    /// totals by kind, connector and model over every recorded hand: bb won, bb/100 with its 95% interval, the
+    /// cumulative result (at most `points` points, by hand), and on the heads-up connectors in `hu` (name: big blind
+    /// and stack, in chips) the luck-adjusted rate over the hands whose cards were shown. kind "": any
+    pub fn results(
+        &self,
+        kind: &str,
+        points: usize,
+        hu: &std::collections::HashMap<String, (i64, i64)>,
+    ) -> Result<Value, String> {
+        let c = self.conn();
+        let mut s = c
+            .prepare(
+                "SELECT s.kind, s.connector, COALESCE(s.model, ''), COUNT(DISTINCT s.id), COUNT(h.result_bb), \
+                 COALESCE(SUM(h.result_bb), 0), COALESCE(SUM(h.result_bb * h.result_bb), 0), MIN(s.started), \
+                 MAX(COALESCE(h.recorded, s.started)) FROM sessions s LEFT JOIN hands h ON h.session_id = s.id \
+                 WHERE (?1 = '' OR s.kind = ?1) GROUP BY 1, 2, 3 ORDER BY MAX(COALESCE(h.recorded, s.started)) DESC",
+            )
+            .map_err(db)?;
+        let mut rows = s.query([kind]).map_err(db)?;
+        let mut groups: Vec<Value> = vec![];
+        let mut index = std::collections::HashMap::new();
+        while let Some(r) = rows.next().map_err(db)? {
+            let key: (String, String, String) = (
+                r.get(0).map_err(db)?,
+                r.get(1).map_err(db)?,
+                r.get(2).map_err(db)?,
+            );
+            let n: i64 = r.get(4).map_err(db)?;
+            let (sum, sq): (f64, f64) = (r.get(5).map_err(db)?, r.get(6).map_err(db)?);
+            let (bb100, ci) = if n > 0 {
+                let m = sum / n as f64;
+                let var = if n > 1 {
+                    (sq - n as f64 * m * m).max(0.0) / (n - 1) as f64
+                } else {
+                    0.0
+                };
+                let half = 1.96 * (var / n as f64).sqrt() * 100.0;
+                (
+                    json!(m * 100.0),
+                    json!([m * 100.0 - half, m * 100.0 + half]),
+                )
+            } else {
+                (Value::Null, Value::Null)
+            };
+            index.insert(key.clone(), (groups.len(), n, 0i64, 0.0f64));
+            groups.push(json!({"kind": key.0, "connector": key.1, "model": key.2,
+                               "sessions": r.get::<_, i64>(3).map_err(db)?, "hands": n, "won_bb": sum,
+                               "bb100": bb100, "ci95": ci, "first": col(r.get_ref(7).map_err(db)?),
+                               "last": col(r.get_ref(8).map_err(db)?), "luck": Value::Null, "series": [[0, 0.0]]}));
+        }
+        drop(rows);
+        drop(s);
+        let mut s = c
+            .prepare(
+                "SELECT s.kind, s.connector, COALESCE(s.model, ''), h.result_bb, h.id, \
+                 instr(?2, ',' || s.connector || ',') > 0 FROM hands h \
+                 JOIN sessions s ON s.id = h.session_id WHERE h.result_bb IS NOT NULL AND (?1 = '' OR s.kind = ?1) \
+                 ORDER BY h.id",
+            )
+            .map_err(db)?;
+        let names = format!(",{},", hu.keys().cloned().collect::<Vec<_>>().join(","));
+        let mut rows = s.query(params![kind, names]).map_err(db)?;
+        let points = points.max(2) as i64;
+        let mut hu_ids: Vec<(usize, i64)> = vec![];
+        while let Some(r) = rows.next().map_err(db)? {
+            let key: (String, String, String) = (
+                r.get(0).map_err(db)?,
+                r.get(1).map_err(db)?,
+                r.get(2).map_err(db)?,
+            );
+            let Some(g) = index.get_mut(&key) else {
+                continue;
+            };
+            g.2 += 1;
+            g.3 += r.get::<_, f64>(3).map_err(db)?;
+            if r.get::<_, bool>(5).map_err(db)? {
+                hu_ids.push((g.0, r.get(4).map_err(db)?));
+            }
+            let step = (g.1 + points - 1) / points;
+            if g.2 % step == 0 || g.2 == g.1 {
+                if let Some(a) = groups[g.0]["series"].as_array_mut() {
+                    a.push(json!([g.2, g.3]));
+                }
+            }
+        }
+        drop(rows);
+        drop(s);
+        let luck = self.luck_of(&c, &hu_ids, &groups, hu)?;
+        for (g, l) in groups.iter_mut().zip(&luck) {
+            if l.len() >= 2 {
+                g["luck"] = luck_estimate(l, 1).to_json();
+            }
+        }
+        Ok(Value::Array(groups))
+    }
+
+    /// the luck terms of these (group, hand id)s, by group: from the cache, else read and computed on every core
+    fn luck_of(
+        &self,
+        c: &Connection,
+        ids: &[(usize, i64)],
+        groups: &[Value],
+        hu: &std::collections::HashMap<String, (i64, i64)>,
+    ) -> Result<Vec<Vec<LuckHand>>, String> {
+        let mut cache = self.luck.lock().unwrap_or_else(|e| e.into_inner());
+        let todo: Vec<i64> = ids
+            .iter()
+            .map(|x| x.1)
+            .filter(|id| !cache.contains_key(id))
+            .collect();
+        if !todo.is_empty() {
+            let mut q = c
+                .prepare("SELECT connector, data FROM hands WHERE id = ?")
+                .map_err(db)?;
+            let mut work = Vec::with_capacity(todo.len());
+            for id in &todo {
+                let (conn, data): (String, String) = q
+                    .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(db)?;
+                work.push((*id, conn, data));
+            }
+            let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+            let chunk = work.len().div_ceil(threads).max(1);
+            let done: Vec<(i64, Option<LuckHand>)> = std::thread::scope(|sc| {
+                let parts: Vec<_> = work
+                    .chunks(chunk)
+                    .map(|part| {
+                        sc.spawn(move || {
+                            part.iter()
+                                .map(|(id, conn, data)| {
+                                    let (big, stack) = hu.get(conn).copied().unwrap_or((0, 0));
+                                    let h =
+                                        serde_json::from_str::<Value>(data).unwrap_or(Value::Null);
+                                    (*id, luck_hand(&h, big, stack).ok().flatten())
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|p| p.join().unwrap_or_default())
+                    .collect()
+            });
+            cache.extend(done);
+        }
+        let mut out = vec![vec![]; groups.len()];
+        for (g, id) in ids {
+            if let Some(Some(l)) = cache.get(id) {
+                out[*g].push(*l);
+            }
+        }
+        Ok(out)
+    }
+
     /// hands, newest first; session 0: any; connector "": any
     pub fn hands(
         &self,
@@ -873,6 +1032,73 @@ mod dedupe_tests {
             ),
             4
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod results_tests {
+    use super::*;
+
+    #[test]
+    fn results_total_by_model_with_luck_on_heads_up_connectors() {
+        let dir = std::env::temp_dir().join(format!("kstore-results-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        let a = st
+            .begin_session("session", "slumbot", "hu-blueprint", "none", "/r/1")
+            .unwrap();
+        let b = st
+            .begin_session("session", "slumbot", "hu-blueprint", "none", "/r/2")
+            .unwrap();
+        let p = st
+            .begin_session("practice", "practice", "nm51", "none", "/r/3")
+            .unwrap();
+        // shown cards, all-in pre-flop, so luck_hand can read them
+        let hand = |r: f64, mine: [&str; 2]| {
+            json!({"connector": "slumbot", "result_bb": r, "hole": mine, "their_hole": ["2c", "7d"], "pos": 1,
+                   "action": "b20000c", "board": ["3s", "8h", "Jd", "4c", "9s"]})
+        };
+        for (s, r) in [(a, 1.0), (a, -0.5), (b, 2.0), (b, 0.5)] {
+            st.add_hand(
+                s,
+                &hand(r, if r > 0.0 { ["Ah", "Kh"] } else { ["5h", "6h"] }),
+            )
+            .unwrap();
+        }
+        st.add_hand(p, &json!({"connector": "practice", "result_bb": -1.0}))
+            .unwrap();
+        st.add_hand(p, &json!({"connector": "practice"})).unwrap();
+        let hu: std::collections::HashMap<String, (i64, i64)> =
+            [("slumbot".to_string(), (100, 20000))].into();
+        let all = st.results("", 1000, &hu).unwrap();
+        let all = all.as_array().unwrap();
+        assert_eq!(all.len(), 2);
+        let g = all.iter().find(|g| g["model"] == "hu-blueprint").unwrap();
+        assert_eq!(g["sessions"], 2);
+        assert_eq!(g["hands"], 4);
+        assert_eq!(g["won_bb"], 3.0);
+        assert_eq!(g["bb100"], 75.0);
+        assert_eq!(
+            g["series"],
+            json!([[0, 0.0], [1, 1.0], [2, 0.5], [3, 2.5], [4, 3.0]])
+        );
+        assert_eq!(g["luck"]["hands"], 4, "every shown hand is measured");
+        let pr = all.iter().find(|g| g["model"] == "nm51").unwrap();
+        assert_eq!(pr["hands"], 1, "a hand without a result is not counted");
+        assert!(pr["luck"].is_null(), "not a heads-up connector");
+        assert!(st.results("", 1000, &Default::default()).unwrap()[0]["luck"].is_null());
+        assert_eq!(
+            st.results("practice", 1000, &hu)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        let few = st.results("session", 2, &hu).unwrap();
+        assert_eq!(few[0]["series"], json!([[0, 0.0], [2, 0.5], [4, 3.0]]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

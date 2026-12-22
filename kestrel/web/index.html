@@ -157,6 +157,13 @@ main { padding: 18px; max-width: 1400px; margin: 0 auto; }
 .lineup { display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; align-items: center; }
 .lineup .k { font-size: 12px; color: var(--muted); }
 .lineup-tools { display: flex; gap: 8px; margin: 6px 0; flex-wrap: wrap; }
+.res { width: 100%; border-collapse: collapse; font-size: 13px; }
+.res th { text-align: right; font-weight: 600; font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.res td { text-align: right; padding: 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.res th:first-child, .res td:first-child { text-align: left; }
+.res tr.pick { cursor: pointer; } .res tr.pick:hover td { background: var(--panel-2); } .res tr.on td { background: var(--panel-2); }
+.reschart { width: 100%; height: 220px; }
+.reswrap { overflow-x: auto; }
 .empty { display: grid; place-items: center; text-align: center; padding: 70px 20px; color: var(--muted); }
 .empty .big { width: 120px; height: 120px; margin: 0 auto 10px; }
 .empty h2 { color: var(--text); margin: 6px 0; font-weight: 600; }
@@ -182,7 +189,7 @@ select, input { width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px
 <header>
   <span class="logo" id="logo" title="Kestrel"></span>
   <nav class="tabs" id="tabs"></nav>
-  <div class="seg" id="view"><button data-v="screen" class="on">Screen</button><button data-v="grid">Grid</button></div>
+  <div class="seg" id="view"><button data-v="screen" class="on">Screen</button><button data-v="grid">Grid</button><button data-v="results">Results</button></div>
   <button class="btn ghost" id="net" title="Open Kestrel on other devices" style="display:none">On your network</button>
   <button class="btn primary" id="new">New table</button>
   <button class="btn ghost icon" id="theme" title="Light or dark (t)"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg></button>
@@ -518,12 +525,57 @@ function leaderboard(m) {
     <div class="standings">${rows}</div></div>`;
 }
 
+// totals across every recorded session, from the database: per kind, connector and model
+let results = null, resKind = "", resPick = 0;
+async function loadResults() {
+  try { const r = await api(`/v1/results?kind=${encodeURIComponent(resKind)}&points=400`); results = r.results || []; results.error = r.error; }
+  catch { results = []; results.error = "Kestrel did not answer"; }
+  if (view === "results") render();
+}
+function resChart(g) {
+  const pts = g.series || []; if (pts.length < 2) return `<div class="reach">No hands with a result yet.</div>`;
+  const w = 800, h = 220, n = pts[pts.length - 1][0] || 1, ys = pts.map(p => p[1]);
+  const min = Math.min(0, ...ys), max = Math.max(0, ...ys), span = max - min || 1, y = v => (h - 16 - (v - min) / span * (h - 32)).toFixed(1);
+  const xy = pts.map(p => `${(p[0] / n * w).toFixed(1)},${y(p[1])}`).join(" "), up = ys[ys.length - 1] >= 0;
+  return `<svg class="reschart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" role="img" aria-label="cumulative result, big blinds by hand">
+    <line x1="0" x2="${w}" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" stroke-dasharray="3 3"/>
+    <polyline points="${xy}" fill="none" stroke="var(${up ? "--win" : "--loss"})" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>
+    <div class="reach mono" style="display:flex;justify-content:space-between"><span>0</span><span>${max.toFixed(0)} bb high · ${min.toFixed(0)} bb low</span><span>${n} hands</span></div>`;
+}
+function resultsView() {
+  const seg = `<div class="seg" id="resKind" style="display:inline-flex">${[["", "All"], ["session", "Platforms"], ["practice", "Practice"]]
+    .map(([k, l]) => `<button data-k="${k}" class="${k === resKind ? "on" : ""}">${l}</button>`).join("")}</div>`;
+  const head = `<div style="display:flex;gap:10px;align-items:center;margin-bottom:14px">${seg}<span style="flex:1"></span><button class="btn ghost" id="resRefresh">Refresh</button></div>`;
+  if (!results) return `${head}<div class="panel"><div class="reach">Loading…</div></div>`;
+  if (results.error) return `${head}<div class="panel"><div class="err">${esc(results.error)}</div></div>`;
+  if (!results.length) return `${head}<div class="panel"><div class="reach">No sessions recorded yet.</div></div>`;
+  const g = results[Math.min(resPick, results.length - 1)];
+  const ci = v => v ? `<span style="color:var(--muted)">[${sign(v[0])}, ${sign(v[1])}]</span>` : "";
+  const rows = results.map((r, i) => `<tr class="pick ${r === g ? "on" : ""}" data-i="${i}">
+      <td>${esc(r.model || "—")} <span style="color:var(--muted)">· ${esc(r.connector)}${r.kind === "practice" ? " (practice)" : ""}</span></td>
+      <td class="mono">${r.sessions}</td><td class="mono">${r.hands}</td>
+      <td class="mono ${r.won_bb >= 0 ? "win" : "loss"}">${sign(r.won_bb)}</td>
+      <td class="mono">${r.bb100 == null ? "—" : sign(r.bb100)} ${ci(r.ci95)}</td>
+      <td class="mono">${r.luck ? `${sign(r.luck.adjusted_bb100)} ${ci(r.luck.adjusted_ci95)}` : "—"}</td>
+      <td class="mono" style="color:var(--muted)">${esc(String(r.last || "").slice(0, 10))}</td></tr>`).join("");
+  return `${head}<div class="panel" style="margin-bottom:18px"><h3>${esc(g.model || "—")} · ${esc(g.connector)} · cumulative big blinds</h3>${resChart(g)}</div>
+    <div class="panel"><h3>Every model and connector</h3><div class="reswrap"><table class="res">
+      <tr><th>Model · connector</th><th>Sessions</th><th>Hands</th><th>Won (bb)</th><th>bb/100 [95%]</th><th>Luck-adjusted bb/100 [95%]</th><th>Last</th></tr>${rows}</table></div>
+    <div class="reach">The luck-adjusted rate takes the luck of the cards out (heads-up tables where the cards were shown) and is the one to judge a model by; it pools finished sessions only. A row is one model on one connector.</div></div>`;
+}
+function bindResults() {
+  document.querySelectorAll("#resKind button").forEach(b => b.onclick = () => { resKind = b.dataset.k; resPick = 0; results = null; render(); loadResults(); });
+  const rf = $("#resRefresh"); if (rf) rf.onclick = () => loadResults();
+  document.querySelectorAll(".res tr.pick").forEach(r => r.onclick = () => { resPick = +r.dataset.i; render(); });
+}
+
 function render() {
   const tabs = [...tables.values()].map((t, i) => `<button class="tab ${t.id === current && view === "screen" ? "on" : ""}" data-id="${t.id}">
       <span class="dot ${esc(t.status)}"></span>${t.kind === "practice" ? `${t.human && !(t.model || "").includes(" vs ") ? "you vs" : "practice ·"} ${esc(t.model || "")} <span class="mono" style="font-size:12px;color:var(--muted)">${(t.model || "").includes("hu-blueprint") ? "heads-up" : `${t.players || 9}-max #${t.tournament || 1}`}</span>${t.yourTurn ? ` <span class="badge">your turn</span>` : ""}` : `${esc(t.connector)}<span class="mono ${won(t) >= 0 ? "win" : "loss"}" style="font-size:12px">${t.hands ? sign(won(t)) : ""}</span>`}<span class="k mono">${i + 1}</span></button>`).join("");
   $("#tabs").innerHTML = tabs;
   document.querySelectorAll(".tab").forEach(b => b.onclick = () => { current = +b.dataset.id; setView("screen"); });
   const main = $("#main");
+  if (view === "results") { main.innerHTML = resultsView(); bindResults(); return; }
   if (!tables.size) {
     main.innerHTML = `<div class="empty"><div><div class="big">${LOGO_ANIM}</div><h2>No tables yet</h2>
       <p>Start a table to watch Kestrel play live. Each table gets its own screen.</p>
@@ -619,7 +671,7 @@ function stream(from) {
   };
 }
 
-function setView(v) { view = v; document.querySelectorAll("#view button").forEach(b => b.classList.toggle("on", b.dataset.v === v)); render(); }
+function setView(v) { if (v === "results" && view !== "results") loadResults(); view = v; document.querySelectorAll("#view button").forEach(b => b.classList.toggle("on", b.dataset.v === v)); render(); }
 $("#view").onclick = e => { if (e.target.dataset.v) setView(e.target.dataset.v); };
 
 let connectors = [], engines = { models: [], solvers: [] };
@@ -826,6 +878,7 @@ document.addEventListener("keydown", e => {
   const n = +e.key;
   if (n >= 1 && n <= 9) { const t = [...tables.values()][n - 1]; if (t) { current = t.id; setView("screen"); } }
   if (e.key === "g") setView(view === "grid" ? "screen" : "grid");
+  if (e.key === "r") setView(view === "results" ? "screen" : "results");
   if (e.key === "n") openNew();
   if (e.key === "t") $("#theme").click();
 });

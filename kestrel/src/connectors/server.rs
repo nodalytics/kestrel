@@ -1260,6 +1260,28 @@ fn db_sessions(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> 
     Ok(())
 }
 
+fn results(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let Some(db) = &c.db else {
+        return no_db(res);
+    };
+    // the luck estimate reads heads-up hands only, in their connector's chips
+    let hu = all_connectors(&c.o, None)
+        .into_iter()
+        .filter(|s| s.players == 2 && s.big > 0)
+        .map(|s| (s.name, (s.big, s.stack)))
+        .collect();
+    let r = db.results(
+        req.param("kind").unwrap_or(""),
+        int_param(req, "points", 300, 2, 5000) as usize,
+        &hu,
+    );
+    match r {
+        Ok(g) => reply(res, json!({"results": g}), 200),
+        Err(e) => reply(res, json!({"error": e}), 500),
+    }
+    Ok(())
+}
+
 fn spots_similar(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let Some(db) = &c.db else {
         return no_db(res);
@@ -3158,6 +3180,7 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
     srv.route("POST", "/v1/gossip/live", route(&ctx, gossip_live));
     srv.route("GET", "/v1/db", route(&ctx, db_info));
     srv.route("GET", "/v1/db/sessions", route(&ctx, db_sessions));
+    srv.route("GET", "/v1/results", route(&ctx, results));
     srv.route("GET", "/v1/spots/similar", route(&ctx, spots_similar));
     srv.route("GET", "/v1/hands", route(&ctx, hands));
     srv.route("GET", "/v1/collusion", route(&ctx, collusion));

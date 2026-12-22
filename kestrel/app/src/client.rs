@@ -127,6 +127,8 @@ pub enum Tag {
     },
     Shutdown,
     Opponents,
+    /// the totals for one kind filter ("" any)
+    Results(String),
     OpponentsPlatform(String),
     OpponentsLike {
         platform: String,
