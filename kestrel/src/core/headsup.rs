@@ -80,6 +80,8 @@ pub struct HUAnswer {
     /// over the node's actions, before purification (the table's or the re-solve's)
     pub strategy: Vec<f64>,
     pub options: Vec<HUOption>,
+    /// every action at the node, probability 0 included: what a person may choose (options keeps the played ones)
+    pub all: Vec<HUOption>,
 }
 
 impl Default for HUAnswer {
@@ -92,6 +94,7 @@ impl Default for HUAnswer {
             resolved: false,
             strategy: vec![],
             options: vec![],
+            all: vec![],
         }
     }
 }
@@ -528,31 +531,28 @@ impl HUBlueprint {
         }
         let n = &self.nodes[node as usize];
         for j in 0..k {
-            if st[j] <= 0.0 {
-                continue;
-            }
             let l = &n.labels[j];
-            if l == "fold" {
-                ans.options.push(HUOption {
+            let o = if l == "fold" {
+                HUOption {
                     kind: b'f',
                     to: 0,
                     prob: st[j],
                     label: l.clone(),
-                });
+                }
             } else if l == "check" || l == "call" || !s.can_raise {
-                ans.options.push(HUOption {
+                HUOption {
                     kind: b'k',
                     to: 0,
                     prob: st[j],
                     label: l.clone(),
-                });
+                }
             } else if l == "allin" {
-                ans.options.push(HUOption {
+                HUOption {
                     kind: b'b',
                     to: s.max_to,
                     prob: st[j],
                     label: l.clone(),
-                });
+                }
             } else {
                 let ch = &self.nodes[n.children[j] as usize];
                 let f = Self::frac(
@@ -566,13 +566,17 @@ impl HUBlueprint {
                 if round_to > 0 {
                     to = llround(real_to / round_to as f64) * round_to;
                 }
-                ans.options.push(HUOption {
+                HUOption {
                     kind: b'b',
                     to: clamp(to, s.min_to, s.max_to),
                     prob: st[j],
                     label: l.clone(),
-                });
+                }
+            };
+            if st[j] > 0.0 {
+                ans.options.push(o.clone());
             }
+            ans.all.push(o);
         }
         ans.on_tree = true;
         ans
