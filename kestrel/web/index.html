@@ -221,6 +221,7 @@ select, input { width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px
     <div class="reach" id="practiceAbout">Every seat is played by the model, with its cards face up, in a real final table: stacks carry over, blinds rise every 15 hands, busted players finish in places, and ICM prize equity is recomputed every hand, as in training.</div>
   </div>
   <label>Hands</label><input id="hands" type="number" min="1" value="200">
+  <div class="err" id="startErr"></div>
   <div class="row-end"><button class="btn ghost" id="cancel">Cancel</button><button class="btn primary" id="start">Start</button></div>
 </dialog>
 <dialog id="netdlg">
@@ -624,7 +625,7 @@ $("#view").onclick = e => { if (e.target.dataset.v) setView(e.target.dataset.v);
 let connectors = [], engines = { models: [], solvers: [] };
 async function openNew() {
   [connectors, engines] = await Promise.all([api("/v1/connectors").then(r => r.connectors), api("/v1/engines")]);
-  fillConnectors(); $("#dlg").showModal();
+  $("#startErr").textContent = ""; fillConnectors(); $("#dlg").showModal();
 }
 function fillConnectors(pick) {
   $("#conn").innerHTML = connectors.map(c => `<option${c.mine ? ' data-mine="1"' : ""}>${esc(c.name)}</option>`).join("");
@@ -657,8 +658,9 @@ function byFamily(models, option) {
 }
 function fillEngines() {
   const c = connectors.find(x => x.name === $("#conn").value); if (!c) return;
-  const fits = engines.models.filter(m => m.players === c.players);
-  $("#model").innerHTML = byFamily(engines.models, m => `<option value="${esc(m.name)}" ${m.available && m.players === c.players ? "" : "disabled"}>${esc(m.name)} · ${esc(m.game)}</option>`);
+  // as the server: a table of 3 or more seats takes any 9-max model, a two-seat one a heads-up model
+  const fit = m => m.players === c.players || (c.players > 2 && m.players > 2), fits = engines.models.filter(fit);
+  $("#model").innerHTML = byFamily(engines.models, m => `<option value="${esc(m.name)}" ${m.available && fit(m) ? "" : "disabled"}>${esc(m.name)} · ${esc(m.game)}</option>`);
   const first = fits.find(m => m.available); if (first) $("#model").value = first.name;
   $("#solver").innerHTML = engines.solvers.map(x => `<option value="${esc(x.name)}" ${x.available && (x.name === "none" || (x.players || 2) === (c.players > 2 ? 9 : 2)) ? "" : "disabled"}>${esc(x.name)}</option>`).join("");
   $("#solver").value = "none"; $("#tourneyField").style.display = c.players > 2 ? "" : "none";
@@ -759,7 +761,9 @@ api("/v1/network").then(n => {
   $("#netclose").onclick = () => $("#netdlg").close();
 }).catch(() => {});
 $("#cancel").onclick = () => $("#dlg").close();
-$("#start").onclick = async () => {
+// errors show in the dialog, which stays open: a toast sits under the modal and vanished with it
+async function startTable() {
+  if (newKind === "session" && !$("#model").value) throw new Error("no installed model plays this connector's table");
   if (newKind === "practice") {
     const match = $("#pwho").value === "match";
     const player = $("#pname").value.trim();
@@ -768,18 +772,25 @@ $("#start").onclick = async () => {
       ? { seats: [...lineup], rotate: $("#protate").checked, avg_bb: +$("#pavg").value, pace_ms: +$("#ppace").value, hands: +$("#hands").value, human: lineup.includes("you"), player }
       : { model: $("#pmodel").value, players: +$("#pplayers").value, avg_bb: +$("#pavg").value, pace_ms: +$("#ppace").value, hands: +$("#hands").value, human: $("#pwho").value === "human", player };
     if ($("#phu").value && $("#phuField").style.display !== "none") body.heads_up = $("#phu").value;
-    if (match && !lineup.some(v => v !== "you")) { toast("the table needs at least one model"); return; }
+    if (match && !lineup.some(v => v !== "you")) throw new Error("the table needs at least one model");
     const r = await api("/v1/practice", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!r.id) throw new Error(r.error || "could not start");
     $("#dlg").close();
-    if (r.id) { const t = upsert(r.id, "practice"); Object.assign(t, { kind: "practice", model: match ? [...new Set(lineup)].join(" vs ") : body.model, target: body.hands, status: "playing", players: match ? lineup.length : body.players, human: body.human, match: match ? null : undefined }); current = r.id; setView("screen"); }
-    else toast(r.error || "could not start");
+    const t = upsert(r.id, "practice"); Object.assign(t, { kind: "practice", model: match ? [...new Set(lineup)].join(" vs ") : body.model, target: body.hands, status: "playing", players: match ? lineup.length : body.players, human: body.human, match: match ? null : undefined }); current = r.id; setView("screen");
     return;
   }
   const r = await api("/v1/sessions", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ connector: $("#conn").value, hands: +$("#hands").value, model: $("#model").value, solver: $("#solver").value, tournaments: +$("#tourneys").value, observe: $("#observe").checked }) });
+  if (!r.id) throw new Error(r.error || "could not start");
   $("#dlg").close();
-  if (r.id) { const t = upsert(r.id, $("#conn").value); Object.assign(t, { target: +$("#hands").value, model: $("#model").value, solver: $("#solver").value }); current = r.id; setView("screen"); }
-  else toast(r.error || "could not start");
+  const t = upsert(r.id, $("#conn").value); Object.assign(t, { target: +$("#hands").value, model: $("#model").value, solver: $("#solver").value }); current = r.id; setView("screen");
+}
+$("#start").onclick = async () => {
+  const b = $("#start"); if (b.disabled) return;
+  b.disabled = true; $("#startErr").textContent = "";
+  try { await startTable(); }
+  catch (e) { $("#startErr").textContent = e.message === "Failed to fetch" ? "Kestrel did not answer: check that it is running" : e.message; }
+  finally { b.disabled = false; }
 };
 async function stopTable(id) {
   const t = tables.get(id), ended = t && t.status !== "playing" && t.status !== "starting";
