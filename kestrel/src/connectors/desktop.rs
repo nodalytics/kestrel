@@ -70,6 +70,7 @@ use serde_json::{json, Value};
 use super::card_vision::{CardConfig, CardRecognizer};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader};
+use super::hand_tracker::{FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
 use super::ui_vision::UiMatcher;
 
@@ -393,6 +394,11 @@ pub struct DesktopTransport {
     hero: String,
     /// chip tolerance when confirming a raise landed (the read bet must be within this of the ask)
     verify_tol: f64,
+    /// optional action-log synthesizer (Phase 1b-ii, M2). `Some` only when the spec has a
+    /// `transport.tracker` section; then every `state` op additively emits the synthesized
+    /// `hand`/`actions` and rewrites `players[].stack` to the frozen pre-blind value. `None` ⇒ the
+    /// state doc is byte-identical to M1 (other desktop specs are unaffected).
+    tracker: Option<HandTracker>,
 }
 
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
@@ -678,6 +684,16 @@ impl DesktopTransport {
         // verify-after-act check) and the raise-confirm chip tolerance.
         let (control, hero, verify_tol) = parse_control(tr, &spec.name)?;
 
+        // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
+        // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
+        // the state doc stays M1-identical.
+        let tracker = tr.get("tracker").map(|t| {
+            match t.get("chip_tol").and_then(Value::as_f64) {
+                Some(tol) => HandTracker::with_chip_tol(tol),
+                None => HandTracker::default(),
+            }
+        });
+
         Ok(DesktopTransport {
             backend,
             templates,
@@ -691,6 +707,7 @@ impl DesktopTransport {
             control,
             hero,
             verify_tol,
+            tracker,
         })
     }
 
@@ -773,6 +790,12 @@ impl DesktopTransport {
             ) {
                 doc["button"] = json!(seat);
             }
+        }
+        // action-log synthesis (M2): parse the shaped doc, advance the tracker, and write the
+        // synthesized hand/actions/pre-blind stacks back ADDITIVELY. Only when a tracker is
+        // configured — otherwise the doc is byte-identical to M1.
+        if let Some(tracker) = self.tracker.as_mut() {
+            emit_tracker(&mut doc, tracker);
         }
         Ok(doc)
     }
@@ -1411,6 +1434,105 @@ fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
         })
         .collect();
     Value::Array(arr)
+}
+
+// ---- action-log synthesis bridge (Phase 1b-ii, M2) -----------------------
+// Parse the M1-shaped doc into the pure tracker's `FrameState`, advance the tracker, and write
+// its synthesized outputs back into the doc additively. The tracker itself (hand_tracker.rs) is
+// pure over `FrameState` (no serde, no image); this is the only place the doc shape is coupled to
+// it, so the tracker stays unit-testable with synthetic sequences.
+
+impl FrameState {
+    /// Parse the M1-shaped state doc into the tracker's typed view. Reads the `players` array
+    /// (`id`/`stack`/`bet`/`in_hand`), the `hole`/`board` code arrays, the conventional number
+    /// slots (`pot`/`sb`/`bb`/`ante`) and the scalar `button`. A missing or null field becomes
+    /// `None`/empty — the tracker's guards and the reconciliation gate treat unread inputs as
+    /// inconclusive, never as a value.
+    pub(crate) fn parse(doc: &Value) -> FrameState {
+        let seats = doc
+            .get("players")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| SeatFrame {
+                        id: p.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        stack: p.get("stack").and_then(Value::as_f64),
+                        bet: p.get("bet").and_then(Value::as_f64),
+                        in_hand: p.get("in_hand").and_then(Value::as_bool),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let num = |name: &str| {
+            doc.get("numbers")
+                .and_then(|n| n.get(name))
+                .and_then(|s| s.get("value"))
+                .and_then(Value::as_f64)
+        };
+        FrameState {
+            seats,
+            board: code_array(doc.get("board")),
+            hole: code_array(doc.get("hole")),
+            pot: num("pot"),
+            button: doc.get("button").and_then(Value::as_str).map(str::to_string),
+            sb: num("sb"),
+            bb: num("bb"),
+            ante: num("ante"),
+        }
+    }
+}
+
+/// a doc array of card-code strings → `Vec<String>` (non-strings dropped).
+fn code_array(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// serialize the tracker's actions into the structured codec's shape: `{player, street, kind, to?,
+/// left?}`. `to`/`left` are emitted only when present (never fabricated as 0).
+fn actions_to_json(actions: &[SynthAction]) -> Value {
+    Value::Array(
+        actions
+            .iter()
+            .map(|a| {
+                let mut o = serde_json::Map::new();
+                o.insert("player".into(), json!(a.player));
+                o.insert("street".into(), json!(a.street));
+                o.insert("kind".into(), json!(a.kind.as_str()));
+                if let Some(to) = a.to {
+                    o.insert("to".into(), json!(to));
+                }
+                if let Some(left) = a.left {
+                    o.insert("left".into(), json!(left));
+                }
+                Value::Object(o)
+            })
+            .collect(),
+    )
+}
+
+/// advance the tracker with this frame and write its outputs back into the doc ADDITIVELY: `hand`
+/// (string|null), `actions` (array), and each `players[i].stack` rewritten to the frozen pre-blind
+/// value (null until a clean hand). Nothing else in the doc changes.
+fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
+    let fs = FrameState::parse(doc);
+    tracker.observe(&fs);
+    doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
+    doc["actions"] = actions_to_json(tracker.actions());
+    if let Some(arr) = doc.get_mut("players").and_then(Value::as_array_mut) {
+        for entry in arr.iter_mut() {
+            let id = entry.get("id").and_then(Value::as_str).map(str::to_string);
+            if let (Some(id), Some(o)) = (id, entry.as_object_mut()) {
+                let s = tracker.start_stack(&id);
+                o.insert("stack".into(), s.map_or(Value::Null, |v| json!(v)));
+            }
+        }
+    }
 }
 
 // ---- per-seat in-hand / folded read (Phase 1b-ii, M2, action-log synthesizer) ----
@@ -2741,6 +2863,110 @@ mod operate_tests {
         // observe mode never touches the backend.
         assert!(rec.lock().unwrap().clicks.is_empty());
     }
+
+    // ---- M2 action-log synthesis wiring (state op) ----
+
+    /// one shaped preflop doc in exactly the shape `read_from` produces (players + hole + board +
+    /// numbers + button), so the parse path is tested against the real M1 contract.
+    fn shaped_preflop(s1: f64, b1: f64, s2: f64, b2: f64, s3: f64, b3: f64, pot: f64) -> Value {
+        json!({
+            "players": [
+                {"id": "1", "stack": s1, "bet": b1, "in_hand": true},
+                {"id": "2", "stack": s2, "bet": b2, "in_hand": true},
+                {"id": "3", "stack": s3, "bet": b3, "in_hand": true},
+            ],
+            "hole": ["Ah", "Kd"],
+            "board": [],
+            "numbers": {"pot": {"value": pot, "text": "", "reliable": true}},
+            "button": "1",
+        })
+    }
+
+    #[test]
+    fn frame_state_parse_reads_the_shaped_doc() {
+        let doc = json!({
+            "players": [
+                {"id": "1", "stack": 200.0, "bet": 0.0, "in_hand": true},
+                {"id": "2", "stack": 95.0, "bet": 5.0},
+            ],
+            "hole": ["Ah", "Kd"],
+            "board": ["2c", "7d", "9h"],
+            "numbers": {
+                "pot": {"value": 15.0, "reliable": true},
+                "sb": {"value": 5.0, "reliable": true},
+                "bb": {"value": 10.0, "reliable": true},
+            },
+            "button": "1",
+        });
+        let fs = FrameState::parse(&doc);
+        assert_eq!(fs.seats.len(), 2);
+        assert_eq!(fs.seats[0].id, "1");
+        assert_eq!(fs.seats[0].stack, Some(200.0));
+        assert_eq!(fs.seats[0].bet, Some(0.0));
+        assert_eq!(fs.seats[0].in_hand, Some(true));
+        // seat 2 has no in_hand key → None (unknown), never a fabricated flag.
+        assert_eq!(fs.seats[1].in_hand, None);
+        assert_eq!(fs.hole, vec!["Ah".to_string(), "Kd".to_string()]);
+        assert_eq!(
+            fs.board,
+            vec!["2c".to_string(), "7d".to_string(), "9h".to_string()]
+        );
+        assert_eq!(fs.pot, Some(15.0));
+        assert_eq!(fs.sb, Some(5.0));
+        assert_eq!(fs.bb, Some(10.0));
+        assert_eq!(fs.ante, None); // unconfigured slot → None
+        assert_eq!(fs.button.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn emit_tracker_completes_a_hand_over_a_frame_sequence() {
+        let mut tracker = HandTracker::default();
+        // frame 1: a clean preflop (start stacks 200 / 100 / 100) begins the hand.
+        let mut d1 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        assert_eq!(d1["actions"], json!([]));
+        // frame 2: seat 3 opens to 60 (stack 90→40, pot 65) — chip-consistent, so the gate advances.
+        let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 65.0);
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(d2["hand"], json!("1"));
+        assert_eq!(
+            d2["actions"],
+            json!([{"player": "3", "street": 0, "kind": "raise", "to": 60.0}])
+        );
+        // players[].stack is rewritten to the FROZEN pre-blind value, not the live read.
+        assert_eq!(d2["players"][0]["stack"], json!(200.0));
+        assert_eq!(d2["players"][1]["stack"], json!(100.0));
+        assert_eq!(d2["players"][2]["stack"], json!(100.0));
+    }
+
+    #[test]
+    fn read_state_emits_tracker_keys_only_when_configured() {
+        // with a tracker configured, the state op additively emits hand/actions (null/empty here,
+        // since the headless reader reads no hole cards → no clean hand).
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        let mut tracked = DesktopTransport::for_test_tracked(
+            backend,
+            headless_reader(),
+            None,
+            "1".into(),
+            0.5,
+            Some(HandTracker::default()),
+        );
+        let doc = tracked.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        assert_eq!(doc.get("hand"), Some(&Value::Null));
+        assert_eq!(doc.get("actions"), Some(&json!([])));
+
+        // without a tracker, the doc is M1-identical: neither key is present.
+        let rec2 = Arc::new(Mutex::new(Record::default()));
+        let backend2 = Box::new(RecordingBackend { rec: rec2 });
+        let mut plain =
+            DesktopTransport::for_test(backend2, headless_reader(), None, "1".into(), 0.5);
+        let doc2 = plain.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        assert!(doc2.get("hand").is_none());
+        assert!(doc2.get("actions").is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2753,6 +2979,19 @@ impl DesktopTransport {
         control: Option<ControlTargets>,
         hero: String,
         verify_tol: f64,
+    ) -> DesktopTransport {
+        Self::for_test_tracked(backend, reader, control, hero, verify_tol, None)
+    }
+
+    /// as [`for_test`], with an optional action-log tracker so the M2 `state`-op wiring can be
+    /// exercised off a VM.
+    fn for_test_tracked(
+        backend: Box<dyn GuiBackend>,
+        reader: StateReader,
+        control: Option<ControlTargets>,
+        hero: String,
+        verify_tol: f64,
+        tracker: Option<HandTracker>,
     ) -> DesktopTransport {
         DesktopTransport {
             backend,
@@ -2767,6 +3006,7 @@ impl DesktopTransport {
             control,
             hero,
             verify_tol,
+            tracker,
         }
     }
 }
