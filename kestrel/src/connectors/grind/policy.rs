@@ -45,6 +45,16 @@ pub const DEFAULT_BANKROLL_FLOOR: f64 = 5.0;
 /// here for the record and so a future multi-table change is a deliberate edit.
 pub const DEFAULT_MAX_TABLES: u32 = 1;
 
+/// Per-format bankroll risk appetite for single-table SNGs (Phase 2a), pending
+/// the user's sign-off. SNGs are spin-like variance at the smallest tier, so the
+/// starting point matches the signed-off spin constants (Kelly `0.25`,
+/// `max_buyin_frac` `0.02` ≈ a 50-buy-in bankroll); the global floor and the
+/// absolute buy-in ceiling still apply unchanged. A tighter, high-variance
+/// policy (MTT) is a later phase.
+pub const DEFAULT_SNG_KELLY: f64 = 0.25;
+/// Buy-in cap as a fraction of bankroll for SNGs (design default; see above).
+pub const DEFAULT_SNG_MAX_BUYIN_FRAC: f64 = 0.02;
+
 /// Session-level risk limits for the live grind, enforced across cycles by
 /// `run_live`. Constructed permissively for dry-run and the deterministic loop
 /// tests (`Default`), or from the conservative constants for live money
@@ -116,6 +126,14 @@ impl GrindRiskPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sng_policy_constants_match_signed_off_spin_appetite() {
+        // SNG starts at the signed-off spin risk appetite (Kelly 0.25, 2% cap);
+        // pinned so a change is deliberate and re-reviewed, not accidental.
+        assert_eq!(DEFAULT_SNG_KELLY, 0.25);
+        assert_eq!(DEFAULT_SNG_MAX_BUYIN_FRAC, 0.02);
+    }
 
     #[test]
     fn default_is_permissive() {

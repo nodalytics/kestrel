@@ -758,6 +758,43 @@ fn tournament_ev_from_spec_opt(
     }))
 }
 
+/// Build the per-format bankroll `PolicyBook` from the global `default` policy.
+/// A format with no override gates exactly as `default`; per-format policies are
+/// registered here as each format ships. SNG (Phase 2a) uses the signed-off
+/// spin risk appetite (Kelly 0.25 / 2% cap) and inherits the global floor +
+/// absolute buy-in ceiling from `default`.
+fn policies_from(
+    default: kestrel::core::game_select::bankroll::BankrollPolicy,
+) -> kestrel::core::game_select::bankroll::PolicyBook {
+    use kestrel::connectors::grind::policy::{DEFAULT_SNG_KELLY, DEFAULT_SNG_MAX_BUYIN_FRAC};
+    use kestrel::core::game_select::candidate::Format;
+    let sng = kestrel::core::game_select::bankroll::BankrollPolicy {
+        kelly_fraction: DEFAULT_SNG_KELLY,
+        max_buyin_frac: DEFAULT_SNG_MAX_BUYIN_FRAC,
+        ..default
+    };
+    kestrel::core::game_select::bankroll::PolicyBook::new(default).with(Format::Sng, sng)
+}
+
+/// build the single-table SNG EV model from `grind.sng`:
+/// `{variance_floor?, avg_secs?}` — data, not scraped. The ICM ladder EV reads
+/// the prize ladder + seats from each candidate (scanned into `extra` by
+/// `sng_economics`), so only the variance floor + typical duration are config
+/// here. Returns `None` when `grind.sng` is absent (SNG then falls back to the
+/// generic fail-closed `TournamentEv` seed, if `grind.tournament` is configured).
+fn sng_ev_from_spec_opt(
+    spec: &kestrel::connectors::connector::ConnectorSpec,
+) -> Result<Option<kestrel::core::game_select::edge::SngEv>, String> {
+    let g = &spec.raw["grind"]["sng"];
+    if g.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(kestrel::core::game_select::edge::SngEv {
+        variance_floor: g["variance_floor"].as_f64().unwrap_or(0.0).max(0.0),
+        avg_secs: g["avg_secs"].as_f64().unwrap_or(600.0),
+    }))
+}
+
 /// one `Outcome` as a JSON line for the `grind` CLI.
 fn outcome_json(o: &kestrel::connectors::grind::director::Outcome) -> String {
     use kestrel::connectors::grind::director::Outcome::*;
@@ -843,6 +880,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             // and/or tournaments (MTT + SNG), whichever the connector configures.
             let spin = spin_ev_from_spec_opt(&spec)?;
             let tourney = tournament_ev_from_spec_opt(&spec)?;
+            let sng = sng_ev_from_spec_opt(&spec)?;
             let mut edges = EdgeBook::new();
             if let Some(ref s_) = spin {
                 edges = edges.with(Format::Spin, s_);
@@ -850,9 +888,15 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             if let Some(ref t_) = tourney {
                 edges = edges.with(Format::Mtt, t_).with(Format::Sng, t_);
             }
+            // SNG priced by the single-table ICM ladder model when configured; it
+            // OVERRIDES the generic tournament seed for Format::Sng (MTT keeps the
+            // seed until its own field-ICM model ships).
+            if let Some(ref sng_) = sng {
+                edges = edges.with(Format::Sng, sng_);
+            }
             if edges.is_empty() {
                 return Err(format!(
-                    "{}: grind needs grind.spin and/or grind.tournament EV config",
+                    "{}: grind needs grind.spin, grind.sng and/or grind.tournament EV config",
                     spec.name
                 ));
             }
@@ -914,6 +958,9 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                     action_budget: 64,
                 },
                 policy,
+                // per-format bankroll policies (default = the global `policy`);
+                // the SNG policy is registered in `policies_from` once SNG ships.
+                policies: policies_from(policy),
                 breaker: Breaker {
                     max_cycles: ga.max_cycles,
                     max_session_secs: 3600,

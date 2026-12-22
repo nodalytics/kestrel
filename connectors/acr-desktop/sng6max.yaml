@@ -1,0 +1,147 @@
+# ACR 6-max single-table SNG — desktop read + operate + grind spec   ***DRAFT — NOT YET CALIBRATED***
+#
+# Phase 2a (SNG). Recognition geometry is PORTED from the live-validated 6-max VM mapping via
+# connectors/acr-desktop/tourney6max.yaml (which in turn ports glance's 6max_vm.json, maximized
+# 1280x800): board, hero hole cards, the six seat stacks, and the pot. A single-table SNG uses the
+# SAME table layout as a 6-max tournament, so the read geometry is shared; the difference is the
+# ECONOMICS, which are read from the LOBBY (not this table): the fixed prize ladder + seats + fee are
+# scanned into the candidate by the grind lobby scan (`sng_economics`) and priced by the single-table
+# ICM model (`core::game_select::edge::SngEv`, which calls `core::icm::icm` over the ladder). So this
+# spec needs NO big-field tournament HUD (players_left / average_stack) — an SNG is one table, and
+# single-table ICM reads the six seat stacks directly. `place` is the only optional tournament HUD
+# read, and only for information: an SNG's realized net is the ATOMIC balance delta (register -> bust
+# -> leave), exactly as a spin.
+#
+# ***CALIBRATION IS PENDING (the Task 4 gate).*** The slot rects below are an uncalibrated starting
+# point. Before this spec prices or plays a real SNG it MUST pass the zero-wrong read gate on
+# hand-labelled live frames (the same workflow as spin3max.yaml / tourney6max.yaml):
+#   1. on the VM:  cargo run -p kestrel-poker --example read_capture -- connectors/acr-desktop/sng6max.yaml <out>
+#                  (nav to a seated play-money 6-max SNG; capture several hands incl. a multi-street
+#                   board and a bust/finish; hand-correct the .label.json files)
+#   2. on the lab: cargo run -p kestrel-poker --example read_eval    -- connectors/acr-desktop/sng6max.yaml <fixtures>
+#                  iterate rects/thresholds until it reports "GATE PASSED (zero wrong)".
+# Frames/fixtures hold other players' data — keep them under .secrets, NEVER commit them. Commit only
+# this spec and any abstract (non-identifying) fixtures. The SngEv model is registered live for a
+# connector ONLY once this gate is green; until then the grind dry-run prices SNGs fail-closed
+# (enter-at-start ICM ROI = -fee, so an SNG Skips unless the ledger has learned a positive edge).
+#
+# DRAFT CAVEATS (resolve during calibration, same as tourney6max.yaml):
+#  - SEAT ID -> PHYSICAL POSITION is PROVISIONAL (hero bottom-centre = "1" is solid; confirm the rest
+#    and the button/to_act order against a live frame that shows the button).
+#  - CARD TEMPLATES: reuse the committed Rust-normalized ranks/suits (shared with spin3max/tourney6max);
+#    harvest any missing glyph live if a read is null — never let a wrong read through.
+#  - OPERATE geometry + the register/leave flow routes below are a STARTING POINT ported from the
+#    proven action bar; CONFIRM every click against a live 6-max SNG lobby + table before any live
+#    money. The `act` op re-reads after every move and errors on any it cannot confirm (money-safety).
+
+name: acr-sng6max
+
+transport:
+  type: desktop
+  poll_ms: 250
+
+  # --- card recognition (committed Rust-normalized templates; shared with spin3max/tourney6max) ---
+  cards:
+    ranks_dir: connectors/acr-desktop/templates/ranks
+    suits_dir: connectors/acr-desktop/templates/suits
+    slots:
+      # hero hole cards (glance my1 [594,550,660,620], my2 [656,548,728,620])
+      hole1: [594, 550, 66, 70]
+      hole2: [656, 548, 72, 72]
+      # community cards, left to right (6-max cards ~86x116, y 314)
+      board1: [428, 314, 86, 116]
+      board2: [518, 314, 88, 116]
+      board3: [610, 314, 90, 116]
+      board4: [683, 314, 84, 116]
+      board5: [768, 314, 84, 116]
+
+  # --- number recognition (committed digit templates; money-safe: a bad read is null) ---
+  numbers:
+    digits_dir: connectors/acr-desktop/templates/digits
+    slots:
+      # per-seat stacks. Hero = seat "1" = glance p6 (bottom-centre). id<->position PROVISIONAL.
+      p1_stack: [642, 653, 72, 23]   # hero,          glance p6 [642,653,714,676]
+      p2_stack: [869, 594, 90, 22]   # bottom-right,  glance p5 [869,594,959,616]
+      p3_stack: [963, 242, 90, 22]   # top-right,     glance p4 [963,242,1053,264]
+      p4_stack: [596, 181, 90, 22]   # top-centre,    glance p3 [596,181,686,203]
+      p5_stack: [224, 242, 90, 22]   # top-left,      glance p2 [224,242,314,264]
+      p6_stack: [321, 594, 90, 22]   # bottom-left,   glance p1 [321,594,411,616]
+      # pot (glance pot [600,431,688,449])
+      pot: [600, 431, 88, 18]
+      #
+      # TODO(calibrate from a live 6-max SNG frame) — per-seat current bets, for the structured
+      # codec's action log (chips each seat has pushed toward the pot centre ~[644,440]):
+      # p1_bet: [0,0,10,10]  p2_bet: [0,0,10,10]  p3_bet: [0,0,10,10]
+      # p4_bet: [0,0,10,10]  p5_bet: [0,0,10,10]  p6_bet: [0,0,10,10]
+      #
+      # TODO(calibrate) — SNG blinds/ante (single-table HUD; field names match testplatform-mtt.yaml).
+      # An SNG needs NO players_left / average_stack (one table); the prize ladder + seats come from
+      # the LOBBY (sng_economics), not here.
+      # sb:    [0,0,10,10]   # small blind
+      # bb:    [0,0,10,10]   # big blind
+      # ante:  [0,0,10,10]   # (big-blind) ante
+      # place: [0,0,10,10]   # our finishing position (informational; net is the atomic balance delta)
+
+  # --- semantic shaping ---
+  seats:
+    - { id: "1", stack: p1_stack }   # hero  (+ bet: p1_bet once the bet slots are calibrated)
+    - { id: "2", stack: p2_stack }
+    - { id: "3", stack: p3_stack }
+    - { id: "4", stack: p4_stack }
+    - { id: "5", stack: p5_stack }
+    - { id: "6", stack: p6_stack }
+  hole: [hole1, hole2]
+  board: [board1, board2, board3, board4, board5]
+
+  # --- OPERATE (write half): STARTING POINT ported from the proven maximized-1280x800 action
+  #     geometry (spin3max/tourney6max). CONFIRM on a live 6-max SNG table before any live money.
+  control:
+    hero: "1"
+    verify_tol: 0.5
+    targets:
+      fold:      [718, 699, 187, 45]   # TODO(confirm on a 6-max SNG table)
+      check:     [910, 699, 178, 45]
+      call:      [908, 699, 180, 45]
+      raise:     [1096, 699, 180, 45]
+      bet_field: [1176, 666, 90, 28]
+
+# --- grind EV model config (data, not scraped). The single-table ICM ladder EV reads the prize
+#     ladder + seats + fee from each lobby candidate (sng_economics), so only the per-entry variance
+#     floor and a typical SNG duration are configured here. With this block present, the grind
+#     EdgeBook prices Format::Sng with SngEv (overriding the generic fail-closed tournament seed).
+grind:
+  sng:
+    variance_floor: 0.25   # lower bound on the ladder-spread variance proxy (tune during calibration)
+    avg_secs: 600          # a typical hyper/turbo single-table SNG (for the per-hour common currency)
+
+# --- grind lifecycle routes (register -> play-to-bust -> leave). The seat step is named `register`
+#     (the SNG/MTT alias accepted by resolve_seat_routes). These route BODIES are the desktop ops the
+#     operate half issues; they are PLACEHOLDERS to calibrate against a live SNG lobby, so an
+#     uncalibrated run fails closed (a click the `act`/route op cannot confirm Halts, never fabricates
+#     a result). An optional pre-start `unregister` route is intentionally omitted in Phase 2a (the
+#     session plays to bust; there is no refund path yet).
+flow:
+  register: register_sng   # nav the lobby -> register + buy in to the picked SNG (= seat)
+  leave:    leave_table    # leave / collect after bust (feeds the atomic net = balance delta)
+
+routes:
+  register_sng: { op: register }   # TODO(confirm): lobby nav + register + buy-in confirm
+  leave_table:  { op: leave }      # TODO(confirm): leave the table after the SNG resolves
+
+# Field mapping Kestrel reads. me/players/hole/board are offline-gated (recognition, ported above).
+# The single-table SNG needs no field state (one table); blinds/place are commented until calibrated.
+# button/to_act/finished are template-derived (live-smoke) and await the UI templates (as in spin3max).
+fields:
+  me: { value: "1" }
+  players: { at: /players, items: { id: /id, stack: /stack } }
+  hole: /hole
+  board: /board
+  # --- single-table SNG blinds (uncomment as each HUD slot above is calibrated) ---
+  # sb: /numbers/sb/value
+  # bb: /numbers/bb/value
+  # ante: /numbers/ante/value
+  # place: /numbers/place/value   # informational; the SNG net is the atomic balance delta
+  # --- template-derived (await the templates block, as in spin3max) ---
+  # button: /button
+  # to_act: /templates/action_bar/found
+  # finished: /templates/finished/found

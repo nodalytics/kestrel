@@ -4,8 +4,10 @@
 //! desktop, an account field over an API). An unreadable balance must never be
 //! sized or gated off — it Halts. Policy numbers are design defaults (tunable).
 
+use super::candidate::Format;
 use super::edge::Eval;
 use super::score::KELLY_FRACTION;
+use std::collections::HashMap;
 
 /// The reported bankroll: a confident amount, or an unreadable/garbled read.
 /// Connection-specific adapters (e.g. `connectors::grind::balance`) produce it.
@@ -41,6 +43,51 @@ impl Default for BankrollPolicy {
             max_buyin_abs: f64::INFINITY,
             floor: 0.0,
         }
+    }
+}
+
+/// A per-format registry of [`BankrollPolicy`]s, mirroring `edge::EdgeBook`: the
+/// director looks up the policy for each candidate's format, so a high-variance
+/// format (MTT) can carry a tighter buy-in cap / smaller Kelly fraction than
+/// spin WITHOUT loosening spin's. A format with no registered policy falls back
+/// to the book's default (the global/spin policy). `gate` is unchanged — it just
+/// receives the format's policy.
+#[derive(Clone, Debug)]
+pub struct PolicyBook {
+    default: BankrollPolicy,
+    per_format: HashMap<Format, BankrollPolicy>,
+}
+
+impl Default for PolicyBook {
+    /// A book whose fallback is the default (spin) policy and which has no
+    /// per-format overrides — i.e. every format gates exactly as before.
+    fn default() -> Self {
+        PolicyBook {
+            default: BankrollPolicy::default(),
+            per_format: HashMap::new(),
+        }
+    }
+}
+
+impl PolicyBook {
+    /// A book whose fallback is `default` (the global/spin policy that
+    /// unregistered formats use).
+    pub fn new(default: BankrollPolicy) -> Self {
+        PolicyBook {
+            default,
+            per_format: HashMap::new(),
+        }
+    }
+
+    /// Register `policy` for `format` (builder style).
+    pub fn with(mut self, format: Format, policy: BankrollPolicy) -> Self {
+        self.per_format.insert(format, policy);
+        self
+    }
+
+    /// The policy for a format, or the default fallback when none is registered.
+    pub fn policy_for(&self, format: Format) -> &BankrollPolicy {
+        self.per_format.get(&format).unwrap_or(&self.default)
     }
 }
 
@@ -89,6 +136,30 @@ pub fn gate(e: &Eval, bal: &Balance, p: &BankrollPolicy) -> Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_book_dispatches_and_defaults() {
+        // a book with a tighter MTT policy returns it for Mtt, and the default
+        // (spin) policy for any format with no registered override.
+        let mtt = BankrollPolicy {
+            kelly_fraction: 0.10,
+            max_buyin_frac: 0.005,
+            ..Default::default()
+        };
+        let book = PolicyBook::default().with(Format::Mtt, mtt);
+        assert_eq!(book.policy_for(Format::Mtt).max_buyin_frac, 0.005);
+        assert_eq!(book.policy_for(Format::Mtt).kelly_fraction, 0.10);
+        // unregistered formats fall back to the default policy.
+        let def = BankrollPolicy::default();
+        assert_eq!(
+            book.policy_for(Format::Spin).max_buyin_frac,
+            def.max_buyin_frac
+        );
+        assert_eq!(
+            book.policy_for(Format::Sng).max_buyin_frac,
+            def.max_buyin_frac
+        );
+    }
 
     #[test]
     fn unreadable_balance_halts() {
