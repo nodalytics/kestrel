@@ -8,6 +8,7 @@
 pub mod buckets;
 pub mod game_select;
 pub mod headsup;
+pub mod hu_hand;
 pub mod icm;
 pub mod json_util;
 pub mod luck;
