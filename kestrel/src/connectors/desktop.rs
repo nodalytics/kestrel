@@ -882,6 +882,15 @@ impl DesktopTransport {
 
         // re-read the table now, so the move is planned and confirmed against a fresh frame.
         let before = self.read_state()?;
+        // fail-closed (security review #2): with the action-log synthesizer active, a null `hand`
+        // means this frame did not reconcile with the felt (or no clean hand is tracked). Acting on
+        // it would act on a stale/contradicted log, so refuse BEFORE planning any GUI action.
+        if self.tracker.is_some() && before.get("hand").is_none_or(Value::is_null) {
+            return Err(
+                "refusing to act: the synthesized hand did not reconcile this frame (hand is null)"
+                    .into(),
+            );
+        }
         can_act_now(&before)?;
 
         // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
@@ -2876,6 +2885,28 @@ mod operate_tests {
             .unwrap();
         assert_eq!(r["simulated"], json!(true));
         // observe mode never touches the backend.
+        assert!(rec.lock().unwrap().clicks.is_empty());
+    }
+
+    /// Fail-closed (security review #2): with the action-log synthesizer active, `do_act` must not
+    /// operate on a frame whose `hand` is null — a null hand means the frame did not reconcile with
+    /// the felt (or no clean hand is tracked), so acting on it would act on a stale/contradicted log.
+    #[test]
+    fn act_refuses_on_null_hand_with_tracker() {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        // tracker configured + a headless reader (no hole cards) ⇒ emit_tracker sets hand = null.
+        let mut t = DesktopTransport::for_test_tracked(
+            backend,
+            headless_reader(),
+            Some(targets()),
+            "1".into(),
+            0.5,
+            Some(HandTracker::default()),
+        );
+        let r = t.call(&json!({"op": "act", "move": "fold"}), &Vars::new());
+        assert!(r.is_err(), "acting on a null (unreconciled) hand must fail");
+        // and NOTHING was clicked — fail-closed before any GUI action.
         assert!(rec.lock().unwrap().clicks.is_empty());
     }
 
