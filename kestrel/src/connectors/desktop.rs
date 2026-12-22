@@ -2333,6 +2333,7 @@ mod shape_tests {
             hole_slots: vec![],
             board_slots: vec![],
             ui: None,
+            hero_card_slots: std::collections::HashSet::new(),
         };
         let frame = GrayImage::from_pixel(20, 20, image::Luma([200u8])); // card-bright
         let doc = reader.read_from(&frame);
