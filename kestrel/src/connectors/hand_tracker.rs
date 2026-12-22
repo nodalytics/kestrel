@@ -78,8 +78,10 @@ pub struct FrameState {
     pub ante: Option<f64>,
 }
 
+/// Default chip tolerance for the reconciliation gate (one whole chip); calibratable per skin.
+pub const DEFAULT_CHIP_TOL: f64 = 1.0;
+
 /// Synthesizes a hand's action log + hand id + pre-blind stacks across frames.
-#[derive(Default)]
 pub struct HandTracker {
     /// 0 until a hand has been tracked from a clean start; increments per new deal.
     hand_counter: u64,
@@ -92,8 +94,11 @@ pub struct HandTracker {
     start_stacks: BTreeMap<String, f64>,
     /// the current hand's inferred action log, in order.
     actions: Vec<SynthAction>,
-    /// last-seen street bet per seat id.
+    /// last-seen street bet per seat id (current street).
     last_bet: BTreeMap<String, f64>,
+    /// chips each seat committed on COMPLETED streets (moved from `last_bet` at each street turn),
+    /// so the reconciliation gate can compute a seat's total committed = `committed + last_bet`.
+    committed: BTreeMap<String, f64>,
     /// best-known in-hand state per seat id (a fold is recorded only on a confident true→false).
     in_hand: BTreeMap<String, bool>,
     /// highest street bet seen on the current street.
@@ -104,9 +109,39 @@ pub struct HandTracker {
     button: Option<String>,
     /// seat ids in table order, captured at the clean start (for first-to-act ordering).
     seat_order: Vec<String>,
+    /// chip tolerance for the reconciliation gate (config; preserved across `reset`).
+    chip_tol: f64,
+}
+
+impl Default for HandTracker {
+    fn default() -> Self {
+        HandTracker {
+            hand_counter: 0,
+            started: false,
+            hero_cards: Vec::new(),
+            start_stacks: BTreeMap::new(),
+            actions: Vec::new(),
+            last_bet: BTreeMap::new(),
+            committed: BTreeMap::new(),
+            in_hand: BTreeMap::new(),
+            street_max: 0.0,
+            street: 0,
+            button: None,
+            seat_order: Vec::new(),
+            chip_tol: DEFAULT_CHIP_TOL,
+        }
+    }
 }
 
 impl HandTracker {
+    /// Build a tracker with an explicit reconciliation chip tolerance.
+    pub fn with_chip_tol(chip_tol: f64) -> Self {
+        HandTracker {
+            chip_tol,
+            ..HandTracker::default()
+        }
+    }
+
     /// Consume one frame, updating the current hand (and starting a new one on a fresh deal).
     pub fn observe(&mut self, frame: &FrameState) {
         if self.is_new_hand(frame) {
@@ -116,7 +151,78 @@ impl HandTracker {
         if !self.started {
             return; // no clean-started hand to attribute against
         }
+        // Snapshot the per-frame mutable state so the reconciliation gate can withhold (roll back)
+        // this frame's advancement if the synthesized log ends up contradicting the felt.
+        let snap = (
+            self.actions.clone(),
+            self.last_bet.clone(),
+            self.committed.clone(),
+            self.in_hand.clone(),
+            self.street,
+            self.street_max,
+        );
         self.attribute(frame);
+        if !self.reconciles(frame) {
+            let (actions, last_bet, committed, in_hand, street, street_max) = snap;
+            self.actions = actions;
+            self.last_bet = last_bet;
+            self.committed = committed;
+            self.in_hand = in_hand;
+            self.street = street;
+            self.street_max = street_max;
+        }
+    }
+
+    /// Reconciliation gate (design §8.6): does the synthesized log's chip accounting agree with the
+    /// felt (the independently-read pot and stacks)? This is the money-safety value-add over the C++
+    /// prior art: a hand whose synthesized story contradicts the chips on the table is NOT advanced.
+    ///
+    /// - **Stack invariant:** for each seat read on both sides, the log's implied contribution
+    ///   (`committed + last_bet`) must be within tolerance of what left its stack
+    ///   (`start_stack − stack_read`).
+    /// - **Pot invariant:** the chips that left all dealt-in stacks (plus antes) must be within
+    ///   tolerance of the read pot — checked only when the pot and every dealt-in seat's current
+    ///   stack are read.
+    ///
+    /// Returns `true` when inconclusive (inputs unread) — the gate never rejects for missing data
+    /// (design A4); it only fails a COMPLETE check that is out of tolerance.
+    pub fn reconciles(&self, f: &FrameState) -> bool {
+        let tol = self.chip_tol;
+        // Stack invariant, per seat read on both sides.
+        for s in &f.seats {
+            let (Some(start), Some(stack)) = (self.start_stack(&s.id), s.stack) else {
+                continue;
+            };
+            let log_c = self.committed.get(&s.id).copied().unwrap_or(0.0)
+                + self.last_bet.get(&s.id).copied().unwrap_or(0.0);
+            let felt_c = start - stack;
+            if (log_c - felt_c).abs() > tol {
+                return false;
+            }
+        }
+        // Pot invariant: only when the pot and every dealt-in seat's current stack are read.
+        if let Some(pot) = f.pot {
+            let mut sum = 0.0;
+            let mut complete = true;
+            for (id, &start) in &self.start_stacks {
+                match f.seats.iter().find(|s| &s.id == id).and_then(|s| s.stack) {
+                    Some(stack) => sum += start - stack,
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete {
+                // start_stack is pre-blind (includes the blind), so blinds are already in `sum`;
+                // antes are not reflected in `bet`, so add them separately.
+                let ante_total = f.ante.unwrap_or(0.0) * self.start_stacks.len() as f64;
+                if (sum + ante_total - pot).abs() > tol {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Seat ids in play order starting at the first-to-act for `street`, so several deltas in one
@@ -163,6 +269,11 @@ impl HandTracker {
                         });
                     }
                 }
+            }
+            // Move the completed street's bets into each seat's running committed total, then clear
+            // the per-street baselines for the new street.
+            for (id, bet) in self.last_bet.iter() {
+                *self.committed.entry(id.clone()).or_insert(0.0) += *bet;
             }
             for v in self.last_bet.values_mut() {
                 *v = 0.0;
@@ -229,7 +340,11 @@ impl HandTracker {
 
     /// Forget the current hand entirely (`hand_id()` returns to `None`).
     pub fn reset(&mut self) {
-        *self = HandTracker::default();
+        let chip_tol = self.chip_tol;
+        *self = HandTracker {
+            chip_tol,
+            ..HandTracker::default()
+        };
     }
 
     /// `None` until a hand is tracked from a clean start; otherwise the monotonic counter as a
@@ -311,6 +426,7 @@ impl HandTracker {
         self.hero_cards = f.hole.clone();
         self.start_stacks.clear();
         self.last_bet.clear();
+        self.committed.clear();
         self.in_hand.clear();
         self.street_max = 0.0;
         self.street = 0;
@@ -515,49 +631,45 @@ mod tests {
     #[test]
     fn three_bet_single_actions() {
         let mut t = HandTracker::default();
-        t.observe(&clean_preflop(&["Ah", "Kd"]));
-        // seat 3 raises to 60.
+        // seat 3 is deep enough (start 300) to call a 3-bet; chip-consistent so the gate advances.
+        t.observe(&FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(290.0), Some(10.0), Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: None,
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        });
+        // seat 3 raises to 60 (stack 300→240).
         t.observe(&preflop_with(vec![
             seat("1", Some(200.0), Some(0.0), Some(true)),
             seat("2", Some(95.0), Some(5.0), Some(true)),
-            seat("3", Some(40.0), Some(60.0), Some(true)),
+            seat("3", Some(240.0), Some(60.0), Some(true)),
         ]));
-        // seat 1 three-bets to 180.
+        // seat 1 three-bets to 180 (stack 200→20).
         t.observe(&preflop_with(vec![
             seat("1", Some(20.0), Some(180.0), Some(true)),
             seat("2", Some(95.0), Some(5.0), Some(true)),
-            seat("3", Some(40.0), Some(60.0), Some(true)),
+            seat("3", Some(240.0), Some(60.0), Some(true)),
         ]));
-        // seat 3 calls to 180.
+        // seat 3 calls to 180 (stack 300→120).
         t.observe(&preflop_with(vec![
             seat("1", Some(20.0), Some(180.0), Some(true)),
             seat("2", Some(95.0), Some(5.0), Some(true)),
-            seat("3", Some(10.0), Some(180.0), Some(true)),
+            seat("3", Some(120.0), Some(180.0), Some(true)),
         ]));
         assert_eq!(
             t.actions(),
             &[
-                SynthAction {
-                    player: "3".into(),
-                    street: 0,
-                    kind: ActKind::Raise,
-                    to: Some(60.0),
-                    left: None
-                },
-                SynthAction {
-                    player: "1".into(),
-                    street: 0,
-                    kind: ActKind::Raise,
-                    to: Some(180.0),
-                    left: None
-                },
-                SynthAction {
-                    player: "3".into(),
-                    street: 0,
-                    kind: ActKind::Call,
-                    to: Some(180.0),
-                    left: None
-                },
+                a("3", 0, ActKind::Raise, Some(60.0), None),
+                a("1", 0, ActKind::Raise, Some(180.0), None),
+                a("3", 0, ActKind::Call, Some(180.0), None),
             ]
         );
     }
@@ -587,11 +699,25 @@ mod tests {
     #[test]
     fn short_allin_call_below_max_is_a_call_not_allin() {
         let mut t = HandTracker::default();
-        t.observe(&clean_preflop(&["Ah", "Kd"]));
-        // seat 1 raises big to 100.
+        // seat 2 is short (start 40): an all-in call for 40 is BELOW the 100 max and chip-consistent.
+        t.observe(&FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(35.0), Some(5.0), Some(true)), // start 40
+                seat("3", Some(90.0), Some(10.0), Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: None,
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        });
+        // seat 1 raises big to 100 (stack 200→100).
         t.observe(&preflop_with(vec![
             seat("1", Some(100.0), Some(100.0), Some(true)),
-            seat("2", Some(95.0), Some(5.0), Some(true)),
+            seat("2", Some(35.0), Some(5.0), Some(true)),
             seat("3", Some(90.0), Some(10.0), Some(true)),
         ]));
         // seat 2 is all-in for only 40 (below the 100 max): a short all-in CALL, not `allin`.
@@ -603,20 +729,8 @@ mod tests {
         assert_eq!(
             t.actions(),
             &[
-                SynthAction {
-                    player: "1".into(),
-                    street: 0,
-                    kind: ActKind::Raise,
-                    to: Some(100.0),
-                    left: None
-                },
-                SynthAction {
-                    player: "2".into(),
-                    street: 0,
-                    kind: ActKind::Call,
-                    to: Some(40.0),
-                    left: None
-                },
+                a("1", 0, ActKind::Raise, Some(100.0), None),
+                a("2", 0, ActKind::Call, Some(40.0), None),
             ]
         );
     }
@@ -638,13 +752,16 @@ mod tests {
     fn street_tracks_board_count_and_actions_carry_the_street() {
         let mut t = HandTracker::default();
         t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // This test exercises STREET tracking only, not chip reconciliation: seat 3's stack is left
+        // unread (None) on the betting frames so the reconciliation gate is inconclusive for it and
+        // the bets (independent reads) attribute freely. seats 1/2 stay chip-consistent.
         // flop (3 cards) → street 1: a bet carries street 1.
         t.observe(&board_frame(
             &["2c", "7d", "9h"],
             vec![
                 seat("1", Some(200.0), Some(0.0), Some(true)),
                 seat("2", Some(95.0), Some(0.0), Some(true)),
-                seat("3", Some(90.0), Some(50.0), Some(true)),
+                seat("3", None, Some(50.0), Some(true)),
             ],
         ));
         // turn (4 cards) → street 2.
@@ -653,7 +770,7 @@ mod tests {
             vec![
                 seat("1", Some(200.0), Some(0.0), Some(true)),
                 seat("2", Some(95.0), Some(0.0), Some(true)),
-                seat("3", Some(40.0), Some(80.0), Some(true)),
+                seat("3", None, Some(80.0), Some(true)),
             ],
         ));
         // river (5 cards) → street 3.
@@ -662,7 +779,7 @@ mod tests {
             vec![
                 seat("1", Some(200.0), Some(0.0), Some(true)),
                 seat("2", Some(95.0), Some(0.0), Some(true)),
-                seat("3", Some(10.0), Some(120.0), Some(true)),
+                seat("3", None, Some(120.0), Some(true)),
             ],
         ));
         assert_eq!(
@@ -855,6 +972,105 @@ mod tests {
         assert_eq!(t.start_stack("1"), Some(200.0)); // both read → captured
         assert_eq!(t.start_stack("2"), None); // stack unread → withheld
         assert_eq!(t.start_stack("3"), None); // bet unread → withheld
+    }
+
+    /// a preflop frame (hole unchanged) with the given seats and an explicit pot.
+    fn preflop_pot(seats: Vec<SeatFrame>, pot: Option<f64>) -> FrameState {
+        FrameState {
+            seats,
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot,
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        }
+    }
+
+    #[test]
+    fn pot_invariant_advances_when_chips_reconcile() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"])); // start stacks 1→200, 2→100, 3→100
+                                                  // seat 3 opens to 60: stack 90→40, pot 15→65 — the felt agrees with the log.
+        t.observe(&preflop_pot(
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(40.0), Some(60.0), Some(true)),
+            ],
+            Some(65.0),
+        ));
+        assert_eq!(t.actions(), &[a("3", 0, ActKind::Raise, Some(60.0), None)]);
+    }
+
+    #[test]
+    fn pot_mismatch_withholds_the_action() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // the same raise, but the pot reads far from what the log implies (65) → withhold.
+        t.observe(&preflop_pot(
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(40.0), Some(60.0), Some(true)),
+            ],
+            Some(300.0),
+        ));
+        assert!(t.actions().is_empty()); // suspect action not appended
+        assert_eq!(t.hand_id(), Some("1".into())); // hand unchanged this frame
+    }
+
+    #[test]
+    fn stack_mismatch_withholds_the_action() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // seat 3's bet reads 60 but its stack did not drop (a stack misread): start 100 − 60 ≠ 90.
+        t.observe(&preflop_pot(
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(90.0), Some(60.0), Some(true)),
+            ],
+            Some(65.0),
+        ));
+        assert!(t.actions().is_empty());
+    }
+
+    #[test]
+    fn both_pot_and_stacks_unread_passes_through() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // the raise is read, but neither pot nor stacks are — the gate is inconclusive and falls
+        // back to the delta attribution (A4: never reject for missing data).
+        t.observe(&preflop_pot(
+            vec![
+                seat("1", None, Some(0.0), Some(true)),
+                seat("2", None, Some(5.0), Some(true)),
+                seat("3", None, Some(60.0), Some(true)),
+            ],
+            None,
+        ));
+        assert_eq!(t.actions(), &[a("3", 0, ActKind::Raise, Some(60.0), None)]);
+    }
+
+    #[test]
+    fn dropped_frame_undercount_is_withheld() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // seat 1's stack dropped by 180 (it committed 180) but the bet read only 60 — an action the
+        // sparse poll under-counted. The chip total does not reconcile → withheld; the hand never
+        // completes from a story that contradicts the felt (safe).
+        t.observe(&preflop_pot(
+            vec![
+                seat("1", Some(20.0), Some(60.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(90.0), Some(10.0), Some(true)),
+            ],
+            Some(195.0),
+        ));
+        assert!(t.actions().is_empty());
+        assert_eq!(t.hand_id(), Some("1".into()));
     }
 
     #[test]
