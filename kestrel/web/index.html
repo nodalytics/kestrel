@@ -208,6 +208,8 @@ select, input { width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px
     <div id="pmodelField"><label>Model</label><select id="pmodel"></select></div>
     <label>Players</label><select id="pplayers"><option>9</option><option>8</option><option>7</option><option>6</option><option>5</option><option>4</option><option>3</option><option>2</option></select>
     <label>Starting stacks (average, big blinds)</label><input id="pavg" type="number" min="5" max="60" value="20">
+    <div id="phuField"><label>When two players are left</label><select id="phu"><option value="">Keep the 9-max model</option></select>
+      <div class="reach" id="phuNote" style="display:none">The heads-up model trained 200bb deep with no antes: at tournament stacks it plays off its training and may play worse.</div></div>
     <label>Pace</label><select id="ppace"><option value="5000">Very slow (5 s a move)</option><option value="3000">Slow (3 s a move)</option><option value="1800" selected>Normal (1.8 s a move)</option><option value="800">Fast</option><option value="0">As fast as it can</option></select>
     <div id="lineupField" style="display:none">
       <label>The table, seat by seat (in order round it)</label>
@@ -498,7 +500,7 @@ function practiceView(t) {
     <div>${practiceTable(t)}<div class="panel" style="margin-top:18px"><h3>This hand</h3><div class="mono" style="font-size:13px;line-height:1.7">${log || "–"}</div></div></div>
     <div class="side">
       ${t.human ? movesPanel(t) : `<div class="panel"><h3>Last move${d ? ` · ${esc(d.pos)} ${esc(d.name)}` : ""}</h3>${bars ? `<div class="bars">${bars}</div><div class="why">${esc(t.model)} · ${STREETS[d.street]} · value ${sign(d.value_bb)} bb</div>` : `<div class="why">Waiting for the first decision…</div>`}</div>`}
-      <div class="panel"><h3>${hu ? "Heads-up practice" : `Practice tournament ${t.tournament || 1}`}</h3><div class="engine mono">${(t.model || "").includes(" vs ") ? esc(t.model) : t.human ? `you against ${esc(t.model)}` : hu ? `${esc(t.model)} against itself` : `${esc(t.model)} in every seat`} · ${hu ? "200bb, stacks reset each hand" : `${t.players || 9}-handed start`} · ${t.hands || 0}${t.target ? ` / ${t.target}` : ""} hands</div>
+      <div class="panel"><h3>${hu ? "Heads-up practice" : `Practice tournament ${t.tournament || 1}`}</h3><div class="engine mono">${(t.model || "").includes(" vs ") ? esc(t.model) : t.human ? `you against ${esc(t.model)}` : hu ? `${esc(t.model)} against itself` : `${esc(t.model)} in every seat`} · ${hu ? "200bb, stacks reset each hand" : `${t.players || 9}-handed start`} · ${t.hands || 0}${t.target ? ` / ${t.target}` : ""} hands${t.huNow ? ` · two left: ${esc(t.huNow)} is playing the model seats` : ""}</div>
         <div class="standings">${rows || `<div class="why">Standings after the first hand</div>`}</div>
         <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div></div>
       ${t.match !== undefined ? leaderboard(t.match) : ""}
@@ -562,7 +564,7 @@ function onEvent(e) {
     }
     return schedule();
   }
-  if (e.type === "practice_decision") { t.state = e; t.lastDecision = e; t.tournament = e.tournament; t.yourTurn = null; }
+  if (e.type === "practice_decision") { t.state = e; t.lastDecision = e; t.tournament = e.tournament; t.yourTurn = null; t.huNow = e.heads_up || null; }
   else if (e.type === "practice_your_turn") { t.state = e; t.yourTurn = e; t.tournament = e.tournament; }
   else if (e.type === "practice_hand") { t.state = e; t.standings = e.standings; t.hands = e.hands; t.tournament = e.tournament; if (e.match) t.match = e.match; }
   if (e.type === "table") { if (e.players) t.players = e.players; if (e.human !== undefined) t.human = e.human; t.status = e.status; if (e.status && e.status !== "playing") t.yourTurn = null; if (e.model) { t.model = e.model; t.solver = e.solver; } if (current == null) current = t.id; }
@@ -717,6 +719,11 @@ function syncHU() {
   const hu = $("#pwho").value === "match" ? lineup.some(isHU) : isHU($("#pmodel").value);
   if (hu) $("#pplayers").value = "2";
   $("#pplayers").disabled = hu; $("#pavg").disabled = hu;
+  const hm = engines.models.filter(m => m.game === "heads-up" && m.available);
+  const keep = $("#phu").value;
+  $("#phu").innerHTML = `<option value="">Keep the 9-max model</option>` + hm.map(m => `<option value="${esc(m.name)}" ${m.name === keep ? "selected" : ""}>Switch to ${esc(m.name)}</option>`).join("");
+  $("#phuField").style.display = hu || !hm.length ? "none" : "";
+  $("#phuNote").style.display = $("#phu").value ? "" : "none";
   $("#practiceAbout").textContent = hu
     ? "Heads-up, 200 big blinds each, stacks reset every hand and the button alternates: the game the heads-up models were trained for."
     : "Every seat is played by the model, with its cards face up, in a real final table: stacks carry over, blinds rise every 15 hands, busted players finish in places, and ICM prize equity is recomputed every hand, as in training.";
@@ -732,6 +739,7 @@ function showWho() {
 }
 $("#pwho").onchange = showWho;
 $("#pmodel").onchange = syncHU;
+$("#phu").onchange = syncHU;
 $("#pplayers").onchange = () => { if ($("#pwho").value === "match") drawLineup(); };
 $("#lineupMix").onclick = () => lineupDefault(lineup.includes("you"));
 $("#lineupMe").onclick = () => { if (!lineup.includes("you")) { lineup[0] = "you"; drawLineup(); } };
@@ -759,6 +767,7 @@ $("#start").onclick = async () => {
     const body = match
       ? { seats: [...lineup], rotate: $("#protate").checked, avg_bb: +$("#pavg").value, pace_ms: +$("#ppace").value, hands: +$("#hands").value, human: lineup.includes("you"), player }
       : { model: $("#pmodel").value, players: +$("#pplayers").value, avg_bb: +$("#pavg").value, pace_ms: +$("#ppace").value, hands: +$("#hands").value, human: $("#pwho").value === "human", player };
+    if ($("#phu").value && $("#phuField").style.display !== "none") body.heads_up = $("#phu").value;
     if (match && !lineup.some(v => v !== "you")) { toast("the table needs at least one model"); return; }
     const r = await api("/v1/practice", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     $("#dlg").close();

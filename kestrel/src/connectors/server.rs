@@ -34,7 +34,9 @@ use crate::core::models::{default_models_dir, list_models, verify_model};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
 use crate::core::ninemax_spot::{ninemax_decide, NMSpot};
-use crate::core::practice::{practice_mismatch, PracticeConfig, PracticeSeat, PracticeTournament};
+use crate::core::practice::{
+    practice_mismatch, HeadsUp, PracticeConfig, PracticeSeat, PracticeTournament,
+};
 use crate::core::random::{std_sort, Mt64};
 use crate::core::texassolver::TexasSolverConfig;
 
@@ -1886,6 +1888,25 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     } else {
         0.0
     };
+    // the tournament switch: model seats play a heads-up model once two players are left (off unless named)
+    let hu = value_str(&body, "heads_up", "")?;
+    if !hu.is_empty() {
+        if !hu.starts_with("hu-blueprint") {
+            reply(
+                res,
+                json!({"error": format!("{hu} is not a heads-up model")}),
+                400,
+            );
+            return Ok(());
+        }
+        match c.engines.get(&c.o, &hu, "none") {
+            Ok(e) => pc.heads_up = Some(HeadsUp(e, hu.clone())),
+            Err(e) => {
+                reply(res, json!({"error": e}), 400);
+                return Ok(());
+            }
+        }
+    }
     let spec = ConnectorSpec {
         name: "practice".into(),
         ..Default::default()
@@ -1898,7 +1919,7 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     });
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
                          "status": "playing", "model": model, "solver": "none", "players": pc.players,
-                         "human": pc.human}));
+                         "human": pc.human, "heads_up": hu}));
     let logdir = format!("{}/{}-practice", c.o.out, t.id);
     let (ctx, t2) = (ctx.clone(), t.clone());
     let th = std::thread::spawn(move || {

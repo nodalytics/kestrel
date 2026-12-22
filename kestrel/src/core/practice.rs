@@ -7,11 +7,12 @@
 #![allow(clippy::needless_range_loop)]
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
 use super::buckets::bucket_of;
-use super::headsup::card_str;
+use super::headsup::{card_str, HUAction, HUBlueprint, HUSpot};
 use super::net::{features, start_equity, strength, Net, NetInfo, TourneyCtx};
 use super::play_rules::{
     apply_bluffer_read, apply_mined_rules, apply_play_rules, apply_shove_read, apply_station_read,
@@ -49,6 +50,16 @@ pub fn bb_str(chips: f64) -> String {
     }
 }
 
+/// the heads-up model that takes the model seats when two players are left (its name, for the record)
+#[derive(Clone)]
+pub struct HeadsUp(pub Arc<Mutex<HUBlueprint>>, pub String);
+
+impl std::fmt::Debug for HeadsUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeadsUp({})", self.1)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PracticeConfig {
     /// 2..9 at the start
@@ -69,6 +80,8 @@ pub struct PracticeConfig {
     pub human_name: String,
     /// progressive knockouts: this share of the prize money is bounties (a PKO model only)
     pub bounty: f64,
+    /// off by default. Its tree is 200bb deep with no antes, so short stacks play it off its training
+    pub heads_up: Option<HeadsUp>,
 }
 
 impl Default for PracticeConfig {
@@ -84,6 +97,7 @@ impl Default for PracticeConfig {
             human: false,
             human_name: "You".into(),
             bounty: 0.0,
+            heads_up: None,
         }
     }
 }
@@ -148,6 +162,100 @@ pub struct PracticeTournament<'a> {
     button: usize,
     hands: i32,
     level: i32,
+}
+
+/// the heads-up model's move at a two-player table: the slot it fills (for the reads), the raise's hand total when
+/// it is a sized bet, its label, and every option as (label, probability, chosen)
+struct HuPick {
+    act: usize,
+    total: Option<i64>,
+    label: String,
+    options: Vec<(String, f64, bool)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn hu_move(
+    h: &HeadsUp,
+    t: &Table,
+    i: usize,
+    legal: &[bool],
+    streets: &[Vec<HUAction>],
+    base: &[i64; 9],
+    hole: [i32; 2],
+    board: &[i32],
+    rng: &mut Mt64,
+) -> Option<HuPick> {
+    let (o, na) = (1 - i, legal.len());
+    let to_call = t.bet - t.contrib[i];
+    let sizes = (2..na - 1).any(|a| legal[a]);
+    let raise = legal[na - 1] || sizes;
+    let max_to = t.avail[i] - base[i];
+    let spot = HUSpot {
+        streets: streets.to_vec(),
+        me: i as i32,
+        hole,
+        board: board.to_vec(),
+        min_to: (t.bet + t.last_raise - base[i]).min(max_to),
+        max_to,
+        can_raise: raise,
+        facing: to_call > 0,
+        pot: t.contrib.iter().sum::<i64>() + t.dead,
+        my_bet: t.contrib[i] - base[i],
+        their_bet: t.contrib[o] - base[o],
+        my_stack: t.avail[i] - t.contrib[i],
+        their_stack: t.avail[o] - t.contrib[o],
+    };
+    let ans = lock_hu(&h.0).decide(&spot, false, 0);
+    if ans.options.is_empty() {
+        return None;
+    }
+    // each option as the table plays it: a fold with nothing to call checks; a bet is clamped to the legal range
+    let play = |kind: u8, to: i64| -> (usize, Option<i64>, String) {
+        let total = to + base[i];
+        if kind == b'f' && to_call > 0 {
+            (0, None, "fold".into())
+        } else if kind != b'b' || !raise || total <= t.bet {
+            let l = if to_call > 0 {
+                format!(
+                    "call {}",
+                    bb_str(to_call.min(t.avail[i] - t.contrib[i]) as f64)
+                )
+            } else {
+                "check".into()
+            };
+            (1, None, l)
+        } else if (total >= t.avail[i] || !sizes) && legal[na - 1] {
+            (
+                na - 1,
+                None,
+                format!("all-in {}", bb_str(t.avail[i] as f64)),
+            )
+        } else if !sizes {
+            (1, None, "call".into())
+        } else {
+            let total = total.max(t.bet + t.last_raise).min(t.avail[i] - 1);
+            (2, Some(total), format!("raise to {}", bb_str(total as f64)))
+        }
+    };
+    let w: Vec<f64> = ans.options.iter().map(|x| x.prob).collect();
+    let k = discrete(&w, rng);
+    let (act, total, label) = play(ans.options[k].kind, ans.options[k].to);
+    let options = ans
+        .options
+        .iter()
+        .enumerate()
+        .map(|(j, x)| (play(x.kind, x.to).2, x.prob, j == k))
+        .collect();
+    Some(HuPick {
+        act,
+        total,
+        label,
+        options,
+    })
+}
+
+fn lock_hu(m: &Mutex<HUBlueprint>) -> std::sync::MutexGuard<'_, HUBlueprint> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn clamp(x: f64, lo: f64, hi: f64) -> f64 {
@@ -541,9 +649,16 @@ impl<'a> PracticeTournament<'a> {
         let mut post_calls = [0i64; 9];
         let mut open_chances = [0i64; 9];
         let mut open_bets = [0i64; 9];
+        // the betting in the heads-up model's terms: per street, each move's street total (blinds included)
+        let mut hu_streets: Vec<Vec<HUAction>> = vec![vec![]];
+        let mut base = [0i64; 9];
         while !t.done() {
             let i = t.actor() as usize;
             let st = t.street();
+            while hu_streets.len() < st as usize + 1 {
+                hu_streets.push(vec![]);
+                base = [t.contrib[0], t.contrib[1], 0, 0, 0, 0, 0, 0, 0];
+            }
             let pw = who[i].expect("the actor is seated");
             t.set_menu(&players[pw].menu); // this seat's moves and sizes
             let (legal, tg) = t.legal();
@@ -607,6 +722,21 @@ impl<'a> PracticeTournament<'a> {
             }
             let to_call = t.bet - t.contrib[i];
             let na = t.menu().a;
+            // two left and the switch on: a model seat plays the heads-up model's move (off its tree: the net's)
+            let hu_pick = match &self.cfg.heads_up {
+                Some(h) if n == 2 && !players[pw].human => hu_move(
+                    h,
+                    &t,
+                    i,
+                    &legal,
+                    &hu_streets,
+                    &base,
+                    hole[i],
+                    &board[..NB[st as usize]],
+                    &mut self.rng,
+                ),
+                _ => None,
+            };
             let label = |a: usize| -> String {
                 if a == 0 {
                     "fold".into()
@@ -655,6 +785,8 @@ impl<'a> PracticeTournament<'a> {
                 } else {
                     got
                 }
+            } else if let Some(h) = &hu_pick {
+                h.act
             } else {
                 discrete(&p, &mut self.rng)
             };
@@ -677,12 +809,29 @@ impl<'a> PracticeTournament<'a> {
                 };
                 opts.push(json!({"label": label(a), "prob": prob, "chosen": a == act}));
             }
+            if let Some(h) = &hu_pick {
+                said = h.label.clone();
+                opts = h
+                    .options
+                    .iter()
+                    .filter(|o| !human_table || o.2)
+                    .map(|o| {
+                        let prob = if human_table { Value::Null } else { json!(o.1) };
+                        json!({"label": o.0, "prob": prob, "chosen": o.2})
+                    })
+                    .collect();
+            }
             let mut ev = json!({"type": "practice_decision", "hand": self.hands, "level": self.level, "street": st,
                 "actor": i, "pos": pos[i], "name": players[pw].name, "model": players[pw].model, "options": opts,
                 "seats": seats_json(&t, &ctx), "board": board_json(st), "pot_bb": pot, "players_left": n,
                 "hidden": human_table});
-            if !human_table {
+            if !human_table && hu_pick.is_none() {
                 ev["value_bb"] = json!(v);
+            }
+            if let Some(h) = &self.cfg.heads_up {
+                if hu_pick.is_some() {
+                    ev["heads_up"] = json!(h.1);
+                }
             }
             {
                 // the private record, labelled before the move changes the table (the amounts to call and raise to)
@@ -692,8 +841,17 @@ impl<'a> PracticeTournament<'a> {
                         all.push(json!({"label": label(a), "prob": p[a]}));
                     }
                 }
+                if let Some(h) = &hu_pick {
+                    all = h
+                        .options
+                        .iter()
+                        .map(|o| json!({"label": o.0, "prob": o.1}))
+                        .collect();
+                }
                 plog.push(json!({"street": st, "pos": pos[i], "name": players[pw].name, "model": players[pw].model,
-                    "human": players[pw].human, "action": label(act), "options": all, "value_bb": v, "pot_bb": pot}));
+                    "human": players[pw].human, "action": hu_pick.as_ref().map_or_else(|| label(act), |h| h.label.clone()),
+                    "options": all, "value_bb": v, "pot_bb": pot,
+                    "heads_up": hu_pick.as_ref().and(self.cfg.heads_up.as_ref()).map(|h| h.1.clone())}));
             }
             if st == 0 {
                 pre_acted[i] = true;
@@ -707,7 +865,28 @@ impl<'a> PracticeTournament<'a> {
                 open_chances[i] += 1;
                 open_bets[i] += (act >= 2) as i64;
             }
-            t.step(act)?;
+            let (c0, bet0) = (t.contrib[i], t.bet);
+            match hu_pick.as_ref().and_then(|h| h.total) {
+                Some(total) => t.step_to(total)?,
+                None => t.step(act)?,
+            }
+            if n == 2 {
+                let c1 = t.contrib[i];
+                let kind = if t.folded[i] {
+                    b'f'
+                } else if c1 > bet0 {
+                    b'b'
+                } else if c1 > c0 {
+                    b'c'
+                } else {
+                    b'k'
+                };
+                hu_streets[st as usize].push(HUAction {
+                    player: i as i32,
+                    kind,
+                    to: c1 - base[i],
+                });
+            }
             log.push(
                 json!({"street": st, "pos": pos[i], "name": players[pw].name, "action": said}),
             );
