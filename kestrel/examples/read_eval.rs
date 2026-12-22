@@ -72,8 +72,8 @@ fn main() {
             .unwrap_or_else(|e| fail(format!("{}: {e}", label_path.display())));
         let frame = image::open(png)
             .unwrap_or_else(|e| fail(format!("{}: {e}", png.display())))
-            .to_luma8();
-        let doc = reader.read_from(&frame);
+            .to_rgb8();
+        let doc = reader.read_from_rgb(&frame);
         let rep = grade_frame(&doc, &fields, &label)
             .unwrap_or_else(|e| fail(format!("grade {}: {e}", png.display())));
         let name = png.file_name().unwrap().to_string_lossy();

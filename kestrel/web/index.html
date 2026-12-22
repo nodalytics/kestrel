@@ -208,6 +208,8 @@ select, input { width: 100%; padding: 9px 11px; border-radius: 10px; border: 1px
     <div id="pmodelField"><label>Model</label><select id="pmodel"></select></div>
     <label>Players</label><select id="pplayers"><option>9</option><option>8</option><option>7</option><option>6</option><option>5</option><option>4</option><option>3</option><option>2</option></select>
     <label>Starting stacks (average, big blinds)</label><input id="pavg" type="number" min="5" max="60" value="20">
+    <div id="phuField"><label>When two players are left</label><select id="phu"><option value="">Keep the 9-max model</option></select>
+      <div class="reach" id="phuNote" style="display:none">The heads-up model trained 200bb deep with no antes: at tournament stacks it plays off its training and may play worse.</div></div>
     <label>Pace</label><select id="ppace"><option value="5000">Very slow (5 s a move)</option><option value="3000">Slow (3 s a move)</option><option value="1800" selected>Normal (1.8 s a move)</option><option value="800">Fast</option><option value="0">As fast as it can</option></select>
     <div id="lineupField" style="display:none">
       <label>The table, seat by seat (in order round it)</label>
@@ -379,7 +381,7 @@ function screenView(t) {
           <div class="stat"><div class="v mono">${hands}${t.target ? `<span style="color:var(--muted);font-size:13px"> / ${t.target}</span>` : ""}</div><div class="l">hands</div></div>
           <div class="stat"><div class="v mono ${total >= 0 ? "win" : "loss"}">${sign(total)} bb</div><div class="l">won${hands ? ` · ${sign(rate)} bb/100` : ""}</div></div>
         </div>${t.luck ? `<div class="engine mono" style="margin:10px 0 0">luck-adjusted ${sign(t.luck.adjusted_bb100)} bb/100 [${sign(t.luck.adjusted_ci95[0])}, ${sign(t.luck.adjusted_ci95[1])}] · variance ÷${(+t.luck.variance_reduction).toFixed(1)}</div>` : ""}${spark(t)}
-        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" ${t.status !== "playing" ? "disabled" : ""}>${t.status === "playing" ? "Stop after this hand" : esc(t.status)}</button></div>
+        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop after this hand" : `Close · ${esc(t.status)}`}</button></div>
       </div>
       <div class="panel"><h3>Hands</h3><div class="log">${recent || `<div class="why">No hands yet</div>`}</div></div>
     </div></div>`;
@@ -479,7 +481,7 @@ function table9View(t) {
           <div class="stat"><div class="v mono ${total >= 0 ? "win" : "loss"}">${sign(total)} bb</div><div class="l">won${hands ? ` · ${sign(t.bb100 || 0)} bb/100` : ""}</div></div>
         </div>
         <div class="engine mono" style="margin:10px 0 0">${places.length ? `places ${places.join(" · ")} · mean ${mean.toFixed(2)}` : "no tournament finished yet"}</div>${spark(t)}
-        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" ${t.status !== "playing" ? "disabled" : ""}>${t.status === "playing" ? "Stop" : esc(t.status)}</button></div>
+        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div>
       </div>
       <div class="panel"><h3>Hands</h3><div class="log">${recent || `<div class="why">No hands yet</div>`}</div></div>
     </div></div>`;
@@ -488,18 +490,19 @@ function practiceView(t) {
   const e = t.state || {}, d = t.lastDecision;
   const bars = d && !d.hidden ? d.options.map(o => `<div class="bar ${o.chosen ? "pick" : ""}"><span class="lab">${esc(o.label)}</span><div class="t"><div class="f" style="width:${(o.prob * 100).toFixed(1)}%"></div></div><span class="p mono">${(o.prob * 100).toFixed(0)}%</span></div>`).join("") : "";
   const st = t.standings || [];
+  const hu = (t.model || "").includes("hu-blueprint");
   const live = st.filter(x => !x.place).sort((a, b) => b.chips_bb - a.chips_bb);
   const out = st.filter(x => x.place).sort((a, b) => a.place - b.place);
-  const rows = [...live.map(x => `<div class="row"><span>${esc(x.name)}</span><span class="mono">${(+x.chips_bb).toFixed(1)} bb</span></div>`),
+  const rows = hu ? st.map(x => `<div class="row" title="won ${sign(x.won_bb || 0)} bb"><span>${esc(x.name)}</span><span class="mono ${x.bb100 >= 0 ? "win" : "loss"}">${sign(x.bb100 || 0)} ±${(1.96 * (x.se100 || 0)).toFixed(0)} bb/100</span></div>`).join("") : [...live.map(x => `<div class="row"><span>${esc(x.name)}</span><span class="mono">${(+x.chips_bb).toFixed(1)} bb</span></div>`),
                 ...out.map(x => `<div class="row" style="opacity:.6"><span>${x.place}. ${esc(x.name)}</span><span class="mono">${(100 * x.prize).toFixed(1)}%</span></div>`)].join("");
   const log = (e.log || []).map(x => `<div>${STREETS[x.street]} · ${esc(x.pos)} ${esc(x.name)} ${esc(x.action)}</div>`).join("");
   return `<div class="screen">
     <div>${practiceTable(t)}<div class="panel" style="margin-top:18px"><h3>This hand</h3><div class="mono" style="font-size:13px;line-height:1.7">${log || "–"}</div></div></div>
     <div class="side">
       ${t.human ? movesPanel(t) : `<div class="panel"><h3>Last move${d ? ` · ${esc(d.pos)} ${esc(d.name)}` : ""}</h3>${bars ? `<div class="bars">${bars}</div><div class="why">${esc(t.model)} · ${STREETS[d.street]} · value ${sign(d.value_bb)} bb</div>` : `<div class="why">Waiting for the first decision…</div>`}</div>`}
-      <div class="panel"><h3>Practice tournament ${t.tournament || 1}</h3><div class="engine mono">${(t.model || "").includes(" vs ") ? esc(t.model) : t.human ? `you against ${esc(t.model)}` : `${esc(t.model)} in every seat`} · ${t.players || 9}-handed start · ${t.hands || 0}${t.target ? ` / ${t.target}` : ""} hands</div>
+      <div class="panel"><h3>${hu ? "Heads-up practice" : `Practice tournament ${t.tournament || 1}`}</h3><div class="engine mono">${(t.model || "").includes(" vs ") ? esc(t.model) : t.human ? `you against ${esc(t.model)}` : hu ? `${esc(t.model)} against itself` : `${esc(t.model)} in every seat`} · ${hu ? "200bb, stacks reset each hand" : `${t.players || 9}-handed start`} · ${t.hands || 0}${t.target ? ` / ${t.target}` : ""} hands${t.huNow ? ` · two left: ${esc(t.huNow)} is playing the model seats` : ""}</div>
         <div class="standings">${rows || `<div class="why">Standings after the first hand</div>`}</div>
-        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" ${t.status !== "playing" ? "disabled" : ""}>${t.status === "playing" ? "Stop" : esc(t.status)}</button></div></div>
+        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div></div>
       ${t.match !== undefined ? leaderboard(t.match) : ""}
     </div></div>`;
 }
@@ -516,7 +519,7 @@ function leaderboard(m) {
 
 function render() {
   const tabs = [...tables.values()].map((t, i) => `<button class="tab ${t.id === current && view === "screen" ? "on" : ""}" data-id="${t.id}">
-      <span class="dot ${esc(t.status)}"></span>${t.kind === "practice" ? `${t.human && !(t.model || "").includes(" vs ") ? "you vs" : "practice ·"} ${esc(t.model || "")} <span class="mono" style="font-size:12px;color:var(--muted)">${t.players || 9}-max #${t.tournament || 1}</span>${t.yourTurn ? ` <span class="badge">your turn</span>` : ""}` : `${esc(t.connector)}<span class="mono ${won(t) >= 0 ? "win" : "loss"}" style="font-size:12px">${t.hands ? sign(won(t)) : ""}</span>`}<span class="k mono">${i + 1}</span></button>`).join("");
+      <span class="dot ${esc(t.status)}"></span>${t.kind === "practice" ? `${t.human && !(t.model || "").includes(" vs ") ? "you vs" : "practice ·"} ${esc(t.model || "")} <span class="mono" style="font-size:12px;color:var(--muted)">${(t.model || "").includes("hu-blueprint") ? "heads-up" : `${t.players || 9}-max #${t.tournament || 1}`}</span>${t.yourTurn ? ` <span class="badge">your turn</span>` : ""}` : `${esc(t.connector)}<span class="mono ${won(t) >= 0 ? "win" : "loss"}" style="font-size:12px">${t.hands ? sign(won(t)) : ""}</span>`}<span class="k mono">${i + 1}</span></button>`).join("");
   $("#tabs").innerHTML = tabs;
   document.querySelectorAll(".tab").forEach(b => b.onclick = () => { current = +b.dataset.id; setView("screen"); });
   const main = $("#main");
@@ -546,6 +549,7 @@ function upsert(id, connector) {
 }
 function onEvent(e) {
   if (e.table == null) return;
+  if (e.type === "table" && e.status === "closed") return closeTab(e.table);  // closed here or on another device
   const t = upsert(e.table, e.connector);
   if (e.type === "observe_score") { t.score = e; return schedule(); } // its own slot, never t.state
   if (e.kind === "practice") t.kind = "practice";
@@ -560,7 +564,7 @@ function onEvent(e) {
     }
     return schedule();
   }
-  if (e.type === "practice_decision") { t.state = e; t.lastDecision = e; t.tournament = e.tournament; t.yourTurn = null; }
+  if (e.type === "practice_decision") { t.state = e; t.lastDecision = e; t.tournament = e.tournament; t.yourTurn = null; t.huNow = e.heads_up || null; }
   else if (e.type === "practice_your_turn") { t.state = e; t.yourTurn = e; t.tournament = e.tournament; }
   else if (e.type === "practice_hand") { t.state = e; t.standings = e.standings; t.hands = e.hands; t.tournament = e.tournament; if (e.match) t.match = e.match; }
   if (e.type === "table") { if (e.players) t.players = e.players; if (e.human !== undefined) t.human = e.human; t.status = e.status; if (e.status && e.status !== "playing") t.yourTurn = null; if (e.model) { t.model = e.model; t.solver = e.solver; } if (current == null) current = t.id; }
@@ -578,6 +582,8 @@ function onEvent(e) {
 async function load() {
   const s = await api("/v1/sessions");
   const from = s.seq;
+  for (const id of [...tables.keys()]) if (!s.sessions.some(x => x.id === id)) tables.delete(id);  // an older server's
+  if (current != null && !tables.has(current) && !s.sessions.some(x => x.id === current)) current = null;
   for (const x of s.sessions) {
     const t = upsert(x.id, x.connector); Object.assign(t, { status: x.status, hands: x.hands, bb100: x.bb100, won: x.won_bb, luck: x.luck, target: x.hands_target, model: x.model, solver: x.solver, kind: x.kind, players: x.players, human: x.human });
     if (x.kind === "practice" && x.summary) t.standings = x.summary;
@@ -594,8 +600,22 @@ async function load() {
     if (current == null) current = x.id;
   }
   render();
-  const es = new EventSource(`/v1/events?from=${from}`);
+  stream(from);
+}
+
+// A browser abandons an event stream that answers with an error (a 502 while the server restarts), and the page
+// then shows its tables frozen while they play on. Any error: close, reload the tables' state, reconnect.
+let es = null, retry = null;
+function stream(from) {
+  if (es) es.close();
+  es = new EventSource(`/v1/events?from=${from}`);
   es.onmessage = m => onEvent(JSON.parse(m.data));
+  es.onerror = () => {
+    es.close();
+    if (!retry) retry = setTimeout(async function again() {
+      try { await load(); retry = null; } catch { retry = setTimeout(again, 5000); }
+    }, 2000);
+  };
 }
 
 function setView(v) { view = v; document.querySelectorAll("#view button").forEach(b => b.classList.toggle("on", b.dataset.v === v)); render(); }
@@ -655,7 +675,7 @@ $("#kind").onclick = ev => {
   document.querySelectorAll("#kind button").forEach(b => b.classList.toggle("on", b.dataset.k === k));
   $("#sessionFields").style.display = k === "session" ? "" : "none";
   $("#practiceFields").style.display = k === "practice" ? "" : "none";
-  const pm = engines.models.filter(m => m.practice);
+  const pm = ninesFirst(engines.models.filter(m => m.practice));
   $("#pmodel").innerHTML = byFamily(pm, m => `<option>${esc(m.name)}</option>`) || `<option disabled>no 9-max model installed</option>`;
   if (!lineup.length) lineupDefault();
   showWho();
@@ -663,10 +683,13 @@ $("#kind").onclick = ev => {
 // the table for a match: one entry a seat, a model's name or "you". Default: you in the first seat, then every
 // practice model in turn, the default model first (the server's list puts it first)
 let lineup = [];
-const practiceModels = () => engines.models.filter(m => m.practice).map(m => m.name);
+// heads-up models play two-seat tables only (200bb, stacks reset each hand): listed after the 9-max ones, never a default
+const isHU = name => (engines.models.find(m => m.name === name) || {}).game === "heads-up";
+const ninesFirst = ms => [...ms.filter(m => m.game !== "heads-up"), ...ms.filter(m => m.game === "heads-up")];
+const practiceModels = () => ninesFirst(engines.models.filter(m => m.practice)).map(m => m.name);
 // the default table's models: the default model's game only (a bounty model cannot share a table with regular ones)
 const defaultModels = () => {
-  const pm = engines.models.filter(m => m.practice);
+  const pm = engines.models.filter(m => m.practice && m.game !== "heads-up");
   return pm.filter(m => m.game === pm[0]?.game).map(m => m.name);
 };
 function lineupDefault(withMe = true) {
@@ -686,8 +709,24 @@ function drawLineup() {
     const k = +sel.dataset.k;
     if (sel.value === "you") lineup = lineup.map(v => v === "you" ? dm[0] : v);  // one seat for you
     lineup[k] = sel.value;
+    if (isHU(sel.value)) { $("#pplayers").value = "2"; lineup.length = Math.min(lineup.length, 2); }
     drawLineup();
   });
+  syncHU();
+}
+// a heads-up model fixes the table at two seats and 200bb
+function syncHU() {
+  const hu = $("#pwho").value === "match" ? lineup.some(isHU) : isHU($("#pmodel").value);
+  if (hu) $("#pplayers").value = "2";
+  $("#pplayers").disabled = hu; $("#pavg").disabled = hu;
+  const hm = engines.models.filter(m => m.game === "heads-up" && m.available);
+  const keep = $("#phu").value;
+  $("#phu").innerHTML = `<option value="">Keep the 9-max model</option>` + hm.map(m => `<option value="${esc(m.name)}" ${m.name === keep ? "selected" : ""}>Switch to ${esc(m.name)}</option>`).join("");
+  $("#phuField").style.display = hu || !hm.length ? "none" : "";
+  $("#phuNote").style.display = $("#phu").value ? "" : "none";
+  $("#practiceAbout").textContent = hu
+    ? "Heads-up, 200 big blinds each, stacks reset every hand and the button alternates: the game the heads-up models were trained for."
+    : "Every seat is played by the model, with its cards face up, in a real final table: stacks carry over, blinds rise every 15 hands, busted players finish in places, and ICM prize equity is recomputed every hand, as in training.";
 }
 function showWho() {
   const m = $("#pwho").value === "match";
@@ -696,8 +735,11 @@ function showWho() {
   $("#pmodelField").style.display = m ? "none" : "";
   $("#practiceAbout").style.display = m ? "none" : "";
   if (m) drawLineup();
+  syncHU();
 }
 $("#pwho").onchange = showWho;
+$("#pmodel").onchange = syncHU;
+$("#phu").onchange = syncHU;
 $("#pplayers").onchange = () => { if ($("#pwho").value === "match") drawLineup(); };
 $("#lineupMix").onclick = () => lineupDefault(lineup.includes("you"));
 $("#lineupMe").onclick = () => { if (!lineup.includes("you")) { lineup[0] = "you"; drawLineup(); } };
@@ -725,6 +767,7 @@ $("#start").onclick = async () => {
     const body = match
       ? { seats: [...lineup], rotate: $("#protate").checked, avg_bb: +$("#pavg").value, pace_ms: +$("#ppace").value, hands: +$("#hands").value, human: lineup.includes("you"), player }
       : { model: $("#pmodel").value, players: +$("#pplayers").value, avg_bb: +$("#pavg").value, pace_ms: +$("#ppace").value, hands: +$("#hands").value, human: $("#pwho").value === "human", player };
+    if ($("#phu").value && $("#phuField").style.display !== "none") body.heads_up = $("#phu").value;
     if (match && !lineup.some(v => v !== "you")) { toast("the table needs at least one model"); return; }
     const r = await api("/v1/practice", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     $("#dlg").close();
@@ -738,7 +781,17 @@ $("#start").onclick = async () => {
   if (r.id) { const t = upsert(r.id, $("#conn").value); Object.assign(t, { target: +$("#hands").value, model: $("#model").value, solver: $("#solver").value }); current = r.id; setView("screen"); }
   else toast(r.error || "could not start");
 };
-async function stopTable(id) { await api(`/v1/sessions/${id}`, { method: "DELETE" }); toast("Stopping after this hand"); }
+async function stopTable(id) {
+  const t = tables.get(id), ended = t && t.status !== "playing" && t.status !== "starting";
+  const r = await api(`/v1/sessions/${id}`, { method: "DELETE" });
+  if (r.closed != null || (ended && r.error)) closeTab(id);  // gone already (another device closed it): drop it here too
+  else toast(r.error || "Stopping after this hand");
+}
+function closeTab(id) {
+  tables.delete(id);
+  if (current === id) current = tables.keys().next().value ?? null;
+  render();
+}
 function toast(msg) { const el = $("#toast"); el.textContent = msg; el.classList.add("show"); setTimeout(() => el.classList.remove("show"), 2200); }
 
 const SUN = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M2.5 12h2.2M19.3 12h2.2M5.3 5.3l1.6 1.6M17.1 17.1l1.6 1.6M5.3 18.7l1.6-1.6M17.1 6.9l1.6-1.6"/></svg>`;

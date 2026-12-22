@@ -64,7 +64,7 @@
 
 use std::collections::HashMap;
 
-use image::{imageops, GrayImage};
+use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
 
 use super::card_vision::{CardConfig, CardRecognizer};
@@ -152,8 +152,14 @@ pub(crate) enum ScrollDir {
 /// Everything above this trait — op routing, the `StateReader`, the recognizers and the
 /// calibrated 1280×800 geometry — is backend-independent.
 pub(crate) trait GuiBackend: Send {
-    /// capture the whole screen as a grayscale frame (what the reader consumes).
-    fn capture_gray(&mut self) -> Result<GrayImage, String>;
+    /// capture the whole screen as a colour frame. The reader derives luma from this for ranks and
+    /// UI matching, and uses the colour directly to classify suit-pip colour (red vs black).
+    fn capture_rgb(&mut self) -> Result<RgbImage, String>;
+    /// capture the whole screen as a grayscale frame; defaults to the luma of
+    /// [`capture_rgb`](GuiBackend::capture_rgb).
+    fn capture_gray(&mut self) -> Result<GrayImage, String> {
+        Ok(DynamicImage::ImageRgb8(self.capture_rgb()?).to_luma8())
+    }
     /// save a debug capture to the backend's own private temp dir; returns the saved path.
     fn save_debug_capture(&mut self) -> Result<String, String>;
     /// move the pointer to (x, y) and click `button` there.
@@ -205,7 +211,7 @@ impl RustAutoGuiBackend {
 }
 
 impl GuiBackend for RustAutoGuiBackend {
-    fn capture_gray(&mut self) -> Result<GrayImage, String> {
+    fn capture_rgb(&mut self) -> Result<RgbImage, String> {
         // The screenshot (which can hold sensitive table/account content) is written into a
         // private owner-only temp dir under a non-predictable path and deleted immediately.
         let path = self.capture_dir.path().join("capture.png");
@@ -216,7 +222,7 @@ impl GuiBackend for RustAutoGuiBackend {
         let img = image::open(&path)
             .map_err(|e| format!("cannot load capture {}: {e}", path.display()))?;
         let _ = std::fs::remove_file(&path); // best-effort: don't leave the frame on disk
-        Ok(img.to_luma8())
+        Ok(img.to_rgb8())
     }
 
     fn save_debug_capture(&mut self) -> Result<String, String> {
@@ -684,9 +690,9 @@ impl DesktopTransport {
         })
     }
 
-    /// capture the whole screen and return it as a grayscale frame (delegated to the backend).
-    fn capture_gray(&mut self) -> Result<GrayImage, String> {
-        self.backend.capture_gray()
+    /// capture the whole screen and return it as a colour frame (delegated to the backend).
+    fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+        self.backend.capture_rgb()
     }
 
     /// find a stored template on screen, return the best match location
@@ -728,8 +734,8 @@ impl DesktopTransport {
         // frame-driven part (regions + cards + numbers + shaping) via the gui-free reader; one
         // capture serves it. A spec with no card/number slots needs no frame (templates only).
         let mut doc = if self.reader.needs_frame() {
-            let frame = self.capture_gray()?;
-            self.reader.read_from(&frame)
+            let frame = self.capture_rgb()?;
+            self.reader.read_from_rgb(&frame)
         } else {
             let mut d = json!({});
             self.reader.read_regions_into(&mut d);
@@ -771,10 +777,11 @@ impl DesktopTransport {
     /// `{rows:[{name, buyin, field}]}`; a cell reads `null` when the slot is unconfigured, out of
     /// frame, or an unreliable number (money-safe — a wrong number is never emitted). Rows come
     /// from the transport's optional `lobby.rows`.
-    /// Capture one screen frame (gray). Public for the capture harness, which saves the frame
+    /// Capture one screen frame (colour). Public for the capture harness, which saves the frame
     /// and reads it through [`DesktopTransport::reader`] so the saved PNG and the read doc match.
-    pub fn capture_frame(&mut self) -> Result<GrayImage, String> {
-        self.capture_gray()
+    /// Colour is preserved so the saved fixture carries the suit-pip colour the reader needs.
+    pub fn capture_frame(&mut self) -> Result<RgbImage, String> {
+        self.capture_rgb()
     }
 
     /// The gui-free reader, so a captured frame can be turned into the state doc off the gui.
@@ -789,7 +796,7 @@ impl DesktopTransport {
         if self.reader.number_reader.is_none() {
             return Err("lobby list needs a number reader".into());
         }
-        let frame = self.capture_gray()?;
+        let frame = self.backend.capture_gray()?;
         let reader = self.reader.number_reader.as_ref().unwrap();
         let read_cell = |slot: &Option<RegionInfo>| -> Value {
             match slot {
@@ -1186,11 +1193,28 @@ impl StateReader {
         }
     }
 
-    /// turn a captured frame into the state doc: regions + recognised cards/numbers in the
-    /// configured slots + the shaped `players`/`hole`/`board`. A slot outside the frame reads
-    /// `{error}` and a number that reads unreliably stays `null` — a wrong value is never
-    /// emitted. Gui-free, so the offline accuracy gate calls it on a frame loaded from disk.
+    /// turn a grayscale frame into the state doc (regions + cards/numbers + shaped
+    /// `players`/`hole`/`board`). Suits are matched on shape alone — no colour gating; use
+    /// [`read_from_rgb`](Self::read_from_rgb) when the colour frame is available.
     pub fn read_from(&self, frame: &GrayImage) -> Value {
+        self.read_impl(frame, None)
+    }
+
+    /// colour-aware read: suits are classified red vs black from `color` (the colour frame) and the
+    /// shape match is restricted to that colour class (money-safe — a suit can never read the wrong
+    /// colour). The grayscale frame the rest of the pipeline uses is derived from `color`, so the
+    /// card/number/UI reads are otherwise identical to [`read_from`](Self::read_from). The offline
+    /// accuracy gate and the live transport both read through this, so the gate grades what runs.
+    pub fn read_from_rgb(&self, color: &RgbImage) -> Value {
+        let gray = DynamicImage::ImageRgb8(color.clone()).to_luma8();
+        self.read_impl(&gray, Some(color))
+    }
+
+    /// turn a captured frame into the state doc. `frame` is grayscale (ranks, numbers, UI); `color`,
+    /// when present, is the SAME frame in colour and gates the suit read by pip colour. A slot
+    /// outside the frame reads `{error}`; an unreliable read stays `null` — a wrong value is never
+    /// emitted. Gui-free, so the offline accuracy gate calls it on a frame loaded from disk.
+    fn read_impl(&self, frame: &GrayImage, color: Option<&RgbImage>) -> Value {
         let mut doc = json!({});
         self.read_regions_into(&mut doc);
         if let Some(rec) = self.card_recognizer.as_ref() {
@@ -1200,7 +1224,10 @@ impl StateReader {
                     continue;
                 }
                 let crop = imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
-                let card = rec.recognize(&crop);
+                // the SAME slot in colour, for the suit-pip colour classifier.
+                let color_crop =
+                    color.map(|c| imageops::crop_imm(c, slot.x, slot.y, slot.w, slot.h).to_image());
+                let card = rec.recognize_color(&crop, color_crop.as_ref());
                 doc["cards"][name] = json!({
                     "rank": card.rank,
                     "suit": card.suit,
@@ -2419,8 +2446,8 @@ mod operate_tests {
     }
 
     impl GuiBackend for RecordingBackend {
-        fn capture_gray(&mut self) -> Result<GrayImage, String> {
-            Ok(GrayImage::new(2, 2))
+        fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+            Ok(RgbImage::new(2, 2))
         }
         fn save_debug_capture(&mut self) -> Result<String, String> {
             Ok("test".into())

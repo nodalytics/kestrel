@@ -407,11 +407,7 @@ fn defaults() -> Result<ServeOptions, String> {
         ],
         out: s(&data.join("sessions")),
         db: s(&data.join("kestrel.db")),
-        pack: match std::env::var("KESTREL_PACK") {
-            Ok(p) => p,
-            Err(_) if share.join("pack").join("tree.tsv").exists() => s(&share.join("pack")),
-            Err(_) => s(&data.join("pack")),
-        },
+        pack: default_pack(false),
         token_file: format!("{}/token", config_dir()),
         lan: true,
         ..Default::default()
@@ -617,9 +613,25 @@ fn list_command(args: &[String]) -> i32 {
     }
 }
 
+/// the heads-up pack when none is given: KESTREL_PACK, the release's (beside the program), for `serve` the research
+/// layout's blueprint/pack under the current folder, else the user's data folder
+fn default_pack(research: bool) -> String {
+    if let Ok(p) = std::env::var("KESTREL_PACK") {
+        return p;
+    }
+    let share = share_dir().join("pack");
+    if share.join("tree.tsv").exists() {
+        return s(&share);
+    }
+    if research && Path::new("blueprint/pack/tree.tsv").exists() {
+        return "blueprint/pack".into();
+    }
+    s(&data_dir().join("pack"))
+}
+
 fn serve_command(args: &[String]) -> Result<i32, String> {
     let mut o = ServeOptions {
-        pack: "blueprint/pack".into(),
+        pack: default_pack(true),
         lan: true,
         ..Default::default()
     };
@@ -1077,7 +1089,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             return Ok(usage());
         }
         let mut plan = SessionPlan::default();
-        let mut pack = "blueprint/pack".to_string();
+        let mut pack = default_pack(true);
         let (mut iters, mut samples) = (500, 1024);
         let mut db_path = s(&data_dir().join("kestrel.db"));
         let mut ts = TexasSolverConfig::default();

@@ -7,12 +7,10 @@
 use std::path::Path;
 use std::time::Instant;
 
-use kestrel::cards::eval::evaluate;
-use kestrel::core::headsup::{HUAction, HUBlueprint, HUSpot};
+use kestrel::core::headsup::{HUBlueprint, HUSpot};
+use kestrel::core::hu_hand::{play_hand, STACK};
 use kestrel::core::random::Mt64;
 
-const STACK: i64 = 20000;
-const BOARD_N: [usize; 4] = [0, 3, 4, 5];
 const GADGETS: [&str; 3] = ["br", "blueprint", "none"];
 
 struct Opts {
@@ -50,130 +48,35 @@ fn engine(pack: &str, o: &Opts, salt: u64, side: &str) -> Result<HUBlueprint, St
 
 /// one hand; engines[s] sits in seat s (0 the button and small blind). Returns seat 0's winnings in chips.
 fn play(
-    engines: [&mut HUBlueprint; 2],
+    mut engines: [&mut HUBlueprint; 2],
     who: [usize; 2],
     cards: &[i32],
     rng: &mut Mt64,
     t: &mut Tally,
 ) -> i64 {
-    let hole = [[cards[0], cards[1]], [cards[2], cards[3]]];
-    let board_all = &cards[4..9];
-    let mut put = [0i64; 2]; // chips in the pot from earlier streets
-    let mut streets: Vec<Vec<HUAction>> = vec![];
-    for (si, &nb) in BOARD_N.iter().enumerate() {
-        let mut bets = if si == 0 { [50i64, 100] } else { [0, 0] };
-        streets.push(vec![]);
-        let all_in = (0..2).any(|p| put[p] + bets[p] >= STACK); // deal the rest without betting
-        let mut p = if si == 0 { 0 } else { 1 };
-        let mut raise_by = 100i64;
-        while !all_in && streets[si].len() < 1000 {
-            let (me, them) = (p, 1 - p);
-            let my_left = STACK - put[me] - bets[me];
-            let their_left = STACK - put[them] - bets[them];
-            let facing = bets[them] > bets[me];
-            let max_to = bets[me] + my_left;
-            let can_raise = their_left > 0 && max_to > bets[them];
-            let min_to = (bets[them] + raise_by).min(max_to);
-            let spot = HUSpot {
-                streets: streets.clone(),
-                me: me as i32,
-                hole: hole[me],
-                board: board_all[..nb].to_vec(),
-                min_to,
-                max_to,
-                can_raise,
-                facing,
-                pot: put[0] + put[1] + bets[0] + bets[1],
-                my_bet: bets[me],
-                their_bet: bets[them],
-                my_stack: my_left,
-                their_stack: their_left,
-            };
-            let t0 = Instant::now();
-            let ans = engines[me].decide(&spot, false, 0);
-            t.secs[who[me]] += t0.elapsed().as_secs_f64();
-            t.calls[who[me]] += 1;
-            t.decisions += 1;
-            let total: f64 = ans.options.iter().map(|o| o.prob).sum();
-            let mut kind = b'k';
-            let mut to = 0i64;
-            if !ans.on_tree || ans.options.is_empty() || total <= 0.0 {
-                t.fallbacks += 1;
-            } else {
-                let mut x = rng.uniform() * total;
-                let mut pick = &ans.options[ans.options.len() - 1];
-                for o in &ans.options {
-                    if x < o.prob {
-                        pick = o;
-                        break;
-                    }
-                    x -= o.prob;
-                }
-                kind = pick.kind;
-                to = pick.to;
-            }
-            if kind == b'f' && !facing {
-                kind = b'k';
-            }
-            if kind == b'b' && !can_raise {
-                kind = b'k';
-            }
-            let act = match kind {
-                b'f' => HUAction {
-                    player: me as i32,
-                    kind: b'f',
-                    to: bets[me],
-                },
-                b'b' => {
-                    let to = to.clamp(min_to, max_to);
-                    raise_by = raise_by.max(to - bets[them]);
-                    bets[me] = to;
-                    HUAction {
-                        player: me as i32,
-                        kind: b'b',
-                        to,
-                    }
-                }
-                _ => {
-                    bets[me] = bets[them].min(bets[me] + my_left);
-                    HUAction {
-                        player: me as i32,
-                        kind: if facing { b'c' } else { b'k' },
-                        to: bets[me],
-                    }
-                }
-            };
-            streets[si].push(act);
-            if act.kind == b'f' {
-                // the folder loses what it put in; the winner's uncalled excess comes back
-                let lost = put[me] + bets[me];
-                return if me == 0 { -lost } else { lost };
-            }
-            let n = streets[si].len();
-            if (act.kind == b'k' || act.kind == b'c') && n >= 2 {
+    let mut decide = |me: usize, spot: &HUSpot| -> Option<(u8, i64)> {
+        let t0 = Instant::now();
+        let ans = engines[me].decide(spot, false, 0);
+        t.secs[who[me]] += t0.elapsed().as_secs_f64();
+        t.calls[who[me]] += 1;
+        t.decisions += 1;
+        let total: f64 = ans.options.iter().map(|o| o.prob).sum();
+        if !ans.on_tree || ans.options.is_empty() || total <= 0.0 {
+            t.fallbacks += 1;
+            return Some((b'k', 0));
+        }
+        let mut x = rng.uniform() * total;
+        let mut pick = &ans.options[ans.options.len() - 1];
+        for o in &ans.options {
+            if x < o.prob {
+                pick = o;
                 break;
             }
-            p = them;
+            x -= o.prob;
         }
-        let matched = bets[0].min(bets[1]);
-        put[0] += matched;
-        put[1] += matched;
-    }
-    put[0].min(put[1]) * showdown(hole, board_all)
-}
-
-/// +1 when seat 0's hand is stronger, -1 when seat 1's, 0 for a split. evaluate() gives the stronger hand the
-/// smaller number (as luck.rs and the bucket strengths read it)
-fn showdown(hole: [[i32; 2]; 2], board: &[i32]) -> i64 {
-    let rank = |h: [i32; 2]| {
-        let cs: Vec<u8> = h.iter().chain(board).map(|&c| c as u8).collect();
-        evaluate(&cs)
+        Some((pick.kind, pick.to))
     };
-    match rank(hole[0]).cmp(&rank(hole[1])) {
-        std::cmp::Ordering::Less => 1,
-        std::cmp::Ordering::Greater => -1,
-        std::cmp::Ordering::Equal => 0,
-    }
+    play_hand(cards, STACK, &mut decide, &mut |_, _, _| {}).map_or(0, |e| e.seat0)
 }
 
 fn worker(o: &Opts, idx: Vec<usize>, k: usize) -> Result<Tally, String> {
@@ -325,32 +228,4 @@ fn main() {
         "note": "positive = A wins from B; each pair is one deal played twice with the seats swapped",
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-}
-
-#[cfg(test)]
-mod tests {
-    use super::showdown;
-    use kestrel::core::headsup::card_from;
-
-    fn c(s: &str) -> i32 {
-        card_from(s).unwrap()
-    }
-
-    #[test]
-    fn the_stronger_hand_wins_the_showdown() {
-        let board = [c("2c"), c("7d"), c("9h"), c("Js"), c("3c")];
-        let aces = [c("As"), c("Ah")];
-        let high = [c("Kd"), c("Qh")];
-        assert_eq!(showdown([aces, high], &board), 1);
-        assert_eq!(showdown([high, aces], &board), -1);
-        let flush = [c("Ac"), c("5c")];
-        let set = [c("9s"), c("9d")];
-        let board = [c("9c"), c("7c"), c("2h"), c("Kc"), c("4d")];
-        assert_eq!(showdown([set, flush], &board), -1);
-        let board = [c("As"), c("Ks"), c("Qs"), c("Js"), c("Ts")];
-        assert_eq!(
-            showdown([[c("2d"), c("3d")], [c("4h"), c("5h")]], &board),
-            0
-        );
-    }
 }

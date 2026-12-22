@@ -64,7 +64,7 @@ fn main() {
         let frame = t
             .capture_frame()
             .unwrap_or_else(|e| fail(format!("capture: {e}")));
-        let doc = t.reader().read_from(&frame);
+        let doc = t.reader().read_from_rgb(&frame);
         let base = out.join(format!("frame_{i:03}"));
         frame
             .save(base.with_extension("png"))

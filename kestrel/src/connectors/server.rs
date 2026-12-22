@@ -26,15 +26,18 @@ use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use super::store::Store;
 use crate::core::buckets::buckets_init;
-use crate::core::headsup::HUBlueprint;
+use crate::core::headsup::{card_str, HUAction, HUAnswer, HUBlueprint, HUSpot};
+use crate::core::hu_hand::{play_hand, STACK as HU_STACK};
 use crate::core::icm::{icm, icm_mw};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::models::{default_models_dir, list_models, verify_model};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
 use crate::core::ninemax_spot::{ninemax_decide, NMSpot};
-use crate::core::practice::{practice_mismatch, PracticeConfig, PracticeSeat, PracticeTournament};
-use crate::core::random::std_sort;
+use crate::core::practice::{
+    practice_mismatch, HeadsUp, PracticeConfig, PracticeSeat, PracticeTournament,
+};
+use crate::core::random::{std_sort, Mt64};
 use crate::core::texassolver::TexasSolverConfig;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION"); // Cargo.toml is the one place it is set
@@ -147,7 +150,7 @@ fn solvers_json(o: &ServeOptions) -> Value {
     let why = usable.err().unwrap_or_default();
     json!([
         {"name": "none", "about": "the model's own policy", "available": true},
-        {"name": "kestrel-river", "about": "safe river re-solve (CFR+ with the gadget), heads-up", "available": true},
+        {"name": "kestrel-river", "about": "safe river re-solve (CFR+ with the gadget), heads-up. Loses as shipped: -27.6 bb/100 against Slumbot where the blueprint alone (none) reads +5.1, and -9.3 against its own blueprint; play with none", "available": true},
         {"name": "texassolver",
          "about": format!("{}. UNSAFE re-solve, for study only: no safety gadget, so an opponent who deviates exploits it \
                            (LBR's edge measured +996, against +105 for kestrel-river); keep it off for play",
@@ -348,8 +351,10 @@ fn models_json(o: &ServeOptions) -> Result<Value, String> {
                 dir.display()
             )
         };
-        a.push(json!({"name": name, "game": "heads-up", "players": 2, "available": ok, "practice": false,
-                      "about": about}));
+        a.push(
+            json!({"name": name, "game": "heads-up", "players": 2, "available": ok, "practice": ok,
+                      "about": about}),
+        );
     }
     for (name, dir) in nine_max_models(o) {
         // the game it was trained for, from its net.json: tournament (ICM), bounty tournament (PKO) or cash
@@ -1767,6 +1772,9 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     } else {
         names.push(value_str(&body, "model", "")?);
     }
+    if names.iter().any(|n| n.starts_with("hu-blueprint")) {
+        return start_hu_practice(c, ctx, &body, names, by_seat, res);
+    }
     let ms = nine_max_models(&c.o);
     if !c.pack_problem.is_empty() {
         reply(res, json!({"error": c.pack_problem}), 400);
@@ -1880,6 +1888,25 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     } else {
         0.0
     };
+    // the tournament switch: model seats play a heads-up model once two players are left (off unless named)
+    let hu = value_str(&body, "heads_up", "")?;
+    if !hu.is_empty() {
+        if !hu.starts_with("hu-blueprint") {
+            reply(
+                res,
+                json!({"error": format!("{hu} is not a heads-up model")}),
+                400,
+            );
+            return Ok(());
+        }
+        match c.engines.get(&c.o, &hu, "none") {
+            Ok(e) => pc.heads_up = Some(HeadsUp(e, hu.clone())),
+            Err(e) => {
+                reply(res, json!({"error": e}), 400);
+                return Ok(());
+            }
+        }
+    }
     let spec = ConnectorSpec {
         name: "practice".into(),
         ..Default::default()
@@ -1892,13 +1919,125 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     });
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
                          "status": "playing", "model": model, "solver": "none", "players": pc.players,
-                         "human": pc.human}));
+                         "human": pc.human, "heads_up": hu}));
     let logdir = format!("{}/{}-practice", c.o.out, t.id);
     let (ctx, t2) = (ctx.clone(), t.clone());
     let th = std::thread::spawn(move || {
         practice_thread(
             &ctx, &t2, &nets, &names, is_match, rotate, &pc, pace, &logdir, &model,
         )
+    });
+    *lock(&t.th) = Some(th);
+    reply(res, json!({"id": t.id}), 201);
+    Ok(())
+}
+
+/// a heads-up practice table (start_practice with a heads-up model): a person against the model, or two models. One
+/// model and no person: it plays itself
+fn start_hu_practice(
+    c: &Ctx,
+    ctx: &Arc<Ctx>,
+    body: &Value,
+    mut names: Vec<String>,
+    by_seat: bool,
+    res: &mut Response,
+) -> Res {
+    if !by_seat && names.len() == 1 {
+        let human = value_bool(body, "human", false)?;
+        names = if human {
+            vec![String::new(), names[0].clone()]
+        } else {
+            vec![names[0].clone(), names[0].clone()]
+        };
+    }
+    if names.len() != 2 {
+        reply(
+            res,
+            json!({"error": "a heads-up model plays at a two-seat table"}),
+            400,
+        );
+        return Ok(());
+    }
+    let packs = hu_packs(&c.o.pack);
+    let mut dirs: Vec<Option<PathBuf>> = vec![];
+    for nm in &names {
+        if nm.is_empty() {
+            dirs.push(None);
+            continue;
+        }
+        match packs.iter().find(|p| &p.0 == nm) {
+            Some(p) if p.2 => dirs.push(Some(p.1.clone())),
+            Some(_) => {
+                reply(
+                    res,
+                    json!({"error": format!("{nm} is not usable here")}),
+                    400,
+                );
+                return Ok(());
+            }
+            None if nm.starts_with("hu-blueprint") => {
+                reply(
+                    res,
+                    json!({"error": format!("no heads-up model {nm}")}),
+                    404,
+                );
+                return Ok(());
+            }
+            None => {
+                reply(
+                    res,
+                    json!({"error": "a heads-up model cannot share a table with a 9-max model"}),
+                    400,
+                );
+                return Ok(());
+            }
+        }
+    }
+    if dirs.iter().all(Option::is_none) {
+        reply(
+            res,
+            json!({"error": "the table needs at least one model"}),
+            400,
+        );
+        return Ok(());
+    }
+    let hands = value_int(body, "hands", 300)?.clamp(1, 100000);
+    let pace = value_int(body, "pace_ms", 700)?.clamp(0, 5000) as u64;
+    let mut you = String::new();
+    for ch in value_str(body, "player", "")?.bytes() {
+        if (32..127).contains(&ch) && you.len() < 40 {
+            you.push(ch as char);
+        }
+    }
+    let you = match you.trim_matches(' ') {
+        "" => "You".to_string(),
+        x => x.to_string(),
+    };
+    let human = names.iter().any(String::is_empty);
+    let model = if names[0] == names[1] {
+        names[0].clone()
+    } else {
+        names
+            .iter()
+            .map(|n| if n.is_empty() { "you" } else { n.as_str() })
+            .collect::<Vec<_>>()
+            .join(" vs ")
+    };
+    let spec = ConnectorSpec {
+        name: "practice".into(),
+        ..Default::default()
+    };
+    c.hub.prune_ended();
+    let t = c
+        .hub
+        .add(|id| TableRun::new(id, "practice", spec, &model, "none", hands, 2, human, false));
+    c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
+                         "status": "playing", "model": model, "solver": "none", "players": 2, "human": human,
+                         "headsup": true}));
+    let logdir = format!("{}/{}-practice", c.o.out, t.id);
+    let (ctx, t2) = (ctx.clone(), t.clone());
+    let th = std::thread::spawn(move || {
+        hu_practice_thread(&ctx, &t2, &names, &dirs, &you, pace, &logdir, &model)
     });
     *lock(&t.th) = Some(th);
     reply(res, json!({"id": t.id}), 201);
@@ -2119,6 +2258,354 @@ fn practice_thread(
         text.push(b'\n');
         let _ = std::fs::write(format!("{logdir}/match.json"), text);
     }
+    if sid != 0 {
+        let standings = lock(&t.st).summary.clone();
+        if let Some(db) = &db {
+            let _ = db.end_session(sid, &standings);
+        }
+    }
+    c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice", "status": status}));
+}
+
+/// chips (big blind 100) as big blinds, for labels
+fn hu_bb(chips: i64) -> String {
+    let x = chips as f64 / 100.0;
+    if (x - x.round()).abs() < 1e-9 {
+        format!("{x:.0} bb")
+    } else {
+        format!("{x:.1} bb")
+    }
+}
+
+/// a person's or a model's move as the table shows it
+fn hu_label(kind: u8, to: i64, s: &HUSpot) -> String {
+    match kind {
+        b'f' => "fold".into(),
+        b'b' if to >= s.max_to => format!("all-in {}", hu_bb(to)),
+        b'b' if s.facing || s.their_bet > 0 => format!("raise to {}", hu_bb(to)),
+        b'b' => format!("bet {}", hu_bb(to)),
+        _ if s.facing => format!(
+            "call {}",
+            hu_bb(s.their_bet.min(s.my_bet + s.my_stack) - s.my_bet)
+        ),
+        _ => "check".into(),
+    }
+}
+
+/// what a person may do at a heads-up spot: every action of the model's tree there (deduplicated once sizes clamp to
+/// the same amount), with the model's probability as advice; fold, check or call and all-in at least
+fn hu_choices(ans: &HUAnswer, s: &HUSpot) -> Vec<(u8, i64, String, f64)> {
+    let mut out: Vec<(u8, i64, String, f64)> = vec![];
+    let mut add = |kind: u8, to: i64, p: f64| {
+        let (kind, to) = match kind {
+            b'f' if !s.facing => return,
+            b'b' if !s.can_raise => (b'k', 0),
+            b'b' => (b'b', to.clamp(s.min_to, s.max_to)),
+            b'f' => (b'f', 0),
+            _ => (b'k', 0),
+        };
+        if let Some(x) = out.iter_mut().find(|x| x.0 == kind && x.1 == to) {
+            x.3 += p;
+        } else {
+            out.push((kind, to, hu_label(kind, to, s), p));
+        }
+    };
+    for o in &ans.all {
+        add(o.kind, o.to, o.prob);
+    }
+    add(b'f', 0, 0.0);
+    add(b'k', 0, 0.0);
+    add(b'b', s.max_to, 0.0);
+    out.sort_by_key(|x| (x.0 != b'f', x.0 != b'k', x.1));
+    out
+}
+
+/// a heads-up practice table: two seats (a person and a model, or two models), 200bb, stacks reset every hand, the
+/// button alternating. Events as the 9-max practice table's, so the screen draws it the same way; `headsup` marks it
+#[allow(clippy::too_many_arguments)]
+fn hu_practice_thread(
+    c: &Arc<Ctx>,
+    t: &Arc<TableRun>,
+    names: &[String],
+    dirs: &[Option<PathBuf>],
+    you: &str,
+    pace: u64,
+    logdir: &str,
+    model: &str,
+) {
+    use std::cell::RefCell;
+    lock(&t.st).status = "playing".into();
+    let mut engines: Vec<Option<HUBlueprint>> = vec![];
+    for (k, d) in dirs.iter().enumerate() {
+        match d.as_ref().map(|d| HUBlueprint::new(d, 0.05, 0.9, None)) {
+            Some(Ok(mut e)) => {
+                e.set_salt(
+                    (t.id as u64)
+                        .wrapping_mul(1_000_003)
+                        .wrapping_add(k as u64 + 1),
+                );
+                engines.push(Some(e));
+            }
+            Some(Err(e)) => {
+                eprintln!("kestreld: practice table {}: {e}", t.id);
+                lock(&t.st).status = "failed".into();
+                c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
+                                     "status": "failed"}));
+                return;
+            }
+            None => engines.push(None),
+        }
+    }
+    let human = names.iter().any(|n| n.is_empty());
+    let shown_name = |p: usize| -> String {
+        if names[p].is_empty() {
+            you.to_string()
+        } else if names[0] == names[1] {
+            format!("{} #{}", names[p], p + 1)
+        } else {
+            names[p].clone()
+        }
+    };
+    let _ = std::fs::create_dir_all(logdir);
+    let mut log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("{logdir}/hands.jsonl"))
+        .ok();
+    let db = c.db.clone();
+    let sid = db.as_ref().map_or(0, |db| {
+        db.begin_session("practice", "practice", model, "none", logdir)
+            .unwrap_or(0)
+    });
+    let mut rng = Mt64::new((t.id as u64).wrapping_mul(7919) ^ 0x5EED);
+    let (mut sum, mut sum2, mut n) = (0.0f64, 0.0f64, 0i64); // player 0's result per hand, bb
+    let publish = |ev: &mut Value| {
+        ev["table"] = json!(t.id);
+        ev["connector"] = json!("practice");
+        ev["kind"] = json!("practice");
+        ev["headsup"] = json!(true);
+    };
+    while !t.stopped() && lock(&t.st).done < t.hands {
+        let hand = lock(&t.st).done + 1;
+        let btn = ((hand - 1) % 2) as usize; // the player on seat 0 (button, small blind)
+        let at = [btn, 1 - btn]; // at[seat]: the player there
+        let mut deck: Vec<i32> = (0..52).collect();
+        Mt64::new(
+            (t.id as u64)
+                .wrapping_mul(1_000_003)
+                .wrapping_add(hand as u64),
+        )
+        .shuffle(&mut deck);
+        let pos = ["BTN/SB", "BB"];
+        let log: RefCell<Vec<Value>> = RefCell::new(vec![]);
+        let last: RefCell<Option<(Vec<Value>, bool)>> = RefCell::new(None); // the model's options, and its seat
+        let private: RefCell<Vec<Value>> = RefCell::new(vec![]);
+        let picked: RefCell<Vec<(u8, i64, String, f64)>> = RefCell::new(vec![]);
+        let seats = |s: &HUSpot, me: usize, mine: i64, theirs: i64| -> Value {
+            // each seat's stack behind and its bet this street; a person sees their own cards, a watcher both
+            let mut a = vec![];
+            for seat in 0..2 {
+                let p = at[seat];
+                let (bet, left) = if seat == me {
+                    (mine, s.my_stack - (mine - s.my_bet))
+                } else {
+                    (theirs, s.their_stack)
+                };
+                let show = !human || names[p].is_empty();
+                let hole = if show {
+                    json!([card_str(deck[2 * seat]), card_str(deck[2 * seat + 1])])
+                } else {
+                    Value::Null
+                };
+                a.push(json!({"seat": seat, "name": shown_name(p), "pos": pos[seat], "stack_bb": left as f64 / 100.0,
+                              "in_bb": bet as f64 / 100.0, "you": names[p].is_empty(), "hole": hole}));
+            }
+            Value::Array(a)
+        };
+        let street_of = |s: &HUSpot| s.streets.len().saturating_sub(1);
+        let board_of = |s: &HUSpot| -> Value {
+            json!(s.board.iter().map(|&c| card_str(c)).collect::<Vec<_>>())
+        };
+        let mut decide = |seat: usize, s: &HUSpot| -> Option<(u8, i64)> {
+            let p = at[seat];
+            if names[p].is_empty() {
+                let adv = engines
+                    .iter_mut()
+                    .flatten()
+                    .next()
+                    .map(|e| e.decide(s, false, 0))
+                    .unwrap_or_default();
+                let ch = hu_choices(&adv, s);
+                let choices: Vec<Value> = ch
+                    .iter()
+                    .enumerate()
+                    .map(|(k, x)| json!({"slot": k, "label": x.2, "advice": x.3}))
+                    .collect();
+                let mut ev = json!({"type": "practice_your_turn", "hand": hand, "street": street_of(s), "actor": seat,
+                    "pos": pos[seat], "choices": choices, "seats": seats(s, seat, s.my_bet, s.their_bet),
+                    "board": board_of(s), "pot_bb": s.pot as f64 / 100.0, "log": log.borrow().clone(),
+                    "players_left": 2});
+                publish(&mut ev);
+                {
+                    let mut w = lock(&t.wait);
+                    w.your_turn = ev.clone();
+                    w.answer = -2;
+                }
+                lock(&t.st).state = ev.clone();
+                c.hub.publish(ev);
+                let mut w = lock(&t.wait);
+                while w.answer == -2 && !t.stopped() {
+                    w = t.wait_cv.wait(w).unwrap_or_else(|e| e.into_inner());
+                }
+                w.your_turn = Value::Null;
+                if t.stopped() {
+                    return None;
+                }
+                let k = (w.answer.max(0) as usize).min(ch.len() - 1);
+                *last.borrow_mut() = None;
+                *picked.borrow_mut() = ch.clone();
+                return Some((ch[k].0, ch[k].1));
+            }
+            let e = engines[p].as_mut().expect("a model seat has an engine");
+            let ans = e.decide(s, false, 0);
+            let total: f64 = ans.options.iter().map(|o| o.prob).sum();
+            let (kind, to) = if !ans.on_tree || ans.options.is_empty() || total <= 0.0 {
+                (b'k', 0)
+            } else {
+                let mut x = rng.uniform() * total;
+                let mut pick = &ans.options[ans.options.len() - 1];
+                for o in &ans.options {
+                    if x < o.prob {
+                        pick = o;
+                        break;
+                    }
+                    x -= o.prob;
+                }
+                (pick.kind, pick.to)
+            };
+            let opts: Vec<Value> = ans
+                .options
+                .iter()
+                .filter(|o| o.prob >= 0.005 || (o.kind, o.to) == (kind, to))
+                .map(|o| {
+                    json!({"label": hu_label(o.kind, o.to, s), "prob": o.prob / total.max(1e-12),
+                                "chosen": (o.kind, o.to) == (kind, to)})
+                })
+                .collect();
+            *last.borrow_mut() = Some((opts, true));
+            Some((kind, to))
+        };
+        let mut acted = |seat: usize, a: &HUAction, s: &HUSpot| {
+            let p = at[seat];
+            let said = hu_label(a.kind, a.to, s);
+            let st = street_of(s);
+            log.borrow_mut().push(
+                json!({"street": st, "pos": pos[seat], "name": shown_name(p), "action": said}),
+            );
+            let opts = last.borrow_mut().take();
+            private.borrow_mut().push(
+                json!({"street": st, "pos": pos[seat], "name": shown_name(p),
+                "human": names[p].is_empty(), "action": said,
+                "options": opts.as_ref().map_or(Value::Null, |o| Value::Array(o.0.clone()))}),
+            );
+            let mine = if a.kind == b'f' { s.my_bet } else { a.to };
+            let hidden = human;
+            let options = match (&opts, hidden) {
+                (Some(o), false) => Value::Array(o.0.clone()),
+                _ => json!([{"label": said, "prob": Value::Null, "chosen": true}]),
+            };
+            let mut ev = json!({"type": "practice_decision", "hand": hand, "street": st, "actor": seat,
+                "pos": pos[seat], "name": shown_name(p), "model": if names[p].is_empty() { "You" } else { &names[p] },
+                "options": options, "seats": seats(s, seat, mine, s.their_bet), "board": board_of(s),
+                "pot_bb": (s.pot + mine - s.my_bet) as f64 / 100.0, "players_left": 2, "hidden": hidden,
+                "log": log.borrow().clone()});
+            publish(&mut ev);
+            lock(&t.st).state = ev.clone();
+            c.hub.publish(ev);
+            if pace > 0 && !names[p].is_empty() {
+                std::thread::sleep(Duration::from_millis(pace));
+            }
+        };
+        let Some(end) = play_hand(&deck, HU_STACK, &mut decide, &mut acted) else {
+            break; // stopping
+        };
+        let r0 = end.seat0 as f64 / 100.0; // seat 0's result, bb
+        let res_p0 = if btn == 0 { r0 } else { -r0 };
+        n += 1;
+        sum += res_p0;
+        sum2 += res_p0 * res_p0;
+        let mut results = vec![];
+        let folded = end
+            .streets
+            .last()
+            .and_then(|x| x.last())
+            .filter(|a| a.kind == b'f')
+            .map(|a| a.player as usize);
+        for seat in 0..2 {
+            let p = at[seat];
+            let show = !human || names[p].is_empty() || end.showdown;
+            results.push(json!({"seat": seat, "pos": pos[seat], "name": shown_name(p),
+                "result_bb": if seat == 0 { r0 } else { -r0 },
+                "hole": if show { json!([card_str(deck[2 * seat]), card_str(deck[2 * seat + 1])]) } else { Value::Null },
+                "folded": folded == Some(seat), "you": names[p].is_empty()}));
+        }
+        let mean = sum / n as f64;
+        let se = if n > 1 {
+            ((sum2 / n as f64 - mean * mean).max(0.0) / (n - 1) as f64).sqrt()
+        } else {
+            0.0
+        };
+        let standings: Vec<Value> = (0..2)
+            .map(|p| {
+                let sg = if p == 0 { 1.0 } else { -1.0 };
+                json!({"name": shown_name(p), "model": if names[p].is_empty() { "You" } else { &names[p] },
+                       "chips_bb": sg * sum, "won_bb": sg * sum, "bb100": sg * 100.0 * mean, "se100": 100.0 * se,
+                       "place": 0, "prize": 0.0})
+            })
+            .collect();
+        let board: Vec<String> = deck[4..4 + end.board_n]
+            .iter()
+            .map(|&x| card_str(x))
+            .collect();
+        let all5: Vec<String> = deck[4..9].iter().map(|&x| card_str(x)).collect();
+        let holes: Vec<Value> = (0..2)
+            .map(|seat| {
+                json!({"seat": seat, "pos": pos[seat], "name": shown_name(at[seat]),
+                               "hole": [card_str(deck[2 * seat]), card_str(deck[2 * seat + 1])]})
+            })
+            .collect();
+        let mut ev = json!({"type": "practice_hand", "hand": hand, "board": board, "results": results,
+            "showdown": end.showdown, "log": log.borrow().clone(), "standings": standings, "over": false,
+            "private": {"decisions": private.borrow().clone(), "board": all5, "holes": holes}});
+        publish(&mut ev);
+        ev["hands"] = json!(hand);
+        let mut shown = ev.clone();
+        if let Some(o) = shown.as_object_mut() {
+            o.remove("private");
+        }
+        {
+            let mut s = lock(&t.st);
+            s.done = hand;
+            s.summary = shown["standings"].clone();
+            s.state = shown.clone();
+        }
+        c.hub.publish(shown.clone());
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "{ev}");
+        }
+        if sid != 0 {
+            let mut row = shown;
+            row["model"] = json!(model);
+            if let Some(db) = &db {
+                let _ = db.add_hand(sid, &row);
+            }
+        }
+        if pace > 0 {
+            std::thread::sleep(Duration::from_millis(pace * 2));
+        }
+    }
+    let status = if t.stopped() { "stopped" } else { "finished" };
+    lock(&t.st).status = status.into();
     if sid != 0 {
         let standings = lock(&t.st).summary.clone();
         if let Some(db) = &db {
@@ -2368,6 +2855,22 @@ fn stop_session(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) ->
         reply(res, json!({"error": "no such table"}), 404);
         return Ok(());
     };
+    if matches!(
+        lock(&t.st).status.as_str(),
+        "finished" | "stopped" | "failed"
+    ) {
+        // an ended table: off the dashboard (its hands stay in the database and its folder)
+        let t = t.clone();
+        drop(g);
+        lock(&c.hub.m).tables.remove(&id);
+        if let Some(h) = lock(&t.th).take() {
+            let _ = h.join();
+        }
+        c.hub
+            .publish(json!({"type": "table", "table": id, "status": "closed"}));
+        reply(res, json!({"closed": id}), 200);
+        return Ok(());
+    }
     t.set_stop();
     reply(res, json!({"stopping": id}), 200);
     Ok(())
@@ -2402,6 +2905,9 @@ fn events(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res
     } else {
         lock(&c.hub.m).seq
     };
+    // numbers restart with the server: a resume point past the newest event comes from before a restart, and
+    // waiting for it would hold the stream silent; send what is buffered instead
+    let from = if from > lock(&c.hub.m).seq { 0 } else { from };
     let ctx = ctx.clone();
     let mut last = from;
     let mut ended = false;
