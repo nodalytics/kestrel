@@ -143,13 +143,19 @@ impl HandTracker {
     }
 
     /// Consume one frame, updating the current hand (and starting a new one on a fresh deal).
-    pub fn observe(&mut self, frame: &FrameState) {
+    ///
+    /// Returns whether this frame's state is **trustworthy to surface** to the session: `true` for a
+    /// fresh deal or a frame whose synthesized log reconciles with the felt; `false` when the
+    /// reconciliation gate failed and this frame's advancement was rolled back. On `false` the caller
+    /// must WITHHOLD the decision inputs (emit a null hand) so play idles rather than acting on a log
+    /// that contradicts the chips on the table (design §8.6, fail-closed).
+    pub fn observe(&mut self, frame: &FrameState) -> bool {
         if self.is_new_hand(frame) {
             self.begin_hand(frame);
-            return;
+            return true;
         }
         if !self.started {
-            return; // no clean-started hand to attribute against
+            return true; // no clean-started hand to attribute against (hand_id is None anyway)
         }
         // Snapshot the per-frame mutable state so the reconciliation gate can withhold (roll back)
         // this frame's advancement if the synthesized log ends up contradicting the felt.
@@ -170,7 +176,9 @@ impl HandTracker {
             self.in_hand = in_hand;
             self.street = street;
             self.street_max = street_max;
+            return false; // withheld: the caller must not surface this hand/actions
         }
+        true
     }
 
     /// Reconciliation gate (design §8.6): does the synthesized log's chip accounting agree with the

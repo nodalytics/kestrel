@@ -1517,19 +1517,34 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 }
 
 /// advance the tracker with this frame and write its outputs back into the doc ADDITIVELY: `hand`
-/// (string|null), `actions` (array), and each `players[i].stack` rewritten to the frozen pre-blind
+/// (string|null), `actions` (array), and each `players[i].start_stack` set to the frozen pre-blind
 /// value (null until a clean hand). Nothing else in the doc changes.
+///
+/// Two money-safety invariants (security review):
+/// 1. **Live stack preserved.** The frozen pre-blind value is written under a SEPARATE `start_stack`
+///    key; `players[i].stack` keeps the M1 LIVE read. `do_act` caps a raise against the live stack
+///    (`hero_num(doc, "stack")`), so a bet is never sized against the pre-blind ceiling — which would
+///    over-bet beyond the chips the hero has left after committing on earlier streets. The codec maps
+///    its pre-blind `players[].stack` field to `/start_stack`.
+/// 2. **Fail-closed on a non-reconciling frame.** When `observe` reports the frame did not reconcile
+///    with the felt, the hand/actions are WITHHELD (null `hand`, empty `actions`) so the session
+///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
     let fs = FrameState::parse(doc);
-    tracker.observe(&fs);
-    doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
-    doc["actions"] = actions_to_json(tracker.actions());
+    if tracker.observe(&fs) {
+        doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
+        doc["actions"] = actions_to_json(tracker.actions());
+    } else {
+        // reconciliation failed: withhold the decision inputs (session.rs idles on a null hand).
+        doc["hand"] = Value::Null;
+        doc["actions"] = json!([]);
+    }
     if let Some(arr) = doc.get_mut("players").and_then(Value::as_array_mut) {
         for entry in arr.iter_mut() {
             let id = entry.get("id").and_then(Value::as_str).map(str::to_string);
             if let (Some(id), Some(o)) = (id, entry.as_object_mut()) {
                 let s = tracker.start_stack(&id);
-                o.insert("stack".into(), s.map_or(Value::Null, |v| json!(v)));
+                o.insert("start_stack".into(), s.map_or(Value::Null, |v| json!(v)));
             }
         }
     }
@@ -2934,10 +2949,58 @@ mod operate_tests {
             d2["actions"],
             json!([{"player": "3", "street": 0, "kind": "raise", "to": 60.0}])
         );
-        // players[].stack is rewritten to the FROZEN pre-blind value, not the live read.
-        assert_eq!(d2["players"][0]["stack"], json!(200.0));
-        assert_eq!(d2["players"][1]["stack"], json!(100.0));
-        assert_eq!(d2["players"][2]["stack"], json!(100.0));
+        // Pre-blind stacks go under `start_stack` (the key the codec maps); the LIVE `stack` read is
+        // PRESERVED so the act path caps a raise against the chips the hero actually has left.
+        assert_eq!(d2["players"][0]["start_stack"], json!(200.0));
+        assert_eq!(d2["players"][1]["start_stack"], json!(100.0));
+        assert_eq!(d2["players"][2]["start_stack"], json!(100.0));
+        assert_eq!(d2["players"][0]["stack"], json!(200.0)); // live (seat 1 uncommitted)
+        assert_eq!(d2["players"][1]["stack"], json!(95.0)); // live
+        assert_eq!(d2["players"][2]["stack"], json!(40.0)); // live (committed 60)
+    }
+
+    /// Regression (money-safety, security review #1): `emit_tracker` must NOT clobber
+    /// `players[].stack` with the frozen pre-blind value. `do_act` caps a raise against
+    /// `hero_num(doc, "stack")`; a frozen pre-blind ceiling would let the raise exceed the chips the
+    /// hero actually has left after committing on earlier streets. The pre-blind value belongs under
+    /// `start_stack` (consumed by the codec); the LIVE stack must survive for the act path.
+    #[test]
+    fn act_cap_uses_live_stack_not_frozen() {
+        let mut tracker = HandTracker::default();
+        // clean preflop: hero = seat 1, pre-blind 100 each; blinds 5/10.
+        let mut d1 = shaped_preflop(100.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        // hero (seat 1) raises to 60: live stack 100→40. pot = 60+5+10 = 75 (reconciles).
+        let mut d2 = shaped_preflop(40.0, 60.0, 95.0, 5.0, 90.0, 10.0, 75.0);
+        emit_tracker(&mut d2, &mut tracker);
+        // the frozen pre-blind (100) is available under start_stack for the codec,
+        assert_eq!(d2["players"][0]["start_stack"], json!(100.0));
+        // but the stack `do_act` reads is the LIVE remaining 40, not the frozen 100.
+        assert_eq!(hero_num(&d2, "1", "stack"), Some(40.0));
+        // so a raise-to-80 caps at the hero's actual 40 chips (all-in), never the frozen ceiling.
+        assert_eq!(
+            format_bet_size(80.0, hero_num(&d2, "1", "stack")).unwrap(),
+            "40"
+        );
+    }
+
+    /// Regression (money-safety, security review #2): a frame that FAILS the reconciliation gate must
+    /// not surface a hand the session would act on. The gate withholds the action internally (rolls
+    /// back), but the emitted doc must also drop the decision inputs — a null `hand` makes the
+    /// session idle (it only builds a spot for a non-empty hand), so play never advances on a log that
+    /// contradicts the felt.
+    #[test]
+    fn emit_tracker_withholds_hand_on_reconciliation_failure() {
+        let mut tracker = HandTracker::default();
+        let mut d1 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        // seat 3 opens to 60 but the pot reads 999 — the chips on the felt cannot be reconciled with
+        // the synthesized log, so the frame is withheld.
+        let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 999.0);
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(d2["hand"], Value::Null, "an unreconciled frame emits no hand");
+        assert_eq!(d2["actions"], json!([]), "and no actions to act on");
     }
 
     #[test]
