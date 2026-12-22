@@ -83,7 +83,7 @@ struct TemplateInfo {
 
 /// a named screen region
 #[derive(Clone, Copy, Debug)]
-struct RegionInfo {
+pub(crate) struct RegionInfo {
     x: u32,
     y: u32,
     w: u32,
@@ -1155,10 +1155,26 @@ impl StateReader {
                     .ok_or_else(|| format!("{name}: seats[{i}].stack missing"))?
                     .to_string();
                 let bet_slot = o.get("bet").and_then(Value::as_str).map(str::to_string);
+                // optional `active: [x,y,w,h]` — the seat's hole-card region for the in-hand read.
+                let active_slot = match o.get("active") {
+                    None => None,
+                    Some(v) => {
+                        let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| {
+                            format!("{name}: seats[{i}].active must be [x,y,w,h]")
+                        })?;
+                        Some(RegionInfo {
+                            x: get_int(&a[0])? as u32,
+                            y: get_int(&a[1])? as u32,
+                            w: get_int(&a[2])? as u32,
+                            h: get_int(&a[3])? as u32,
+                        })
+                    }
+                };
                 seats.push(SeatCfg {
                     id,
                     stack_slot,
                     bet_slot,
+                    active_slot,
                 });
             }
         }
@@ -1280,7 +1296,27 @@ impl StateReader {
         // unchanged), so a key is present only when the spec asked for it.
         let null = Value::Null;
         if !self.seats.is_empty() {
-            let players = shape_players(doc.get("numbers").unwrap_or(&null), &self.seats);
+            let mut players = shape_players(doc.get("numbers").unwrap_or(&null), &self.seats);
+            // per-seat in-hand/folded read (M2): only for seats with an `active` hole-card region;
+            // seats without one stay M1-identical (no `in_hand` key). An out-of-frame or ambiguous
+            // read is `null` (withheld), never a confident wrong flag — money-safe (design §7).
+            if let Some(arr) = players.as_array_mut() {
+                for (entry, seat) in arr.iter_mut().zip(self.seats.iter()) {
+                    let Some(slot) = &seat.active_slot else {
+                        continue;
+                    };
+                    let v = if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                        Value::Null
+                    } else {
+                        let crop =
+                            imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                        shape_seat_active(&crop).map_or(Value::Null, Value::Bool)
+                    };
+                    if let Some(o) = entry.as_object_mut() {
+                        o.insert("in_hand".into(), v);
+                    }
+                }
+            }
             doc["players"] = players;
         }
         if !self.hole_slots.is_empty() {
@@ -1321,6 +1357,9 @@ pub struct SeatCfg {
     pub id: String,
     pub stack_slot: String,
     pub bet_slot: Option<String>,
+    /// optional hole-card region (`[x,y,w,h]`) read for the per-seat in-hand/folded signal
+    /// (`seats[].active` in the spec). `None` ⇒ no in-hand read for this seat (M1-unchanged).
+    pub(crate) active_slot: Option<RegionInfo>,
 }
 
 /// a number slot's `value` (`numbers.<slot>.value`), or Null when missing/unreliable.
@@ -1372,6 +1411,50 @@ fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
         })
         .collect();
     Value::Array(arr)
+}
+
+// ---- per-seat in-hand / folded read (Phase 1b-ii, M2, action-log synthesizer) ----
+// The action-log synthesizer (hand_tracker.rs) needs to know whether each seat is still IN the
+// hand, so it can record a fold the moment a seat drops out. glance's `TableState::Seat` carried an
+// `in_hand` bool; the M1 reader did not produce one. This is the one new recognition signal M2 adds
+// (design §7). It reads card-back PRESENCE on the seat's hole-card region: a dealt-in seat shows two
+// face-down cards (a solid, card-bright fill covering most of the region); a folded/mucked seat's
+// cards are gone, leaving the dark, near-uniform felt.
+//
+// Money-safety (design §7, A1): the read is confident-or-null. A crop whose card-bright coverage
+// lands in the ambiguous dead-zone returns None — the tracker then treats the seat as UNCHANGED
+// rather than flipping it to folded on a weak read (a false fold drops a live player from the tree).
+// A fold is recorded only on a confident in-hand → out transition.
+//
+// The thresholds below are a calibratable first cut (card backs read brighter than the dark felt in
+// grayscale). They are NOT yet tuned against real spin captures — that is Task 9/VM (design A1, the
+// milestone's riskiest reading dependency); the reconciliation gate (hand_tracker §8.6) is the
+// backstop for a missed or phantom fold until they are.
+
+/// luma above which a pixel counts as "card material" (card backs are brighter than the dark felt).
+const CARD_BACK_LEVEL: u8 = 110;
+/// card-bright coverage at/above which the hole-card region is confidently a dealt-in (two-card) seat.
+const DEALT_IN_MIN: f64 = 0.55;
+/// card-bright coverage at/below which the region is confidently empty felt (folded/mucked).
+const FOLDED_MAX: f64 = 0.20;
+
+/// Read one seat's in-hand state from its hole-card crop: `Some(true)` dealt in, `Some(false)`
+/// folded/mucked, `None` when the card-bright coverage is ambiguous (money-safe: withheld, never a
+/// confident wrong flag). Pure over the crop, so it is unit-testable with synthetic images.
+pub(crate) fn shape_seat_active(crop: &GrayImage) -> Option<bool> {
+    let total = (crop.width() as u64) * (crop.height() as u64);
+    if total == 0 {
+        return None; // nothing to read → withheld
+    }
+    let bright = crop.pixels().filter(|p| p[0] > CARD_BACK_LEVEL).count() as f64;
+    let coverage = bright / total as f64;
+    if coverage >= DEALT_IN_MIN {
+        Some(true) // two card backs cover the region → dealt in
+    } else if coverage <= FOLDED_MAX {
+        Some(false) // only felt → folded/mucked
+    } else {
+        None // ambiguous → withheld (money-safe)
+    }
 }
 
 /// the seat whose anchor is nearest the dealer puck, or `None` when the puck is
@@ -1905,11 +1988,13 @@ mod shape_tests {
                 id: "1".into(),
                 stack_slot: "p1_stack".into(),
                 bet_slot: None,
+                active_slot: None,
             },
             SeatCfg {
                 id: "2".into(),
                 stack_slot: "p2_stack".into(),
                 bet_slot: None,
+                active_slot: None,
             },
         ];
         assert_eq!(
@@ -1931,6 +2016,38 @@ mod shape_tests {
             shape_card_group(&cards, &["hole1".into(), "hole2".into()]),
             json!(["4h"])
         );
+    }
+
+    /// a seat crop where the top `bright_rows` of `h` rows are card-bright and the rest felt-dark.
+    fn seat_crop(w: u32, h: u32, bright_rows: u32) -> GrayImage {
+        let mut c = GrayImage::from_pixel(w, h, image::Luma([40u8]));
+        for y in 0..bright_rows.min(h) {
+            for x in 0..w {
+                c.put_pixel(x, y, image::Luma([200u8]));
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn shape_seat_active_reads_dealt_in() {
+        // two face-down cards cover the whole hole-card region → card-bright throughout.
+        let crop = GrayImage::from_pixel(60, 40, image::Luma([200u8]));
+        assert_eq!(shape_seat_active(&crop), Some(true));
+    }
+
+    #[test]
+    fn shape_seat_active_reads_folded() {
+        // mucked/empty seat → only the dark felt remains.
+        let crop = GrayImage::from_pixel(60, 40, image::Luma([40u8]));
+        assert_eq!(shape_seat_active(&crop), Some(false));
+    }
+
+    #[test]
+    fn shape_seat_active_ambiguous_is_null() {
+        // ~35% card-bright coverage sits in the dead-zone → withheld (never a confident wrong flag).
+        let crop = seat_crop(60, 40, 14);
+        assert_eq!(shape_seat_active(&crop), None);
     }
 
     #[test]
@@ -1955,6 +2072,46 @@ mod shape_tests {
     }
 
     #[test]
+    fn read_from_emits_in_hand_only_for_active_seats() {
+        // seat 1 has an `active` hole-card region (bright in the frame → dealt in); seat 2 has none
+        // (stays M1-identical, no `in_hand` key).
+        let reader = StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![],
+            seats: vec![
+                SeatCfg {
+                    id: "1".into(),
+                    stack_slot: "p1_stack".into(),
+                    bet_slot: None,
+                    active_slot: Some(RegionInfo {
+                        x: 0,
+                        y: 0,
+                        w: 10,
+                        h: 10,
+                    }),
+                },
+                SeatCfg {
+                    id: "2".into(),
+                    stack_slot: "p2_stack".into(),
+                    bet_slot: None,
+                    active_slot: None,
+                },
+            ],
+            hole_slots: vec![],
+            board_slots: vec![],
+            ui: None,
+        };
+        let frame = GrayImage::from_pixel(20, 20, image::Luma([200u8])); // card-bright
+        let doc = reader.read_from(&frame);
+        assert_eq!(doc["players"][0]["in_hand"], json!(true));
+        // seat 2 has no active slot → no in_hand key at all (M1-identical).
+        assert!(doc["players"][1].get("in_hand").is_none());
+    }
+
+    #[test]
     fn read_from_adds_shaped_keys_without_recognizers() {
         // a gui-free reader built headless: seats + hole group configured, no recognizers.
         let reader = StateReader {
@@ -1968,11 +2125,13 @@ mod shape_tests {
                     id: "1".into(),
                     stack_slot: "p1_stack".into(),
                     bet_slot: None,
+                    active_slot: None,
                 },
                 SeatCfg {
                     id: "2".into(),
                     stack_slot: "p2_stack".into(),
                     bet_slot: None,
+                    active_slot: None,
                 },
             ],
             hole_slots: vec!["hole1".into(), "hole2".into()],
@@ -2515,6 +2674,7 @@ mod operate_tests {
                 id: "1".into(),
                 stack_slot: "p1_stack".into(),
                 bet_slot: Some("p1_bet".into()),
+                active_slot: None,
             }],
             hole_slots: vec![],
             board_slots: vec![],
