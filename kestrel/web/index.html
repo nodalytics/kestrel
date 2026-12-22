@@ -578,6 +578,8 @@ function onEvent(e) {
 async function load() {
   const s = await api("/v1/sessions");
   const from = s.seq;
+  for (const id of [...tables.keys()]) if (!s.sessions.some(x => x.id === id)) tables.delete(id);  // an older server's
+  if (current != null && !tables.has(current) && !s.sessions.some(x => x.id === current)) current = null;
   for (const x of s.sessions) {
     const t = upsert(x.id, x.connector); Object.assign(t, { status: x.status, hands: x.hands, bb100: x.bb100, won: x.won_bb, luck: x.luck, target: x.hands_target, model: x.model, solver: x.solver, kind: x.kind, players: x.players, human: x.human });
     if (x.kind === "practice" && x.summary) t.standings = x.summary;
@@ -594,8 +596,22 @@ async function load() {
     if (current == null) current = x.id;
   }
   render();
-  const es = new EventSource(`/v1/events?from=${from}`);
+  stream(from);
+}
+
+// A browser abandons an event stream that answers with an error (a 502 while the server restarts), and the page
+// then shows its tables frozen while they play on. Any error: close, reload the tables' state, reconnect.
+let es = null, retry = null;
+function stream(from) {
+  if (es) es.close();
+  es = new EventSource(`/v1/events?from=${from}`);
   es.onmessage = m => onEvent(JSON.parse(m.data));
+  es.onerror = () => {
+    es.close();
+    if (!retry) retry = setTimeout(async function again() {
+      try { await load(); retry = null; } catch { retry = setTimeout(again, 5000); }
+    }, 2000);
+  };
 }
 
 function setView(v) { view = v; document.querySelectorAll("#view button").forEach(b => b.classList.toggle("on", b.dataset.v === v)); render(); }

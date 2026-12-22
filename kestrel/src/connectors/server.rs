@@ -2402,6 +2402,9 @@ fn events(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res
     } else {
         lock(&c.hub.m).seq
     };
+    // numbers restart with the server: a resume point past the newest event comes from before a restart, and
+    // waiting for it would hold the stream silent; send what is buffered instead
+    let from = if from > lock(&c.hub.m).seq { 0 } else { from };
     let ctx = ctx.clone();
     let mut last = from;
     let mut ended = false;
