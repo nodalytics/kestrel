@@ -897,15 +897,15 @@ impl DesktopTransport {
         // a bad size fails the whole op rather than half-typing the bet field.
         let bet_text = match mv {
             Move::RaiseTo(size) => {
-                // a raise-TO is sized against the all-in street total (stack behind + chips in
-                // front). Both must be read — refuse to type a bet we cannot size (security #1).
+                // a raise-TO is sized against the all-in street total (chips in front + stack
+                // behind). Both must be read — refuse to type a bet we cannot size (security #1).
                 let current_bet = hero_num(&before, &self.hero, "bet").ok_or(
                     "raise needs the hero's current bet to size against, which did not read",
                 )?;
-                let ceiling = raise_ceiling(&before, &self.hero).ok_or(
-                    "raise needs the hero's live stack and bet to size against, which did not read",
+                let stack_behind = hero_num(&before, &self.hero, "stack").ok_or(
+                    "raise needs the hero's live stack to size against, which did not read",
                 )?;
-                Some(format_bet_size(size, current_bet, ceiling)?)
+                Some(format_bet_size(size, current_bet, stack_behind)?)
             }
             _ => None,
         };
@@ -1933,29 +1933,37 @@ fn raise_ceiling(doc: &Value, hero: &str) -> Option<f64> {
 }
 
 /// format a raise-TO size for typing, money-safely. `current_bet` = chips the hero already has in
-/// front this street; `ceiling` = the all-in street total (live stack behind + `current_bet`). A
-/// raise-TO is a street TOTAL, so it must be STRICTLY above the current bet and is clamped DOWN to
-/// the all-in ceiling (never up). Rejects a non-finite size, one not above the current bet, or one
-/// that rounds to zero chips; returns only digits and at most one dot so the bet field is never
-/// half-typed with a stray character.
-fn format_bet_size(size: f64, current_bet: f64, ceiling: f64) -> Result<String, String> {
+/// front this street; `stack_behind` = the live stack still behind. A raise-TO is a street TOTAL,
+/// capped at the all-in ceiling (`current_bet + stack_behind`) and clamped DOWN to it (never up).
+///
+/// Money-safety (security review, validation-BEFORE-clamp bug): the "above the current bet" test is
+/// applied to the FINAL, clamped-and-rounded amount — not the raw size — so a raise-to that clamps
+/// DOWN to ≤ the current bet is rejected rather than submitted as a bogus "raise" (e.g. a call, or a
+/// no-op). The hero must also have a finite, positive stack behind to raise at all. Returns only
+/// digits and at most one dot so the bet field is never half-typed with a stray character.
+fn format_bet_size(size: f64, current_bet: f64, stack_behind: f64) -> Result<String, String> {
     if !size.is_finite() {
         return Err(format!("raise size {size} is not a finite number"));
     }
-    if size <= current_bet {
+    if !(stack_behind.is_finite() && stack_behind > 0.0) {
         return Err(format!(
-            "raise-to {size} is not above the hero's current bet {current_bet}"
+            "cannot raise: the hero has no chips behind (stack {stack_behind})"
         ));
     }
-    // clamp DOWN to the all-in ceiling (never up); a non-finite ceiling leaves the size unchanged.
-    let size = if ceiling.is_finite() && size > ceiling {
-        ceiling
-    } else {
-        size
-    };
-    let cents = (size * 100.0).round();
+    // clamp DOWN to the all-in street total (never up), then round to whole cents.
+    let ceiling = current_bet + stack_behind;
+    let amount = size.min(ceiling);
+    let cents = (amount * 100.0).round();
     if cents <= 0.0 {
-        return Err(format!("raise size {size} must be a positive amount"));
+        return Err(format!("raise size {amount} must be a positive amount"));
+    }
+    // validate AFTER clamp+round: the final amount must be STRICTLY above the current bet in cents,
+    // or the "raise" did not actually raise.
+    if cents <= (current_bet * 100.0).round() {
+        return Err(format!(
+            "raise-to clamps to {} chips, which is not above the current bet {current_bet}",
+            cents / 100.0
+        ));
     }
     let mut s = format!("{:.2}", cents / 100.0);
     while s.contains('.') && s.ends_with('0') {
@@ -2102,12 +2110,17 @@ fn verify_advanced(
                     Some(c) if *target > c => c,
                     _ => *target,
                 };
-                if (got - want).abs() <= tol
-                    || hero_num(before, hero, "bet").is_some_and(|b0| got > b0 + tol)
-                {
+                let b0 = hero_num(before, hero, "bet").unwrap_or(0.0);
+                // a successful raise STRICTLY increases the hero's bet (an unchanged — or
+                // unreadable-before — bet never verifies) AND does not exceed the all-in ceiling.
+                if got > b0 + tol && got <= want + tol {
                     Advanced
+                } else if got <= b0 + tol {
+                    NotAdvanced(format!(
+                        "hero bet {got} did not rise above the prior bet {b0} — the raise did not land"
+                    ))
                 } else {
-                    NotAdvanced(format!("hero bet reads {got}, not the raise-to {want}"))
+                    NotAdvanced(format!("hero bet reads {got}, above the raise-to ceiling {want}"))
                 }
             }
         },
@@ -2604,17 +2617,24 @@ mod operate_tests {
 
     #[test]
     fn format_bet_size_is_money_safe() {
-        // a raise-TO is a STREET TOTAL: the ceiling is stack BEHIND + chips already IN FRONT.
+        // signature is (raise_to, current_bet, stack_behind). The all-in ceiling = current+behind.
         // 60 in front + 40 behind ⇒ ceiling 100, so a raise-to-80 is legal and types "80".
-        assert_eq!(format_bet_size(80.0, 60.0, 100.0).unwrap(), "80");
+        assert_eq!(format_bet_size(80.0, 60.0, 40.0).unwrap(), "80");
         // clamp DOWN to the all-in ceiling, never up (a larger raise-to caps at 100).
-        assert_eq!(format_bet_size(120.0, 60.0, 100.0).unwrap(), "100");
-        // fractional sizes format cleanly (no current bet, deep ceiling).
+        assert_eq!(format_bet_size(120.0, 60.0, 40.0).unwrap(), "100");
+        // fractional sizes format cleanly (no current bet, 10 behind).
         assert_eq!(format_bet_size(0.5, 0.0, 10.0).unwrap(), "0.5");
         assert_eq!(format_bet_size(1.25, 0.0, 10.0).unwrap(), "1.25");
         // reject a raise-to that is NOT strictly above the hero's current bet.
-        assert!(format_bet_size(60.0, 60.0, 100.0).is_err());
-        assert!(format_bet_size(50.0, 60.0, 100.0).is_err());
+        assert!(format_bet_size(60.0, 60.0, 40.0).is_err());
+        assert!(format_bet_size(50.0, 60.0, 40.0).is_err());
+        // validation-AFTER-clamp: a raise-to that clamps DOWN to ≤ the current bet is rejected, not
+        // submitted as a bogus raise (0.004 behind ⇒ ceiling 60.004 ⇒ rounds to the 60 already in).
+        assert!(format_bet_size(100.0, 60.0, 0.004).is_err());
+        // refuse to raise with no finite, positive stack behind.
+        assert!(format_bet_size(100.0, 60.0, 0.0).is_err());
+        assert!(format_bet_size(100.0, 60.0, -5.0).is_err());
+        assert!(format_bet_size(100.0, 60.0, f64::INFINITY).is_err());
         // reject: NaN, infinity, and a sub-cent size that rounds to zero chips.
         assert!(format_bet_size(f64::NAN, 0.0, 100.0).is_err());
         assert!(format_bet_size(f64::INFINITY, 0.0, 100.0).is_err());
@@ -3039,13 +3059,13 @@ mod operate_tests {
         // but the LIVE stack read survives on players[].stack (40 behind), and the raise ceiling is
         // the all-in street total stack+bet = 40+60 = 100.
         assert_eq!(hero_num(&d2, "1", "stack"), Some(40.0));
-        assert_eq!(raise_ceiling(&d2, "1"), Some(100.0));
-        let current_bet = hero_num(&d2, "1", "bet").unwrap();
-        let ceiling = raise_ceiling(&d2, "1").unwrap();
+        assert_eq!(raise_ceiling(&d2, "1"), Some(100.0)); // stack+bet, used by verify_advanced
+        let current_bet = hero_num(&d2, "1", "bet").unwrap(); // 60 in front
+        let stack_behind = hero_num(&d2, "1", "stack").unwrap(); // 40 behind
         // a raise-to-80 is legal (80 ≤ 100 all-in): types "80", not under-capped to the 40 behind.
-        assert_eq!(format_bet_size(80.0, current_bet, ceiling).unwrap(), "80");
+        assert_eq!(format_bet_size(80.0, current_bet, stack_behind).unwrap(), "80");
         // a larger raise-to caps at the 100 all-in, never above the hero's actual chips.
-        assert_eq!(format_bet_size(140.0, current_bet, ceiling).unwrap(), "100");
+        assert_eq!(format_bet_size(140.0, current_bet, stack_behind).unwrap(), "100");
     }
 
     /// Regression (money-safety, security review #2): a frame that FAILS the reconciliation gate must
