@@ -1110,6 +1110,7 @@ pub fn run_ninemax_session(
 
     let mut acted_at = String::new();
     let mut inplay_hand = String::new(); // the last hand we published in play to the fleet
+    let mut inplay_announced = String::new(); // the hand whose fleet hands we already announced
     let my_start = |sp: &NMSpot| {
         sp.players
             .iter()
@@ -1490,6 +1491,7 @@ pub fn run_ninemax_session(
                             &json!({"platform": spec.name, "table": table, "hand": hand,
                                     "id": sp.me, "cards": hole}),
                         );
+                        eprintln!("kestrel: in play: published my {hole:?} to the fleet (table {table}, hand {hand})");
                         inplay_hand = hand.clone();
                     }
                 }
@@ -1652,12 +1654,17 @@ pub fn run_ninemax_session(
                 if !table.is_empty() {
                     for (pid, hole) in g.inplay(&InPlayKey {
                         platform: spec.name.to_string(),
-                        table,
+                        table: table.clone(),
                         hand: hand.clone(),
                     }) {
                         if pid != sp.me && sp.players.iter().any(|p| p.id == pid) {
                             sp.known.insert(pid.clone(), hole.clone());
                         }
+                    }
+                    if !sp.known.is_empty() && hand != inplay_announced {
+                        let known = sp.known.clone();
+                        eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}");
+                        inplay_announced = hand.clone();
                     }
                 }
             }
