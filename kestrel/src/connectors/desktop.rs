@@ -687,12 +687,12 @@ impl DesktopTransport {
         // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
         // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
         // the state doc stays M1-identical.
-        let tracker = tr.get("tracker").map(|t| {
-            match t.get("chip_tol").and_then(Value::as_f64) {
+        let tracker = tr
+            .get("tracker")
+            .map(|t| match t.get("chip_tol").and_then(Value::as_f64) {
                 Some(tol) => HandTracker::with_chip_tol(tol),
                 None => HandTracker::default(),
-            }
-        });
+            });
 
         Ok(DesktopTransport {
             backend,
@@ -1480,7 +1480,11 @@ impl FrameState {
             .map(|arr| {
                 arr.iter()
                     .map(|p| SeatFrame {
-                        id: p.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        id: p
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
                         stack: p.get("stack").and_then(Value::as_f64),
                         bet: p.get("bet").and_then(Value::as_f64),
                         in_hand: p.get("in_hand").and_then(Value::as_bool),
@@ -1499,7 +1503,10 @@ impl FrameState {
             board: code_array(doc.get("board")),
             hole: code_array(doc.get("hole")),
             pot: num("pot"),
-            button: doc.get("button").and_then(Value::as_str).map(str::to_string),
+            button: doc
+                .get("button")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             sb: num("sb"),
             bb: num("bb"),
             ante: num("ante"),
@@ -1556,16 +1563,20 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
     let fs = FrameState::parse(doc);
-    if tracker.observe(&fs) == FrameOutcome::Failed {
-        // reconciliation failed: withhold the decision inputs (session.rs idles on a null hand).
-        doc["hand"] = Value::Null;
-        doc["actions"] = json!([]);
-    } else {
-        // NewHand / Reconciled / Inconclusive / NoHand: surface the best-effort log (design A4 — a
-        // non-contradicted hand is read-surfaced even when the gate could not verify it; the ACT
-        // path separately requires a positively reconciled frame via the tracker's last_outcome).
+    if matches!(
+        tracker.observe(&fs),
+        FrameOutcome::NewHand | FrameOutcome::Reconciled
+    ) {
+        // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
+        // hand/actions the session may act on.
         doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
         doc["actions"] = actions_to_json(tracker.actions());
+    } else {
+        // Inconclusive (a felt read missing/partial — unverified), Failed (contradicts the felt) or
+        // NoHand: withhold the decision inputs so the session idles on a null hand rather than
+        // acting on a log that was not positively reconciled (three-state money-safety invariant).
+        doc["hand"] = Value::Null;
+        doc["actions"] = json!([]);
     }
     if let Some(arr) = doc.get_mut("players").and_then(Value::as_array_mut) {
         for entry in arr.iter_mut() {
@@ -2933,8 +2944,14 @@ mod operate_tests {
             "a raise with an unreadable stack must fail, got {r:?}"
         );
         let g = rec.lock().unwrap();
-        assert!(g.clicks.is_empty(), "no click before a sizeable stack is read");
-        assert!(g.typed.is_empty(), "no bet typed before a sizeable stack is read");
+        assert!(
+            g.clicks.is_empty(),
+            "no click before a sizeable stack is read"
+        );
+        assert!(
+            g.typed.is_empty(),
+            "no bet typed before a sizeable stack is read"
+        );
     }
 
     #[test]
@@ -3108,10 +3125,16 @@ mod operate_tests {
         assert_eq!(raise_ceiling(&d2, "1"), Some(100.0)); // stack+bet, used by verify_advanced
         let current_bet = hero_num(&d2, "1", "bet").unwrap(); // 60 in front
         let stack_behind = hero_num(&d2, "1", "stack").unwrap(); // 40 behind
-        // a raise-to-80 is legal (80 ≤ 100 all-in): types "80", not under-capped to the 40 behind.
-        assert_eq!(format_bet_size(80.0, current_bet, stack_behind).unwrap(), "80");
+                                                                 // a raise-to-80 is legal (80 ≤ 100 all-in): types "80", not under-capped to the 40 behind.
+        assert_eq!(
+            format_bet_size(80.0, current_bet, stack_behind).unwrap(),
+            "80"
+        );
         // a larger raise-to caps at the 100 all-in, never above the hero's actual chips.
-        assert_eq!(format_bet_size(140.0, current_bet, stack_behind).unwrap(), "100");
+        assert_eq!(
+            format_bet_size(140.0, current_bet, stack_behind).unwrap(),
+            "100"
+        );
     }
 
     /// Regression (money-safety, security review #2): a frame that FAILS the reconciliation gate must
@@ -3129,8 +3152,31 @@ mod operate_tests {
         // the synthesized log, so the frame is withheld.
         let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 999.0);
         emit_tracker(&mut d2, &mut tracker);
-        assert_eq!(d2["hand"], Value::Null, "an unreconciled frame emits no hand");
+        assert_eq!(
+            d2["hand"],
+            Value::Null,
+            "an unreconciled frame emits no hand"
+        );
         assert_eq!(d2["actions"], json!([]), "and no actions to act on");
+    }
+
+    #[test]
+    fn emit_tracker_withholds_hand_on_inconclusive_frame() {
+        // only a POSITIVELY reconciled frame surfaces a hand: a frame with a seat's stack unread is
+        // Inconclusive (unverified), so the emitted hand is null and the session idles.
+        let mut tracker = HandTracker::default();
+        let mut d1 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 75.0);
+        d2["players"][1]["stack"] = Value::Null; // seat 2's stack did not read this frame
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(
+            d2["hand"],
+            Value::Null,
+            "an inconclusive (partially-read) frame emits no hand"
+        );
+        assert_eq!(d2["actions"], json!([]));
     }
 
     #[test]
