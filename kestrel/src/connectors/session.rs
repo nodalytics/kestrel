@@ -1109,8 +1109,11 @@ pub fn run_ninemax_session(
     }
 
     let mut acted_at = String::new();
-    let mut inplay_hand = String::new(); // the last hand we published in play to the fleet
-    let mut inplay_announced = String::new(); // the hand whose fleet hands we already announced
+    let mut inplay_hand = String::new(); // the last (table, hand) we published in play to the fleet
+    let mut inplay_announced = String::new(); // the (table, hand) whose fleet hands we already announced
+                                              // hole cards in the in-play log lines are opt-in: a real-money stderr that is persisted or
+                                              // shared must not spell out co-seated partners' cards by default
+    let inplay_cards = std::env::var_os("KESTREL_INPLAY_CARDS").is_some_and(|v| !v.is_empty());
     let my_start = |sp: &NMSpot| {
         sp.players
             .iter()
@@ -1481,18 +1484,25 @@ pub fn run_ninemax_session(
             }
         }
         // in play: the moment our hole cards are visible, publish the hand to the fleet, once per
-        // hand — a co-seated Kestrel reads it from its first decision, its own or not
+        // (table, hand) — a co-seated Kestrel reads it from its first decision, its own or not
         if let Some(g) = plan.gossip.as_ref() {
             if let Ok(table) = at(&r, &fields, "table").map(|v| id_of(&v)) {
-                if !table.is_empty() && hand != inplay_hand {
+                // keyed by (table, hand): a session that moves tables must republish even when the
+                // new table's hand number collides with the old one
+                let cur = format!("{table}/{hand}");
+                if !table.is_empty() && cur != inplay_hand {
                     if let Some(hole) = inplay_hole(&r, &fields) {
                         let _ = g.live(
                             INPLAY_TOPIC,
                             &json!({"platform": spec.name, "table": table, "hand": hand,
                                     "id": sp.me, "cards": hole}),
                         );
-                        eprintln!("kestrel: in play: published my {hole:?} to the fleet (table {table}, hand {hand})");
-                        inplay_hand = hand.clone();
+                        if inplay_cards {
+                            eprintln!("kestrel: in play: published my {hole:?} to the fleet (table {table}, hand {hand})");
+                        } else {
+                            eprintln!("kestrel: in play: published a hand to the fleet (table {table}, hand {hand})");
+                        }
+                        inplay_hand = cur;
                     }
                 }
             }
@@ -1661,10 +1671,16 @@ pub fn run_ninemax_session(
                             sp.known.insert(pid.clone(), hole.clone());
                         }
                     }
-                    if !sp.known.is_empty() && hand != inplay_announced {
-                        let known = sp.known.clone();
-                        eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}");
-                        inplay_announced = hand.clone();
+                    // same (table, hand) keying as the publish guard: a table move must not
+                    // suppress the announcement on a colliding hand number
+                    if !sp.known.is_empty() && format!("{table}/{hand}") != inplay_announced {
+                        if inplay_cards {
+                            let known = sp.known.clone();
+                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}");
+                        } else {
+                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand} ({} player(s))", sp.known.len());
+                        }
+                        inplay_announced = format!("{table}/{hand}");
                     }
                 }
             }
