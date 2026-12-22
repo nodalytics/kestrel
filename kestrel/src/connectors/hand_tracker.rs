@@ -119,12 +119,64 @@ impl HandTracker {
         self.attribute(frame);
     }
 
-    /// Attribute this frame's per-seat deltas to actions (design §8.4). Single-street here; street
-    /// transitions, the check-around and clockwise multi-action ordering land in Task 4.
+    /// Seat ids in play order starting at the first-to-act for `street`, so several deltas in one
+    /// sparse-poll frame land in play order. Convention (design §8.4): increasing seat index is the
+    /// direction of play; SB = button+1, and preflop's first actor is button+3 (UTG), the SB first
+    /// postflop. Falls back to seat 0 when the button is unread.
+    fn visiting_order(&self, street: u8) -> Vec<String> {
+        let n = self.seat_order.len();
+        if n == 0 {
+            return vec![];
+        }
+        let button_idx = self
+            .button
+            .as_ref()
+            .and_then(|b| self.seat_order.iter().position(|id| id == b))
+            .unwrap_or(0);
+        let offset = if street == 0 { 3 } else { 1 };
+        let first = (button_idx + offset) % n;
+        (0..n)
+            .map(|k| self.seat_order[(first + k) % n].clone())
+            .collect()
+    }
+
+    /// Attribute this frame's per-seat deltas to actions (design §8.4): close out a completed street
+    /// (check-around), then walk seats clockwise from first-to-act attributing fold/bet/raise/call.
     fn attribute(&mut self, f: &FrameState) {
-        for s in &f.seats {
-            let id = &s.id;
-            let was_in = self.in_hand.get(id).copied().unwrap_or(false);
+        // A community card appeared: close out the completed street, then reset the per-street
+        // baselines before attributing this frame.
+        let new_street = street_of(&f.board);
+        if new_street > self.street {
+            // Nobody bet the completed street ⇒ every still-in seat checked (emit clockwise from
+            // that street's first actor). Preflop is never a check-around (the blinds are forced),
+            // so only a completed POSTFLOP street qualifies.
+            if self.street >= 1 && self.street_max <= 0.0 {
+                let completed = self.street;
+                for id in self.visiting_order(completed) {
+                    if self.in_hand.get(&id).copied().unwrap_or(false) {
+                        self.actions.push(SynthAction {
+                            player: id,
+                            street: completed,
+                            kind: ActKind::Check,
+                            to: None,
+                            left: None,
+                        });
+                    }
+                }
+            }
+            for v in self.last_bet.values_mut() {
+                *v = 0.0;
+            }
+            self.street_max = 0.0;
+            self.street = new_street;
+        }
+
+        // Walk seats clockwise from first-to-act so several changes in one frame land in play order.
+        for id in self.visiting_order(self.street) {
+            let Some(s) = f.seats.iter().find(|s| s.id == id) else {
+                continue;
+            };
+            let was_in = self.in_hand.get(&id).copied().unwrap_or(false);
             // A fold: a seat that was in the hand and is now CONFIDENTLY out. An unread/ambiguous
             // in-hand signal (`None`) leaves the seat UNCHANGED — never a fold on a weak read.
             if was_in && s.in_hand == Some(false) {
@@ -143,7 +195,7 @@ impl HandTracker {
             let Some(cur) = s.bet.filter(|_| still_in) else {
                 continue;
             };
-            let last = self.last_bet.get(id).copied().unwrap_or(0.0);
+            let last = self.last_bet.get(&id).copied().unwrap_or(0.0);
             if cur <= last {
                 continue; // no rise → nothing to attribute this frame
             }
@@ -283,6 +335,16 @@ impl HandTracker {
     }
 }
 
+/// Street index from the number of community cards: 0-2 → preflop, 3 → flop, 4 → turn, 5+ → river.
+fn street_of(board: &[String]) -> u8 {
+    match board.len() {
+        0..=2 => 0,
+        3 => 1,
+        4 => 2,
+        _ => 3,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +355,36 @@ mod tests {
             stack,
             bet,
             in_hand,
+        }
+    }
+
+    fn a(
+        player: &str,
+        street: u8,
+        kind: ActKind,
+        to: Option<f64>,
+        left: Option<f64>,
+    ) -> SynthAction {
+        SynthAction {
+            player: player.into(),
+            street,
+            kind,
+            to,
+            left,
+        }
+    }
+
+    /// a frame mid-hand (hole unchanged so it is not a new deal) with the given board + seats.
+    fn board_frame(board: &[&str], seats: Vec<SeatFrame>) -> FrameState {
+        FrameState {
+            seats,
+            board: board.iter().map(|s| s.to_string()).collect(),
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: None,
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
         }
     }
 
@@ -540,6 +632,148 @@ mod tests {
             seat("3", Some(40.0), None, Some(true)),
         ]));
         assert!(t.actions().is_empty());
+    }
+
+    #[test]
+    fn street_tracks_board_count_and_actions_carry_the_street() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // flop (3 cards) → street 1: a bet carries street 1.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(90.0), Some(50.0), Some(true)),
+            ],
+        ));
+        // turn (4 cards) → street 2.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h", "Jd"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(40.0), Some(80.0), Some(true)),
+            ],
+        ));
+        // river (5 cards) → street 3.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h", "Jd", "Qs"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(10.0), Some(120.0), Some(true)),
+            ],
+        ));
+        assert_eq!(
+            t.actions(),
+            &[
+                a("3", 1, ActKind::Bet, Some(50.0), None),
+                a("3", 2, ActKind::Bet, Some(80.0), None),
+                a("3", 3, ActKind::Bet, Some(120.0), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn flop_check_around_emits_checks_clockwise_preflop_does_not() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // to the flop, nobody bet (board 3, all bets 0): preflop is NOT a check-around.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+        ));
+        // the turn appears with the flop still un-bet → the flop checked around, clockwise from the
+        // flop's first-to-act (SB = button+1 = seat "2"): checks for 2, 3, 1 at street 1.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h", "Jd"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+        ));
+        assert_eq!(
+            t.actions(),
+            &[
+                a("2", 1, ActKind::Check, None, None),
+                a("3", 1, ActKind::Check, None, None),
+                a("1", 1, ActKind::Check, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn flop_bet_and_call_at_street_one() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+        )); // flop, no action
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(45.0), Some(50.0), Some(true)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+        )); // seat 2 bets 50
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(45.0), Some(50.0), Some(true)),
+                seat("3", Some(40.0), Some(50.0), Some(true)),
+            ],
+        )); // seat 3 calls 50
+        assert_eq!(
+            t.actions(),
+            &[
+                a("2", 1, ActKind::Bet, Some(50.0), None),
+                a("3", 1, ActKind::Call, Some(50.0), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_folds_in_one_frame_ordered_clockwise_from_first_to_act() {
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+        )); // flop
+            // seats "3" and "1" both drop in one sparse-poll frame. Clockwise from the flop's
+            // first-to-act (seat "2"), the order is 2,3,1 → fold("3") BEFORE fold("1") (NOT seat order).
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(false)),
+                seat("2", Some(95.0), Some(0.0), Some(true)),
+                seat("3", Some(90.0), Some(0.0), Some(false)),
+            ],
+        ));
+        assert_eq!(
+            t.actions(),
+            &[
+                a("3", 1, ActKind::Fold, None, None),
+                a("1", 1, ActKind::Fold, None, None),
+            ]
+        );
     }
 
     #[test]
