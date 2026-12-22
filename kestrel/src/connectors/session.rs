@@ -1111,6 +1111,9 @@ pub fn run_ninemax_session(
     let mut acted_at = String::new();
     let mut inplay_hand = String::new(); // the last hand we published in play to the fleet
     let mut inplay_announced = String::new(); // the hand whose fleet hands we already announced
+                                              // hole cards in the in-play log lines are opt-in: a real-money stderr that is persisted or
+                                              // shared must not spell out co-seated partners' cards by default
+    let inplay_cards = std::env::var_os("KESTREL_INPLAY_CARDS").is_some();
     let my_start = |sp: &NMSpot| {
         sp.players
             .iter()
@@ -1491,7 +1494,11 @@ pub fn run_ninemax_session(
                             &json!({"platform": spec.name, "table": table, "hand": hand,
                                     "id": sp.me, "cards": hole}),
                         );
-                        eprintln!("kestrel: in play: published my {hole:?} to the fleet (table {table}, hand {hand})");
+                        if inplay_cards {
+                            eprintln!("kestrel: in play: published my {hole:?} to the fleet (table {table}, hand {hand})");
+                        } else {
+                            eprintln!("kestrel: in play: published a hand to the fleet (table {table}, hand {hand})");
+                        }
                         inplay_hand = hand.clone();
                     }
                 }
@@ -1662,8 +1669,12 @@ pub fn run_ninemax_session(
                         }
                     }
                     if !sp.known.is_empty() && hand != inplay_announced {
-                        let known = sp.known.clone();
-                        eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}");
+                        if inplay_cards {
+                            let known = sp.known.clone();
+                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}");
+                        } else {
+                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand} ({} player(s))", sp.known.len());
+                        }
                         inplay_announced = hand.clone();
                     }
                 }
