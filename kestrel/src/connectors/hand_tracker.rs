@@ -14,7 +14,7 @@
 //! start, `hand_id()` is `None` and `actions()` is empty — the session simply keeps observing
 //! rather than being fed a fictitious history. A `to` is only ever the value actually read.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A single inferred betting action in a hand's action log. Blinds/antes are NOT actions here —
 /// the codec posts them from sb/bb/ante + the button.
@@ -114,6 +114,13 @@ pub struct FrameState {
 /// Default chip tolerance for the reconciliation gate (one whole chip); calibratable per skin.
 pub const DEFAULT_CHIP_TOL: f64 = 1.0;
 
+/// Consecutive confident out-reads required before a fold is trusted (corroborated) and may appear in
+/// a positively-reconciled, actionable frame. A fold moves no chips, so the chip gate cannot validate
+/// it — a single `in_hand` misread would otherwise forge (or drop) a fold on a Pass frame. Temporal
+/// redundancy is the only check: 2 agrees with the ~continuous frame poll (≈1 withheld frame per
+/// genuine fold) while rejecting a lone misread.
+pub const FOLD_CONFIRM_FRAMES: u32 = 2;
+
 /// Synthesizes a hand's action log + hand id + pre-blind stacks across frames.
 pub struct HandTracker {
     /// 0 until a hand has been tracked from a clean start; increments per new deal.
@@ -147,6 +154,31 @@ pub struct HandTracker {
     /// the verdict on the most recently observed frame (for the act path's positive-reconciliation
     /// gate; see `FrameOutcome`).
     last_outcome: FrameOutcome,
+    /// seats whose fold has been CONFIRMED by `FOLD_CONFIRM_FRAMES` consecutive confident out-reads.
+    /// A corroborated fold is permanent: a later lone `Some(true)` misread must NOT resurrect a
+    /// genuinely-folded seat (adversarial review C1). Cleared per hand.
+    corroborated_out: BTreeSet<String>,
+    /// consecutive confident `Some(false)` reads per seat (reset by a `Some(true)` or an unread
+    /// `None`). A fold is corroborated once its seat reaches `FOLD_CONFIRM_FRAMES`. Cleared per hand.
+    out_streak: BTreeMap<String, u32>,
+    /// consecutive confident `Some(true)` reads per seat that has a PROVISIONAL, current-street fold —
+    /// a candidate reversal. A reversal is committed (fold dropped, seat restored) only once this
+    /// reaches `FOLD_CONFIRM_FRAMES`, so a lone in-read can't un-fold a seat (reversal is as untrusted
+    /// as a fold); reset by a `Some(false)`/`None` or a conflict. Cleared per hand.
+    in_streak: BTreeMap<String, u32>,
+    /// set within `attribute` when a confident `Some(true)` contradicts a corroborated or
+    /// cross-street fold — a vision conflict the frame must be withheld for (rolled back,
+    /// non-actionable). Transient: read and cleared by `observe_inner`.
+    frame_conflict: bool,
+    /// set within `attribute` while a reversal is unconfirmed (a provisional fold is being disputed by
+    /// in-reads) or on the frame one commits: the seat's return is not yet trusted, so the frame is
+    /// non-actionable even if its log reconciles. Transient: read and cleared by `observe_inner`.
+    frame_unsettled: bool,
+    /// set (sticky, per hand) when a PROVISIONAL fold is contradicted by a confident in-read on a
+    /// DIFFERENT street than the fold: we then cannot trust which street the seat actually folded on,
+    /// so the whole hand is non-actionable until the next clean deal rather than corroborate a
+    /// possibly wrong-street fold. Cleared per hand.
+    tainted: bool,
 }
 
 impl Default for HandTracker {
@@ -166,6 +198,12 @@ impl Default for HandTracker {
             seat_order: Vec::new(),
             chip_tol: DEFAULT_CHIP_TOL,
             last_outcome: FrameOutcome::NoHand,
+            corroborated_out: BTreeSet::new(),
+            out_streak: BTreeMap::new(),
+            in_streak: BTreeMap::new(),
+            frame_conflict: false,
+            frame_unsettled: false,
+            tainted: false,
         }
     }
 }
@@ -267,20 +305,100 @@ impl HandTracker {
             self.street_max,
         );
         self.attribute(frame);
-        match self.reconcile_state(frame) {
-            ReconcileState::Fail => {
-                let (actions, last_bet, committed, in_hand, street, street_max) = snap;
-                self.actions = actions;
-                self.last_bet = last_bet;
-                self.committed = committed;
-                self.in_hand = in_hand;
-                self.street = street;
-                self.street_max = street_max;
-                FrameOutcome::Failed // withheld: the caller must not surface this hand/actions
-            }
-            ReconcileState::Inconclusive => FrameOutcome::Inconclusive,
-            ReconcileState::Pass => FrameOutcome::Reconciled,
+        // A confident `Some(true)` (or unread `None`) read is evidence the seat is NOT out, so it
+        // breaks the fold-confirmation streak — on EVERY in-play frame, even ones withheld below
+        // (chip Fail / vision conflict) whose attribution is rolled back. The streak lives outside the
+        // rollback snapshot precisely so an in-read always counts against confirming a fold (finding 1).
+        self.reset_in_read_streaks(frame);
+        // A vision conflict detected during attribution (a confident Some(true) over a corroborated
+        // or cross-street fold) cannot be resolved from this frame: withhold it entirely — restore the
+        // pre-frame state and surface a non-actionable Inconclusive, leaving the log unchanged.
+        if self.frame_conflict {
+            self.frame_conflict = false;
+            self.frame_unsettled = false;
+            let (actions, last_bet, committed, in_hand, street, street_max) = snap;
+            self.actions = actions;
+            self.last_bet = last_bet;
+            self.committed = committed;
+            self.in_hand = in_hand;
+            self.street = street;
+            self.street_max = street_max;
+            return FrameOutcome::Inconclusive;
         }
+        let verdict = self.reconcile_state(frame);
+        if verdict == ReconcileState::Fail {
+            self.frame_unsettled = false;
+            let (actions, last_bet, committed, in_hand, street, street_max) = snap;
+            self.actions = actions;
+            self.last_bet = last_bet;
+            self.committed = committed;
+            self.in_hand = in_hand;
+            self.street = street;
+            self.street_max = street_max;
+            return FrameOutcome::Failed; // withheld: the caller must not surface this hand/actions
+        }
+        // A fold is confirmed ONLY by positively-reconciled (Pass) out-reads: an out-read on an
+        // Inconclusive frame has not been validated by the chip gate, so it must not count toward
+        // confirmation (finding 3). On Pass, advance each out-seat's streak and promote at the
+        // threshold. (In-reads were already reset above, on every frame.)
+        if verdict == ReconcileState::Pass {
+            self.confirm_out_reads(frame);
+        }
+        // Actionable (Reconciled) ONLY when the chips positively reconcile AND no fold is unsettled
+        // this frame (just recorded/reversed) or still awaiting confirmation. A fold is chip-invisible,
+        // so it needs `FOLD_CONFIRM_FRAMES` consecutive confident out-reads before it can appear in a
+        // reconciled, actionable log — otherwise a single `in_hand` misread would forge or drop one.
+        let actionable = verdict == ReconcileState::Pass
+            && !self.frame_unsettled
+            && !self.has_uncorroborated_fold()
+            && !self.tainted; // a fold disputed across a street poisons the whole hand
+        self.frame_unsettled = false;
+        if actionable {
+            FrameOutcome::Reconciled
+        } else {
+            FrameOutcome::Inconclusive
+        }
+    }
+
+    /// Reset the confirmation streak for every seat NOT read confidently out this frame. A confident
+    /// `Some(true)` or an unread `None` breaks the run of consecutive out-reads. Runs on every in-play
+    /// frame, including ones later withheld, so an in-read always counts as evidence the seat is live
+    /// (finding 1); a seat genuinely read out keeps its streak.
+    fn reset_in_read_streaks(&mut self, f: &FrameState) {
+        for s in &f.seats {
+            if s.in_hand != Some(false) {
+                self.out_streak.insert(s.id.clone(), 0);
+            }
+        }
+    }
+
+    /// Advance each confidently-out seat's streak and corroborate a fold once its seat reaches
+    /// `FOLD_CONFIRM_FRAMES`. Called ONLY on positively-reconciled (Pass) frames (finding 3): a fold
+    /// is confirmed solely by chip-reconciled out-reads, never by an unverified one. In-reads are
+    /// handled by `reset_in_read_streaks`.
+    fn confirm_out_reads(&mut self, f: &FrameState) {
+        for s in &f.seats {
+            if s.in_hand == Some(false) {
+                let n = self.out_streak.get(&s.id).copied().unwrap_or(0) + 1;
+                self.out_streak.insert(s.id.clone(), n);
+                if n >= FOLD_CONFIRM_FRAMES
+                    && self
+                        .actions
+                        .iter()
+                        .any(|a| a.player == s.id && a.kind == ActKind::Fold)
+                {
+                    self.corroborated_out.insert(s.id.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether any fold in the log is not yet corroborated (confirmed over `FOLD_CONFIRM_FRAMES`
+    /// consecutive confident out-reads). Such a frame is never actionable.
+    fn has_uncorroborated_fold(&self) -> bool {
+        self.actions
+            .iter()
+            .any(|a| a.kind == ActKind::Fold && !self.corroborated_out.contains(&a.player))
     }
 
     /// The tracker's verdict on the most recently observed frame (see [`FrameOutcome`]). The act
@@ -303,6 +421,12 @@ impl HandTracker {
         self.street_max = 0.0;
         self.button = None;
         self.seat_order.clear();
+        self.corroborated_out.clear();
+        self.out_streak.clear();
+        self.in_streak.clear();
+        self.frame_conflict = false;
+        self.frame_unsettled = false;
+        self.tainted = false;
     }
 
     /// Three-state clean-start reconciliation against the POSTED BLINDS, by button-relative position
@@ -534,6 +658,70 @@ impl HandTracker {
     /// Attribute this frame's per-seat deltas to actions (design §8.4): close out a completed street
     /// (check-around), then walk seats clockwise from first-to-act attributing fold/bet/raise/call.
     fn attribute(&mut self, f: &FrameState) {
+        // Fold corroboration (Finding 1), hardened. Undo a PROVISIONAL phantom fold before it reaches
+        // a reconciled log, but NEVER silently flip a genuine one — and never on the strength of ONE
+        // in-read, which is as untrustworthy as the lone out-read that forged the fold. For a seat
+        // tracked OUT with a recorded Fold this hand:
+        //   • a confident `Some(true)` is a candidate REVERSAL only when the fold is both (a)
+        //     PROVISIONAL (never confirmed out on a Pass frame) and (b) on THIS FRAME's street. It is
+        //     DISPUTED, not committed: count consecutive in-reads in `in_streak` and reverse (drop the
+        //     Fold, restore `in_hand`) only at `FOLD_CONFIRM_FRAMES`. The seat stays OUT while disputed,
+        //     so a frame that reconciles mid-dispute is still withheld — symmetric to out-read
+        //     confirmation. Same vs cross street is judged against the frame's board, not `self.street`
+        //     (not yet advanced for a pending close), so an in-read on a later-street board is cross.
+        //   • a PROVISIONAL fold contradicted by an in-read on a DIFFERENT street TAINTS the hand: we
+        //     can no longer trust which street it folded on, so the whole hand is non-actionable until
+        //     the next clean deal (the stale fold must never corroborate into an actionable log).
+        //   • a CORROBORATED fold read back in is just a misread of a trusted fold: a vision CONFLICT,
+        //     no taint. Either conflict leaves the log untouched and flags the frame non-actionable
+        //     (`observe_inner` rolls it back to Inconclusive).
+        //   • a `Some(false)`/`None` read ends/pauses a dispute (reset `in_streak`); the Fold stands.
+        // Running before the street-close keeps a same-street commit out of a check-around it precedes.
+        // A seat out for a non-fold reason (busted / sit-out) has no Fold, so it no-ops.
+        for s in &f.seats {
+            if self.in_hand.get(&s.id).copied().unwrap_or(false) {
+                continue; // already in the hand ⇒ nothing to resurrect
+            }
+            let Some(pos) = self
+                .actions
+                .iter()
+                .position(|a| a.player == s.id && a.kind == ActKind::Fold)
+            else {
+                continue; // no fold this hand ⇒ nothing to dispute
+            };
+            if s.in_hand != Some(true) {
+                self.in_streak.insert(s.id.clone(), 0); // out or unread ⇒ dispute ends/pauses
+                continue;
+            }
+            let provisional = !self.corroborated_out.contains(&s.id);
+            // Decide same-vs-cross street against THIS frame's board, not the stale `self.street`
+            // (which has not advanced for the pending street-close yet): an in-read on a frame whose
+            // board already shows a later street is cross-street, even before the close runs.
+            let same_street = self.actions[pos].street == street_of(&f.board);
+            if !(provisional && same_street) {
+                // A PROVISIONAL fold contradicted by a confident in-read on a DIFFERENT street can no
+                // longer be trusted at its recorded street (the real fold may be here or there, with a
+                // missing action either way) ⇒ TAINT the hand: non-actionable until the next clean
+                // deal, so the stale fold can never corroborate into an actionable log. A CORROBORATED
+                // fold is trusted; a lone in-read over it is just a misread. Either way this frame is an
+                // unresolvable vision conflict ⇒ withhold (rolled back to Inconclusive).
+                if provisional {
+                    self.tainted = true;
+                }
+                self.frame_conflict = true;
+                self.in_streak.insert(s.id.clone(), 0);
+                continue;
+            }
+            let n = self.in_streak.get(&s.id).copied().unwrap_or(0) + 1;
+            self.in_streak.insert(s.id.clone(), n);
+            self.frame_unsettled = true; // reversal not yet trusted ⇒ withhold this frame
+            if n >= FOLD_CONFIRM_FRAMES {
+                self.actions.remove(pos);
+                self.in_hand.insert(s.id.clone(), true);
+                self.in_streak.insert(s.id.clone(), 0);
+            }
+        }
+
         // A community card appeared: close out the completed street, then reset the per-street
         // baselines before attributing this frame.
         let new_street = street_of(&f.board);
@@ -586,7 +774,12 @@ impl HandTracker {
                 self.in_hand.insert(id.clone(), false);
                 continue;
             }
-            let still_in = s.in_hand.unwrap_or(was_in);
+            // Attribute a bet ONLY to a seat the tracker holds IN (`was_in`): a seat tracked OUT —
+            // folded, or mid-reversal-dispute — must not get a bet even if this frame reads it back
+            // in, or the log would show a Fold followed by a bet by the same player (a contradiction
+            // the chip gate can mask). Once a reversal commits, `in_hand` is restored before this walk,
+            // so `was_in` is true and the bet is attributed on the commit frame.
+            let still_in = was_in && s.in_hand.unwrap_or(true);
             // out of the hand, or an unread bet → no bet attribution (never a fabricated `to`).
             let Some(cur) = s.bet.filter(|_| still_in) else {
                 continue;
@@ -723,6 +916,12 @@ impl HandTracker {
         self.street = 0;
         self.button = f.button.clone();
         self.seat_order = f.seats.iter().map(|s| s.id.clone()).collect();
+        self.corroborated_out.clear();
+        self.out_streak.clear();
+        self.in_streak.clear();
+        self.frame_conflict = false;
+        self.frame_unsettled = false;
+        self.tainted = false;
         for s in &f.seats {
             let dealt = Self::dealt_in(s);
             self.in_hand.insert(s.id.clone(), dealt);
@@ -896,9 +1095,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Finding 1 repro (CONFIRMED): fails today — a phantom fold on an Inconclusive frame \
-                leaks into a later reconciled log. Un-ignore when the fold-corroboration fix lands. \
-                Pre-live blocker: the act path must not be wired live until this passes."]
     fn phantom_fold_on_an_inconclusive_frame_does_not_leak_into_a_later_reconciled_log() {
         // Security review Finding 1: a transient in_hand true→false misread (phantom fold) recorded
         // on a frame that does NOT positively reconcile must be rolled back, not left in the tracked
@@ -926,8 +1122,20 @@ mod tests {
             ante: None,
         };
         assert_eq!(t.observe(&f1), FrameOutcome::Inconclusive);
-        // F2: a fully-read, consistent, still-pre-action frame positively reconciles — and must
-        // surface NO fabricated fold (seat 3 is in the hand; nobody has acted).
+        // F2: a fully-read frame reads seat 3 back in — 1st in-read, opens the dispute, withheld; the
+        // provisional phantom fold is NOT yet reversed (one in-read is untrusted).
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        // F3: 2nd consecutive in-read confirms the reversal; the log is now clean, frame still withheld.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert!(t.actions().is_empty());
+        // F4: seat 3 stays confidently in ⇒ the frame is actionable, and the fabricated fold never
+        // reached a Reconciled log.
         assert_eq!(
             t.observe(&clean_preflop(&["Ah", "Kd"])),
             FrameOutcome::Reconciled
@@ -935,6 +1143,454 @@ mod tests {
         assert!(
             t.actions().is_empty(),
             "phantom fold from an Inconclusive frame leaked into a reconciled log: {:?}",
+            t.actions()
+        );
+    }
+
+    #[test]
+    fn a_confident_resurrection_removes_a_provisional_phantom_fold() {
+        // A PROVISIONAL phantom fold — recorded on a non-reconciled (Inconclusive) frame, never
+        // confirmed by the felt — that later reads CONFIDENTLY back in on the same street is dropped
+        // and the seat restored. (A fold confirmed on a Pass frame is corroborated and is NOT
+        // reversible — see a_corroborated_fold_is_not_reversed_by_a_single_misread.)
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+
+        // seat "2" mis-reads folded on a frame that does NOT reconcile (seat 1's stack unread ⇒
+        // Inconclusive) ⇒ the fold is provisional.
+        let mut folded = clean_preflop(&["Ah", "Kd"]);
+        folded.seats[0].stack = None;
+        folded.seats[1].in_hand = Some(false);
+        assert_eq!(t.observe(&folded), FrameOutcome::Inconclusive);
+        assert!(
+            t.actions()
+                .iter()
+                .any(|a| a.player == "2" && a.kind == ActKind::Fold),
+            "precondition: a provisional Fold for seat 2, got {:?}",
+            t.actions()
+        );
+
+        // seat "2" reads confidently back in: 1st in-read opens the dispute but does NOT yet reverse
+        // (a lone in-read is untrusted); the frame is withheld and the Fold still stands.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert!(
+            t.actions()
+                .iter()
+                .any(|a| a.player == "2" && a.kind == ActKind::Fold),
+            "a single in-read must not reverse the fold yet: {:?}",
+            t.actions()
+        );
+        // 2nd consecutive confident in-read confirms the reversal: the provisional fold is removed.
+        // The committing frame is still withheld (Inconclusive) until the return settles.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert!(
+            !t.actions()
+                .iter()
+                .any(|a| a.player == "2" && a.kind == ActKind::Fold),
+            "the provisional phantom fold for seat 2 was not removed after 2 confident in-reads: {:?}",
+            t.actions()
+        );
+    }
+
+    #[test]
+    fn an_unread_in_hand_does_not_un_fold_a_real_fold() {
+        // A fold is reversed ONLY by a confident Some(true). An unread None is not evidence the seat
+        // is back in — the recorded fold stays.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+
+        let mut folded = clean_preflop(&["Ah", "Kd"]);
+        folded.seats[1].in_hand = Some(false);
+        t.observe(&folded);
+        assert!(t
+            .actions()
+            .iter()
+            .any(|a| a.player == "2" && a.kind == ActKind::Fold));
+
+        // seat "2" in_hand unread → the fold must remain
+        let mut unread = clean_preflop(&["Ah", "Kd"]);
+        unread.seats[1].in_hand = None;
+        t.observe(&unread);
+        assert!(
+            t.actions()
+                .iter()
+                .any(|a| a.player == "2" && a.kind == ActKind::Fold),
+            "an unread in_hand must not un-fold a real fold: {:?}",
+            t.actions()
+        );
+    }
+
+    #[test]
+    fn a_real_fold_with_no_resurrection_stays() {
+        // A genuine fold (the seat stays out) is recorded exactly once — never duplicated, never
+        // dropped. Guards the resurrection branch against regressing normal fold recording.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+
+        let mut folded = clean_preflop(&["Ah", "Kd"]);
+        folded.seats[1].in_hand = Some(false);
+        t.observe(&folded);
+        t.observe(&folded); // still out on a later frame
+        assert_eq!(
+            t.actions()
+                .iter()
+                .filter(|a| a.player == "2" && a.kind == ActKind::Fold)
+                .count(),
+            1,
+            "a real fold should be recorded exactly once: {:?}",
+            t.actions()
+        );
+    }
+
+    #[test]
+    fn a_single_frame_phantom_fold_is_not_actionable() {
+        // A fold is chip-invisible, so a single `in_hand` misread to Some(false) sails through the
+        // chip gate (the frame would otherwise Pass). It must NOT reach a Reconciled (actionable)
+        // frame until confirmed over N consecutive confident out-reads: a lone phantom fold ⇒
+        // Inconclusive (withheld), reversible next frame.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // seat 2 misreads folded on an otherwise-perfect frame (chips reconcile as Pass).
+        let mut phantom = clean_preflop(&["Ah", "Kd"]);
+        phantom.seats[1].in_hand = Some(false);
+        assert_eq!(t.observe(&phantom), FrameOutcome::Inconclusive);
+        // 1st in-read opens the reversal dispute — withheld, fold NOT yet dropped (untrusted lone read).
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert!(
+            t.actions().iter().any(|a| a.kind == ActKind::Fold),
+            "a single in-read must not reverse the phantom fold yet: {:?}",
+            t.actions()
+        );
+        // 2nd consecutive in-read confirms the reversal ⇒ still non-actionable, fold now gone.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert!(t.actions().is_empty());
+        // once the seat stays confidently in, the frame is actionable again with a clean log.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Reconciled
+        );
+        assert!(t.actions().is_empty());
+    }
+
+    #[test]
+    fn an_in_read_on_a_withheld_frame_breaks_the_out_streak() {
+        // Finding 1 (review): a confident `Some(true)` read is evidence the seat is IN even on a frame
+        // that is then withheld (chip Fail / vision conflict) and rolled back. It must reset the
+        // fold-confirmation streak, so an out / in-then-withheld / out sequence does NOT corroborate a
+        // fold over two out-reads that straddle an in-read.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // Frame A: seat 2 reads out on a Pass frame ⇒ provisional fold, streak 1.
+        assert_eq!(
+            t.observe(&preflop_pot(
+                vec![
+                    seat("1", Some(200.0), Some(0.0), Some(true)),
+                    seat("2", Some(95.0), Some(5.0), Some(false)),
+                    seat("3", Some(90.0), Some(10.0), Some(true)),
+                ],
+                Some(15.0),
+            )),
+            FrameOutcome::Inconclusive
+        );
+        // Frame B: seat 2 reads back IN, but seat 1's stack contradicts ⇒ the frame FAILS reconcile and
+        // is rolled back. The in-read must still break seat 2's streak.
+        assert_eq!(
+            t.observe(&preflop_pot(
+                vec![
+                    seat("1", Some(100.0), Some(0.0), Some(true)), // impossible: 100 gone, 0 in front
+                    seat("2", Some(95.0), Some(5.0), Some(true)),
+                    seat("3", Some(90.0), Some(10.0), Some(true)),
+                ],
+                Some(15.0),
+            )),
+            FrameOutcome::Failed
+        );
+        // Frame C: seat 2 reads out again on a Pass frame ⇒ streak back to 1, NOT 2 ⇒ still unconfirmed.
+        assert_eq!(
+            t.observe(&preflop_pot(
+                vec![
+                    seat("1", Some(200.0), Some(0.0), Some(true)),
+                    seat("2", Some(95.0), Some(5.0), Some(false)),
+                    seat("3", Some(90.0), Some(10.0), Some(true)),
+                ],
+                Some(15.0),
+            )),
+            FrameOutcome::Inconclusive
+        );
+    }
+
+    #[test]
+    fn inconclusive_out_reads_do_not_lock_in_a_fold() {
+        // Finding 3 (review): a fold is confirmed only by positively-reconciled (Pass) out-reads.
+        // Out-reads on non-reconciled (Inconclusive) frames must NOT corroborate — otherwise a phantom
+        // fold seen only on pot-unread frames becomes irreversible, and a later confident in-read is
+        // treated as a conflict instead of cleanly reversing it.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        let potless_out = || FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(true)),
+                seat("3", Some(90.0), Some(10.0), Some(false)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: None, // unread ⇒ Inconclusive
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        assert_eq!(t.observe(&potless_out()), FrameOutcome::Inconclusive);
+        assert_eq!(t.observe(&potless_out()), FrameOutcome::Inconclusive);
+        // seat 3 reads confidently back IN on complete frames: the phantom fold is still PROVISIONAL
+        // (the two Inconclusive out-reads never confirmed it), so it is cleanly reversed — not locked
+        // in as a conflict — once two consecutive in-reads confirm the return.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Inconclusive
+        );
+        assert!(
+            !t.actions()
+                .iter()
+                .any(|a| a.player == "3" && a.kind == ActKind::Fold),
+            "an Inconclusive-only phantom fold was locked in instead of reversed: {:?}",
+            t.actions()
+        );
+        // the next confident in-read is actionable with a clean log.
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::Reconciled
+        );
+        assert!(t.actions().is_empty());
+    }
+
+    #[test]
+    fn a_corroborated_fold_is_not_reversed_by_a_single_misread() {
+        // C1 (adversarial review): a genuine fold CONFIRMED on a positively-reconciled (Pass) frame is
+        // permanent. A later one-frame in_hand misread to Some(true) must NOT drop it — doing so hands
+        // the engine a vanished fold on a Reconciled frame, then re-stamps the fold on the WRONG street
+        // when the seat reads out again. The contradiction is withheld (Inconclusive); the log is left
+        // intact at the ORIGINAL street.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        let folded = |in2: Option<bool>| FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), in2),
+                seat("3", Some(90.0), Some(10.0), Some(true)),
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(15.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        // Frame A1: seat 2 folds preflop. The fold is recorded but not yet confirmed (1 of
+        // FOLD_CONFIRM_FRAMES out-reads) ⇒ withheld (Inconclusive).
+        assert_eq!(t.observe(&folded(Some(false))), FrameOutcome::Inconclusive);
+        assert_eq!(t.actions(), &[a("2", 0, ActKind::Fold, None, None)]);
+        // Frame A2: a 2nd consecutive confident out-read confirms the fold ⇒ corroborated ⇒ Reconciled.
+        assert_eq!(t.observe(&folded(Some(false))), FrameOutcome::Reconciled);
+        assert_eq!(
+            t.actions(),
+            &[a("2", 0, ActKind::Fold, None, None)],
+            "precondition: a corroborated preflop fold for seat 2"
+        );
+        // Frame B: seat 2 misreads back in ⇒ conflict with the corroborated fold ⇒ withheld
+        // (Inconclusive), fold untouched.
+        assert_eq!(t.observe(&folded(Some(true))), FrameOutcome::Inconclusive);
+        assert_eq!(t.actions(), &[a("2", 0, ActKind::Fold, None, None)]);
+        // Frame C: seat 2 reads out again ⇒ Reconciled, STILL exactly one fold AT STREET 0 (no
+        // wrong-street re-fold).
+        assert_eq!(t.observe(&folded(Some(false))), FrameOutcome::Reconciled);
+        assert_eq!(t.actions(), &[a("2", 0, ActKind::Fold, None, None)]);
+    }
+
+    #[test]
+    fn a_cross_street_phantom_fold_recovery_is_withheld_not_rejoined() {
+        // Finding 5 (review): a provisional fold on the flop that reads back in only AFTER the turn
+        // card has appeared must NOT be reversed. Committing a cross-street reversal on an unconfirmed
+        // in-read would fabricate a flop CHECK for the seat (and later re-stamp its fold on the wrong
+        // street) — both chip-invisible, so the reconcile gate can't catch them. The seat stays OUT
+        // (the street-close skips it, no fabricated check), the fold stands, and the frame is withheld.
+        let turn_in = |in2| {
+            board_frame(
+                &["2c", "7d", "9h", "Jd"],
+                vec![
+                    seat("1", Some(200.0), Some(0.0), Some(true)),
+                    seat("2", Some(95.0), Some(0.0), in2),
+                    seat("3", Some(90.0), Some(0.0), Some(true)),
+                ],
+            )
+        };
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        // Flop: seat 2 phantom-folds. board_frame has pot: None ⇒ Inconclusive ⇒ the fold is
+        // PROVISIONAL (never corroborated). Records Fold@street1.
+        t.observe(&board_frame(
+            &["2c", "7d", "9h"],
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(false)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+        ));
+        // Turn: seat 2 reads back in AFTER the turn card. The in-read is on a different street than
+        // its provisional Fold@flop ⇒ an unresolvable vision CONFLICT (we can't know which street it
+        // folded on): the whole frame is withheld (rolled back to Inconclusive) and the hand is
+        // tainted. No fabricated flop check, no dropped fold — the log is exactly the lone Fold@flop.
+        assert_eq!(t.observe(&turn_in(Some(true))), FrameOutcome::Inconclusive);
+        assert_eq!(
+            t.actions(),
+            &[a("2", 1, ActKind::Fold, None, None)],
+            "a cross-street recovery must not fabricate a flop check or drop the fold: {:?}",
+            t.actions()
+        );
+        // A 2nd cross-street in-read is still an unresolvable conflict ⇒ withheld, log unchanged.
+        // The fold is never reversed across a street.
+        assert_eq!(t.observe(&turn_in(Some(true))), FrameOutcome::Inconclusive);
+        assert_eq!(t.actions(), &[a("2", 1, ActKind::Fold, None, None)]);
+    }
+
+    #[test]
+    fn a_disputed_fold_that_goes_cross_street_taints_the_hand() {
+        // Finding 1 (review #6): a PROVISIONAL fold contradicted by a confident in-read on a LATER
+        // street is unresolvable — the seat may have folded on the fold's street (in-read was a
+        // misread) or been live then and folded later (fold is on the wrong street, with a missing
+        // action). We cannot tell, so the fold must NOT later be corroborated into an actionable log.
+        // The hand is TAINTED: every subsequent frame is non-actionable until the next clean deal.
+        let flop_pass = FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), Some(false)),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+            board: vec!["2c".into(), "7d".into(), "9h".into()],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(15.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        let turn_frame = |in_hand2| FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(0.0), in_hand2),
+                seat("3", Some(90.0), Some(0.0), Some(true)),
+            ],
+            board: vec!["2c".into(), "7d".into(), "9h".into(), "Jd".into()],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(15.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // F1 flop (Pass): seat 2 folds. Fold@flop, out_streak=1 ⇒ provisional, Inconclusive.
+        assert_eq!(t.observe(&flop_pass), FrameOutcome::Inconclusive);
+        // F2 turn: seat 2 reads IN, one street past its fold ⇒ cross-street conflict ⇒ taints + withheld.
+        assert_eq!(
+            t.observe(&turn_frame(Some(true))),
+            FrameOutcome::Inconclusive
+        );
+        // F3,F4 turn (Pass): seat 2 reads OUT again. Its out-reads would normally corroborate the fold
+        // and make F4 Reconciled — but the hand is tainted, so it stays non-actionable.
+        assert_eq!(
+            t.observe(&turn_frame(Some(false))),
+            FrameOutcome::Inconclusive
+        );
+        assert_eq!(
+            t.observe(&turn_frame(Some(false))),
+            FrameOutcome::Inconclusive,
+            "a fold disputed across a street must never corroborate into an actionable frame"
+        );
+    }
+
+    #[test]
+    fn a_bet_is_not_attributed_to_a_seat_disputing_its_fold() {
+        // Finding 2 (review #6): while a seat's fold is being disputed (tracked OUT, reading in but not
+        // yet confirmed over FOLD_CONFIRM_FRAMES), the tracker must NOT attribute a bet to it — that
+        // would leave a Fold followed by a bet by the same player, a self-contradictory log the chip
+        // gate can mask. A bet is attributed only once the reversal commits and the seat is tracked in.
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // F1 preflop (pot unread ⇒ Inconclusive): seat 2 folds. Fold@preflop, provisional.
+        let fold = preflop_pot(
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(95.0), Some(5.0), Some(false)),
+                seat("3", Some(90.0), Some(10.0), Some(true)),
+            ],
+            None,
+        );
+        assert_eq!(t.observe(&fold), FrameOutcome::Inconclusive);
+        // F2 preflop: seat 2 reads back IN with a RAISED bet (stack 95→40, bet 60). The reversal is
+        // unconfirmed (1 in-read), so the seat stays OUT and its bet must NOT be attributed. With no
+        // bet attributed, the seat's dropped stack (40, tracked folded) contradicts the chip gate, so
+        // the frame is withheld as Failed (rolled back). Were the bet wrongly attributed, it would mask
+        // that contradiction and let the self-contradictory log (Fold then bet) reconcile.
+        let dispute_bet = preflop_pot(
+            vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)),
+                seat("2", Some(40.0), Some(60.0), Some(true)),
+                seat("3", Some(90.0), Some(10.0), Some(true)),
+            ],
+            None,
+        );
+        assert_eq!(t.observe(&dispute_bet), FrameOutcome::Failed);
+        assert_eq!(
+            t.actions(),
+            &[a("2", 0, ActKind::Fold, None, None)],
+            "a bet must never be attributed to a seat still tracked folded: {:?}",
             t.actions()
         );
     }
@@ -1626,7 +2282,9 @@ mod tests {
             t.observe(&clean_preflop(&["Ah", "Kd"])),
             FrameOutcome::NewHand
         );
-        // seat 2 folds (complete, reconciles): only its SB is in.
+        // seat 2 folds (complete, chip-consistent). The fold is recorded but not yet confirmed (1 of
+        // FOLD_CONFIRM_FRAMES out-reads) ⇒ the frame is withheld (Inconclusive); the contradiction
+        // below is caught regardless of fold confirmation.
         assert_eq!(
             t.observe(&preflop_pot(
                 vec![
@@ -1636,7 +2294,7 @@ mod tests {
                 ],
                 Some(15.0),
             )),
-            FrameOutcome::Reconciled
+            FrameOutcome::Inconclusive
         );
         // the folded seat's stack now implies 50 chips left it (not the 5 it committed), with its
         // BET unread and the POT unread so only the stack invariant can catch it.
