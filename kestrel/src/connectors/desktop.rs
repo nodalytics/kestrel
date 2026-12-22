@@ -36,9 +36,15 @@
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
+//!     # optional white-italic (pot) path: own italic template set + colour-frame white isolation.
+//!     italic_digits_dir: "templates/pot_digits"
+//!     italic_white_min: 240          # min(R,G,B) floor; isolates near-white glyph cores
+//!     italic_spread_max: 45          # max channel spread; drops the orange drop-shadow
 //!     slots:
-//!       pot:     [600, 300, 120, 24] # [x, y, w, h] of each amount on screen
-//!       p1_stack: [188, 436, 94, 23]
+//!       p1_stack: [188, 436, 94, 23] # [x, y, w, h], default `bright` style (white-on-dark)
+//!       pot:                         # the spin pot: white italic on a dark pill
+//!         rect: [658, 290, 32, 19]
+//!         style: white_italic        # reads via italic_digits_dir + the white test
 //! ```
 //!
 //! Routes use an `op` field:
@@ -69,7 +75,7 @@ use serde_json::{json, Value};
 
 use super::card_vision::{CardConfig, CardRecognizer};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
-use super::digit_vision::{DigitConfig, DigitReader};
+use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
 use super::ui_vision::UiMatcher;
@@ -89,6 +95,17 @@ pub(crate) struct RegionInfo {
     y: u32,
     w: u32,
     h: u32,
+}
+
+/// How a number slot is preprocessed before digit recognition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum NumStyle {
+    /// upright white-on-dark font (stacks/bets): bright-Otsu threshold on the grayscale crop.
+    #[default]
+    Bright,
+    /// white italic font with an orange drop-shadow on a dark pill (the ACR spin "Total : N" pot):
+    /// isolated from the COLOUR crop by the per-pixel white test (see [`DigitReader::read_white_italic`]).
+    WhiteItalic,
 }
 
 /// one configured lobby row for the `list` op: a static game label plus optional
@@ -412,7 +429,15 @@ pub struct StateReader {
     card_recognizer: Option<CardRecognizer>,
     card_slots: Vec<(String, RegionInfo)>,
     number_reader: Option<DigitReader>,
-    number_slots: Vec<(String, RegionInfo)>,
+    /// number slots, each with the preprocessing style selecting which reader reads it. A
+    /// `WhiteItalic` slot (the pot) reads through `italic_number_reader`; all others through
+    /// `number_reader`.
+    number_slots: Vec<(String, RegionInfo, NumStyle)>,
+    /// reader for `WhiteItalic` number slots (italic pot digits). `None` ⇒ no `italic_digits_dir`
+    /// configured, so any `WhiteItalic` slot reads null (a safe reject).
+    italic_number_reader: Option<DigitReader>,
+    /// white-isolation preprocessing for the `WhiteItalic` path.
+    italic_prep: ItalicPrep,
     /// per-seat number slots assembled into the `players` array (empty ⇒ no `players` key)
     seats: Vec<SeatCfg>,
     /// card slots emitted as the `hole` code array (empty ⇒ no `hole` key)
@@ -1157,9 +1182,14 @@ impl StateReader {
             }
         }
 
-        // optional number recognition: a digit template dir + named number slots (stacks/pot/bets)
+        // optional number recognition: a digit template dir + named number slots (stacks/pot/bets).
+        // A slot is `[x,y,w,h]` (the default `bright` style), or `{rect: [x,y,w,h], style: ...}` to
+        // select a preprocessing style. `white_italic` (the ACR spin pot) reads through a SEPARATE
+        // `italic_digits_dir` template set + the colour-frame white test.
         let mut number_reader = None;
-        let mut number_slots = Vec::new();
+        let mut number_slots: Vec<(String, RegionInfo, NumStyle)> = Vec::new();
+        let mut italic_number_reader = None;
+        let mut italic_prep = ItalicPrep::default();
         if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
             let digits_dir = nums
                 .get("digits_dir")
@@ -1175,9 +1205,51 @@ impl StateReader {
             let reader = DigitReader::load(std::path::Path::new(digits_dir), cfg)
                 .map_err(|e| format!("{name}: {e}"))?;
             number_reader = Some(reader);
+
+            // optional white-italic (pot) reader: its own italic template set + acceptance, and the
+            // colour-frame white-isolation params.
+            if let Some(idir) = nums.get("italic_digits_dir").and_then(Value::as_str) {
+                let mut icfg = DigitConfig::default();
+                if let Some(v) = nums.get("italic_threshold").and_then(Value::as_f64) {
+                    icfg.threshold = v;
+                }
+                if let Some(v) = nums.get("italic_margin").and_then(Value::as_f64) {
+                    icfg.margin = v;
+                }
+                italic_number_reader = Some(
+                    DigitReader::load(std::path::Path::new(idir), icfg)
+                        .map_err(|e| format!("{name}: {e}"))?,
+                );
+            }
+            if let Some(v) = nums.get("italic_white_min").and_then(Value::as_u64) {
+                italic_prep.white_min = v.min(255) as u8;
+            }
+            if let Some(v) = nums.get("italic_spread_max").and_then(Value::as_u64) {
+                italic_prep.spread_max = v.min(255) as u8;
+            }
+
             if let Some(slots) = nums.get("slots").and_then(Value::as_object) {
                 for (sname, r) in slots.iter() {
-                    let a = r.as_array().ok_or_else(|| {
+                    // accept `[x,y,w,h]` (bright) or `{rect: [x,y,w,h], style: "white_italic"}`.
+                    let (rect_val, style) = match r {
+                        Value::Object(o) => {
+                            let style = match o.get("style").and_then(Value::as_str) {
+                                None | Some("bright") => NumStyle::Bright,
+                                Some("white_italic") => NumStyle::WhiteItalic,
+                                Some(other) => {
+                                    return Err(format!(
+                                        "{name}: number slot {sname} unknown style {other:?}"
+                                    ))
+                                }
+                            };
+                            let rect = o.get("rect").ok_or_else(|| {
+                                format!("{name}: number slot {sname} object needs a `rect`")
+                            })?;
+                            (rect.clone(), style)
+                        }
+                        other => (other.clone(), NumStyle::Bright),
+                    };
+                    let a = rect_val.as_array().ok_or_else(|| {
                         format!("{name}: number slot {sname} must be [x, y, w, h]")
                     })?;
                     if a.len() != 4 {
@@ -1191,9 +1263,19 @@ impl StateReader {
                             w: get_int(&a[2])? as u32,
                             h: get_int(&a[3])? as u32,
                         },
+                        style,
                     ));
                 }
                 number_slots.sort_by(|a, b| a.0.cmp(&b.0));
+            }
+            // a white_italic slot needs the italic template set — fail fast rather than read a
+            // permanent null.
+            if number_slots.iter().any(|s| s.2 == NumStyle::WhiteItalic)
+                && italic_number_reader.is_none()
+            {
+                return Err(format!(
+                    "{name}: a white_italic number slot needs numbers.italic_digits_dir"
+                ));
             }
         }
 
@@ -1261,6 +1343,8 @@ impl StateReader {
             card_slots,
             number_reader,
             number_slots,
+            italic_number_reader,
+            italic_prep,
             seats,
             hole_slots,
             board_slots,
@@ -1338,20 +1422,31 @@ impl StateReader {
                 });
             }
         }
-        if let Some(reader) = self.number_reader.as_ref() {
-            for (name, slot) in &self.number_slots {
-                if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
-                    doc["numbers"][name] = json!({"error": "slot out of frame bounds"});
-                    continue;
-                }
-                let crop = imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
-                let r = reader.read(&crop);
-                doc["numbers"][name] = json!({
-                    "value": r.value,
-                    "text": r.text,
-                    "reliable": r.reliable,
-                });
+        for (name, slot, style) in &self.number_slots {
+            if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                doc["numbers"][name] = json!({"error": "slot out of frame bounds"});
+                continue;
             }
+            // dispatch on preprocessing style. `Bright` reads the grayscale crop; `WhiteItalic` (the
+            // pot) reads the COLOUR crop through the italic reader. A `WhiteItalic` slot with no colour
+            // frame (the grayscale-only read path) or no italic reader yields null — a safe reject,
+            // never a fabricated value.
+            let reading = match style {
+                NumStyle::Bright => self.number_reader.as_ref().map(|rd| {
+                    rd.read(&imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image())
+                }),
+                NumStyle::WhiteItalic => match (self.italic_number_reader.as_ref(), color) {
+                    (Some(rd), Some(c)) => {
+                        let crop = imageops::crop_imm(c, slot.x, slot.y, slot.w, slot.h).to_image();
+                        Some(rd.read_white_italic(&crop, self.italic_prep))
+                    }
+                    _ => None,
+                },
+            };
+            doc["numbers"][name] = match reading {
+                Some(r) => json!({ "value": r.value, "text": r.text, "reliable": r.reliable }),
+                None => json!({ "value": Value::Null, "text": "", "reliable": false }),
+            };
         }
         // semantic shaping: each key is omitted when its config is empty (keeps non-poker specs
         // unchanged), so a key is present only when the spec asked for it.
@@ -2311,6 +2406,8 @@ mod shape_tests {
             card_slots: vec![],
             number_reader: None,
             number_slots: vec![],
+            italic_number_reader: None,
+            italic_prep: ItalicPrep::default(),
             seats: vec![
                 SeatCfg {
                     id: "1".into(),
@@ -2351,6 +2448,8 @@ mod shape_tests {
             card_slots: vec![],
             number_reader: None,
             number_slots: vec![],
+            italic_number_reader: None,
+            italic_prep: ItalicPrep::default(),
             seats: vec![
                 SeatCfg {
                     id: "1".into(),
@@ -2453,6 +2552,8 @@ mod ui_tests {
             card_slots: vec![],
             number_reader: None,
             number_slots: vec![],
+            italic_number_reader: None,
+            italic_prep: ItalicPrep::default(),
             seats: vec![],
             hole_slots: vec![],
             board_slots: vec![],
@@ -2541,6 +2642,8 @@ mod ui_tests {
             card_slots: vec![],
             number_reader: None,
             number_slots: vec![],
+            italic_number_reader: None,
+            italic_prep: ItalicPrep::default(),
             seats: vec![],
             hole_slots: vec![],
             board_slots: vec![],
@@ -2920,6 +3023,8 @@ mod operate_tests {
             card_slots: vec![],
             number_reader: None,
             number_slots: vec![],
+            italic_number_reader: None,
+            italic_prep: ItalicPrep::default(),
             seats: vec![SeatCfg {
                 id: "1".into(),
                 stack_slot: "p1_stack".into(),
