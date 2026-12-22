@@ -30,12 +30,18 @@ transport:
     # ACR spin/VM skin: crop the suit pip straight off the card (glance's "simulator" profile).
     # The generic corner walk clips the pip on these tight card rects and misreads the suit.
     profile: simulator
+    # Suits separate first by COLOUR, then by shape. The reader classifies each suit crop red vs
+    # black (hue/value, ignoring the white card and green felt) off the colour frame and restricts
+    # the shape match to that colour class, so a suit can NEVER read the wrong colour (a black spade
+    # can never come out a red heart). Within a colour class the shape (d<->h, c<->s) must still
+    # clear the threshold + margin below.
     # Money-safe acceptance, tuned against the capture set (zero-wrong gate):
     #  - suit_threshold 0.92: the committed suit templates were harvested from full BOARD pips, so a
-    #    correctly-read board suit scores ~1.0. The hero cards are cropped off at the name banner, so
-    #    only a tiny corner pip remains and the best (wrong) hero suit match tops out at 0.889 — well
-    #    below 0.92, so hero suits REJECT (null) rather than misread. Raising this is the fix that
-    #    turns the one wrong read (6d->6c) into a safe reject.
+    #    correctly-read board suit scores ~1.0 and reads. The hero cards are clipped at the name
+    #    banner, leaving only a tiny corner pip: colour reads the hero pip correctly (red/black), but
+    #    the clipped pip's within-pair SHAPE is unreliable (tops ~0.77), below 0.92, so HERO suits
+    #    REJECT (null) rather than risk a within-colour misread (e.g. a diamond read as a heart).
+    #    Hero holes are therefore a deliberate safe reject — do not lower this to force them.
     #  - rank_threshold/rank_floor 0.85: bare felt / watermark produced stray rank matches up to 0.847
     #    (board slots on a preflop table); 0.85 rejects those while every real rank here reads >= 0.86.
     rank_threshold: 0.85

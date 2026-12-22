@@ -226,14 +226,6 @@ impl VncBackend {
         }
     }
 
-    /// Refresh and return a copy of the current framebuffer as an RGB image.
-    fn capture_rgb(&mut self) -> Result<RgbImage, String> {
-        self.refresh()?;
-        self.frame
-            .clone()
-            .ok_or_else(|| "vnc: no framebuffer available".to_string())
-    }
-
     fn pointer(&mut self, mask: u8, x: u16, y: u16) -> Result<(), String> {
         self.client
             .send_pointer_event(mask, x, y)
@@ -242,8 +234,13 @@ impl VncBackend {
 }
 
 impl GuiBackend for VncBackend {
-    fn capture_gray(&mut self) -> Result<GrayImage, String> {
-        Ok(DynamicImage::ImageRgb8(self.capture_rgb()?).to_luma8())
+    /// Refresh and return a copy of the current framebuffer as an RGB image. (`capture_gray` uses
+    /// the trait default, deriving luma from this.)
+    fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+        self.refresh()?;
+        self.frame
+            .clone()
+            .ok_or_else(|| "vnc: no framebuffer available".to_string())
     }
 
     fn save_debug_capture(&mut self) -> Result<String, String> {

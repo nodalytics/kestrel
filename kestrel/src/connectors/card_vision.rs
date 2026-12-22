@@ -9,7 +9,9 @@
 //! - rank: 4 candidate crops → `normalize_rank_glyph` (resize 4× → gaussian → Otsu-inv →
 //!   connected-components filter + top-row grow → fit 64×64) → Dice vs 64×64 templates.
 //! - suit: corner → lower 60% → 3 crops → `normalize_suit_symbol` (largest blob → fit 64×64)
-//!   → `0.4·Dice + 0.6·(1/(1+5·Hu-I1))` vs 64×64 templates.
+//!   → `0.4·Dice + 0.6·(1/(1+5·Hu-I1))` vs 64×64 templates. When the colour crop is available
+//!   (`recognize_color`), each pip is first classified red vs black ([`detect_suit_color`]) and the
+//!   shape match is restricted to that colour class, so a suit can never read the wrong colour.
 //!
 //! Templates are 64×64 grayscale glyph images (black glyph on white), one directory for
 //! ranks, one for suits; the label is the file name up to the first `_` (rank `T` → `10`).
@@ -18,7 +20,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use image::{imageops, imageops::FilterType, GrayImage, Luma};
+use image::{imageops, imageops::FilterType, DynamicImage, GrayImage, Luma, RgbImage};
 use imageproc::contrast::otsu_level;
 use imageproc::region_labelling::{connected_components, Connectivity};
 
@@ -132,7 +134,18 @@ impl CardRecognizer {
     }
 
     /// recognise one card crop (grayscale, the whole card). Rejected halves come back `None`.
+    /// Suits are matched on the grayscale shape alone (no colour gating); prefer
+    /// [`recognize_color`](Self::recognize_color) when the colour crop is available.
     pub fn recognize(&self, card: &GrayImage) -> RecognizedCard {
+        self.recognize_color(card, None)
+    }
+
+    /// recognise one card crop, optionally colour-gating the suit read. `gray` is the grayscale
+    /// card (ranks + shape matching); `color`, when supplied, is the SAME card crop in colour,
+    /// used only to classify each suit pip red vs black so the shape match is restricted to that
+    /// colour class (see [`read_suit`]). Ranks are unaffected. Rejected halves come back `None`.
+    pub fn recognize_color(&self, gray: &GrayImage, color: Option<&RgbImage>) -> RecognizedCard {
+        let card = gray;
         let mut out = RecognizedCard::default();
 
         let rr = read_rank(card, &self.ranks);
@@ -146,7 +159,7 @@ impl CardRecognizer {
             }
         }
 
-        let sr = read_suit(card, &self.suits, self.cfg.profile);
+        let sr = read_suit(card, color, &self.suits, self.cfg.profile);
         if let Some(top) = sr.first() {
             let margin = top.1 - sr.get(1).map(|s| s.1).unwrap_or(0.0);
             out.suit_confidence = top.1;
@@ -413,11 +426,124 @@ fn rank_scores(best: BTreeMap<String, f64>) -> Vec<(String, f64)> {
     r
 }
 
+// ---- suit colour -----------------------------------------------------------
+//
+// Suits separate first by COLOUR, then by shape. On the clipped ACR hero card the suit pip merges
+// with the rank glyph in grayscale, so a grayscale-only reader can misidentify the suit SHAPE
+// (a prior hero-suit harvest produced rank glyphs: diamond→"6", heart→"3"). But the rank and suit
+// share colour, so even a crop that caught the rank glyph still yields red vs black reliably.
+// Restricting the shape match to the crop's colour class makes a cross-colour misread (a black
+// spade read as a red heart) impossible — the within-pair shape (d↔h, c↔s) is then the only
+// remaining discriminator, guarded by the suit threshold + margin.
+
+/// The ink colour of a suit pip: red (hearts/diamonds) vs black (clubs/spades). `Unknown` when the
+/// crop shows too little coloured ink to decide, or the red/black split is ambiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuitColor {
+    Red,
+    Black,
+    Unknown,
+}
+
+/// The colour class a suit label belongs to; `None` for a non-suit label.
+pub fn suit_color_of(label: &str) -> Option<SuitColor> {
+    match label {
+        "hearts" | "diamonds" => Some(SuitColor::Red),
+        "clubs" | "spades" => Some(SuitColor::Black),
+        _ => None,
+    }
+}
+
+/// RGB → OpenCV-convention HSV (`H` in 0..180, `S`/`V` in 0..255), matching the 8-bit `cvtColor`
+/// glance's classifier used, so the ported thresholds carry over unchanged.
+fn rgb_to_hsv_opencv(px: &image::Rgb<u8>) -> (f64, f64, f64) {
+    let (r, g, b) = (px[0] as f64, px[1] as f64, px[2] as f64);
+    let v = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = v - min;
+    let s = if v <= 0.0 { 0.0 } else { 255.0 * delta / v };
+    let h = if delta <= 0.0 {
+        0.0
+    } else {
+        let hd = if v == r {
+            60.0 * (g - b) / delta
+        } else if v == g {
+            120.0 + 60.0 * (b - r) / delta
+        } else {
+            240.0 + 60.0 * (r - g) / delta
+        };
+        let hd = if hd < 0.0 { hd + 360.0 } else { hd };
+        hd / 2.0 // fit into OpenCV's 0..180
+    };
+    (h, s, v)
+}
+
+/// Classify the dominant ink colour of a suit crop. Ported from glance's strict
+/// `detect_suit_color`: count red vs dark pixels in OpenCV-convention HSV, which ignores the white
+/// card body and the green felt (both fall outside the red and dark bands), then decide by the
+/// red fraction with a strict band — an in-between split is `Unknown` (a safe non-decision), never
+/// a guess. Robust to the felt/card background because only coloured-ink pixels are counted.
+pub fn detect_suit_color(rgb: &RgbImage) -> SuitColor {
+    let (mut red, mut black) = (0u64, 0u64);
+    for px in rgb.pixels() {
+        let (h, s, v) = rgb_to_hsv_opencv(px);
+        // red: hue in the two wrap-around red bands, with enough saturation and value.
+        if (h <= 12.0 || h >= 165.0) && s >= 80.0 && v >= 60.0 {
+            red += 1;
+        } else if s <= 70.0 && v <= 120.0 {
+            // dark (near-black) ink: low saturation and low value.
+            black += 1;
+        }
+    }
+    let total = red + black;
+    if total < 10 {
+        return SuitColor::Unknown;
+    }
+    let ratio = red as f64 / total as f64;
+    if ratio >= 0.80 {
+        SuitColor::Red
+    } else if ratio <= 0.20 {
+        SuitColor::Black
+    } else {
+        SuitColor::Unknown
+    }
+}
+
 // ---- suit -----------------------------------------------------------------
 
 fn extract_corner(card: &GrayImage) -> Option<GrayImage> {
     let corner = crop_relative(card, 0.02, 0.02, 0.65, 0.65)?;
     Some(resize_scale(&corner, 3.0, 3.0, FilterType::CatmullRom))
+}
+
+/// card-relative crop of a colour image (same truncating math as the grayscale [`crop_relative`]).
+fn crop_relative_rgb(img: &RgbImage, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<RgbImage> {
+    let (w, h) = (img.width(), img.height());
+    let x1 = (((w as f64) * x1) as i64).clamp(0, w as i64) as u32;
+    let x2 = (((w as f64) * x2) as i64).clamp(0, w as i64) as u32;
+    let y1 = (((h as f64) * y1) as i64).clamp(0, h as i64) as u32;
+    let y2 = (((h as f64) * y2) as i64).clamp(0, h as i64) as u32;
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+    Some(imageops::crop_imm(img, x1, y1, x2 - x1, y2 - y1).to_image())
+}
+
+/// the colour suit-pip crops for the `Simulator` profile — the SAME card-relative fractions as the
+/// grayscale [`suit_candidate_crops`], so the colour classification lines up with the shape match.
+/// Empty for `Generic` (the corner walk is not colour-gated; its callers fall back to the gray path).
+fn suit_candidate_crops_rgb(card: &RgbImage, profile: SuitProfile) -> Vec<RgbImage> {
+    if profile == SuitProfile::Simulator {
+        return [
+            (0.04, 0.24, 0.40, 0.46),
+            (0.02, 0.23, 0.43, 0.48),
+            (0.23, 0.43, 0.77, 0.79),
+        ]
+        .iter()
+        .filter_map(|(x1, y1, x2, y2)| crop_relative_rgb(card, *x1, *y1, *x2, *y2))
+        .collect();
+    }
+    Vec::new()
 }
 
 fn suit_candidate_crops(card: &GrayImage, profile: SuitProfile) -> Vec<GrayImage> {
@@ -571,12 +697,49 @@ fn symbol_similarity(symbol: &GrayImage, templ: &GrayImage) -> f64 {
 }
 
 /// best combined score per suit label, ranked high to low.
+///
+/// When `color` is supplied (the colour frame for the same card) and the profile crops the pip
+/// directly (`Simulator`), each crop is first classified red vs black and the shape match is
+/// restricted to that colour class — so a suit can never be read as the wrong colour. An `Unknown`
+/// colour (too little ink, or ambiguous) falls back to matching every suit, exactly as the
+/// grayscale-only path does; and when `color` is `None`, the behaviour is the original gray path.
 fn read_suit(
     card: &GrayImage,
+    color: Option<&RgbImage>,
     templates: &[(String, GrayImage)],
     profile: SuitProfile,
 ) -> Vec<(String, f64)> {
     let mut best: BTreeMap<String, f64> = BTreeMap::new();
+    // colour-gated path: a colour frame AND a profile that crops the pip directly off the card.
+    if let Some(rgb) = color {
+        let crops = suit_candidate_crops_rgb(rgb, profile);
+        if !crops.is_empty() {
+            for crop_rgb in crops {
+                let klass = detect_suit_color(&crop_rgb);
+                // derive the shape input from the SAME colour crop, so it is byte-identical to the
+                // grayscale path (luma-of-crop == crop-of-luma) — the board shape read is unchanged.
+                let gray_crop = DynamicImage::ImageRgb8(crop_rgb).to_luma8();
+                let sym = match normalize_suit_symbol(&gray_crop) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                for (label, timg) in templates {
+                    // restrict to the crop's colour class; an Unknown colour scores every suit
+                    // (same as the gray path), so a non-decision never drops a readable suit.
+                    if klass != SuitColor::Unknown && suit_color_of(label) != Some(klass) {
+                        continue;
+                    }
+                    let s = symbol_similarity(&sym, timg);
+                    let e = best.entry(label.clone()).or_insert(-1.0);
+                    if s > *e {
+                        *e = s;
+                    }
+                }
+            }
+            return rank_scores(best);
+        }
+    }
+    // grayscale shape-only fallback: no colour frame, or the Generic corner-walk profile.
     for crop in suit_candidate_crops(card, profile) {
         let sym = match normalize_suit_symbol(&crop) {
             Some(s) => s,
@@ -745,6 +908,113 @@ mod tests {
         assert!(
             generic.is_empty() || generic[0].dimensions() != (29, 25),
             "generic path must not produce the simulator crop"
+        );
+    }
+
+    // ---- suit colour classifier -------------------------------------------
+
+    /// an RGB crop: a `size`×`size` field of `bg`, with a centred `blob`×`blob` square of `fg`.
+    fn rgb_crop(size: u32, bg: [u8; 3], fg: [u8; 3], blob: u32) -> RgbImage {
+        let mut im = RgbImage::from_pixel(size, size, image::Rgb(bg));
+        let off = (size - blob) / 2;
+        for y in 0..blob {
+            for x in 0..blob {
+                im.put_pixel(off + x, off + y, image::Rgb(fg));
+            }
+        }
+        im
+    }
+
+    const WHITE: [u8; 3] = [245, 245, 245];
+    const FELT: [u8; 3] = [30, 110, 60]; // ACR green felt
+    const RED_INK: [u8; 3] = [200, 25, 30];
+    const BLACK_INK: [u8; 3] = [20, 20, 22];
+
+    #[test]
+    fn suit_color_of_maps_red_and_black() {
+        assert_eq!(suit_color_of("hearts"), Some(SuitColor::Red));
+        assert_eq!(suit_color_of("diamonds"), Some(SuitColor::Red));
+        assert_eq!(suit_color_of("clubs"), Some(SuitColor::Black));
+        assert_eq!(suit_color_of("spades"), Some(SuitColor::Black));
+        assert_eq!(suit_color_of("joker"), None);
+    }
+
+    #[test]
+    fn red_pip_on_white_is_red() {
+        let crop = rgb_crop(32, WHITE, RED_INK, 16);
+        assert_eq!(detect_suit_color(&crop), SuitColor::Red);
+    }
+
+    #[test]
+    fn black_pip_on_white_is_black() {
+        let crop = rgb_crop(32, WHITE, BLACK_INK, 16);
+        assert_eq!(detect_suit_color(&crop), SuitColor::Black);
+    }
+
+    #[test]
+    fn red_pip_on_green_felt_is_red() {
+        // the glyph sits on felt (a board pip), not white — colour must still read from the ink.
+        let crop = rgb_crop(32, FELT, RED_INK, 16);
+        assert_eq!(detect_suit_color(&crop), SuitColor::Red);
+    }
+
+    #[test]
+    fn black_pip_on_green_felt_is_black() {
+        let crop = rgb_crop(32, FELT, BLACK_INK, 16);
+        assert_eq!(detect_suit_color(&crop), SuitColor::Black);
+    }
+
+    #[test]
+    fn bare_white_is_unknown() {
+        // no ink at all -> too few coloured pixels to decide -> a safe non-decision, never a guess.
+        let crop = RgbImage::from_pixel(32, 32, image::Rgb(WHITE));
+        assert_eq!(detect_suit_color(&crop), SuitColor::Unknown);
+    }
+
+    #[test]
+    fn bare_felt_is_unknown() {
+        let crop = RgbImage::from_pixel(32, 32, image::Rgb(FELT));
+        assert_eq!(detect_suit_color(&crop), SuitColor::Unknown);
+    }
+
+    #[test]
+    fn half_red_half_black_is_unknown() {
+        // an ambiguous split (equal red and black ink) sits inside the strict band -> Unknown.
+        let mut crop = RgbImage::from_pixel(32, 32, image::Rgb(WHITE));
+        for y in 0..32 {
+            for x in 0..32 {
+                let ink = if x < 16 { RED_INK } else { BLACK_INK };
+                crop.put_pixel(x, y, image::Rgb(ink));
+            }
+        }
+        assert_eq!(detect_suit_color(&crop), SuitColor::Unknown);
+    }
+
+    #[test]
+    fn colour_gating_restricts_candidates_to_the_colour_class() {
+        // A red pip must only ever be scored against RED suit templates, so a black suit can never
+        // win on shape alone. Build a card whose simulator suit-crop region is a solid red blob and
+        // give the recognizer one template per suit; the colour-gated suit read must score only the
+        // red suits (diamonds/hearts) — clubs/spades are excluded before shape matching.
+        let mut card = RgbImage::from_pixel(100, 140, image::Rgb(WHITE));
+        // the first simulator crop is card-relative {0.04,0.24,0.40,0.46} -> x[4..40) y[33..64).
+        for y in 33..64 {
+            for x in 4..40 {
+                card.put_pixel(x, y, image::Rgb(RED_INK));
+            }
+        }
+        let gray = image::DynamicImage::ImageRgb8(card.clone()).to_luma8();
+        let templates: Vec<(String, GrayImage)> = ["clubs", "diamonds", "hearts", "spades"]
+            .iter()
+            .map(|s| ((*s).to_string(), fit_to_canvas(&solid_square(20, 255))))
+            .collect();
+        let scores = read_suit(&gray, Some(&card), &templates, SuitProfile::Simulator);
+        assert!(!scores.is_empty(), "a red pip should score the red suits");
+        assert!(
+            scores
+                .iter()
+                .all(|(l, _)| suit_color_of(l) == Some(SuitColor::Red)),
+            "colour gating must exclude black suits from a red crop, got {scores:?}"
         );
     }
 
