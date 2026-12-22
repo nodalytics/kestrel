@@ -133,6 +133,9 @@ highest number it holds.
   with what it lacks, oldest first for each Kestrel, up to 5,000 records in messages of up to 500.
 - **Live events.** `POST /v1/gossip/live {"topic", "data"}` sends an event to the whole fleet: signed by its author,
   delivered once to every Kestrel (by its id), relayed up to six hops, never stored.
+- **In-play hands.** A session emits a live event on the `inplay` topic the moment its hole cards are visible:
+  a co-seated Kestrel pins those exact two cards in its search for that one hand — never a range, and nothing
+  leaks into another hand. The in-play log lines never print cards unless `KESTREL_INPLAY_CARDS` is set.
 
 Everything gossip does goes into the Kestrel's own event stream (`GET /v1/events`, the WebSocket's `subscribe`) as
 `{"type": "gossip", "event": ...}`: `record` (kind, key, origin), `peer` (up or down) and `live` (topic, data).
