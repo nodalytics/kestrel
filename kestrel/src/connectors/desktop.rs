@@ -70,6 +70,7 @@ use serde_json::{json, Value};
 use super::card_vision::{CardConfig, CardRecognizer};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader};
+use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
 use super::ui_vision::UiMatcher;
 
@@ -83,7 +84,7 @@ struct TemplateInfo {
 
 /// a named screen region
 #[derive(Clone, Copy, Debug)]
-struct RegionInfo {
+pub(crate) struct RegionInfo {
     x: u32,
     y: u32,
     w: u32,
@@ -393,6 +394,11 @@ pub struct DesktopTransport {
     hero: String,
     /// chip tolerance when confirming a raise landed (the read bet must be within this of the ask)
     verify_tol: f64,
+    /// optional action-log synthesizer (Phase 1b-ii, M2). `Some` only when the spec has a
+    /// `transport.tracker` section; then every `state` op additively emits the synthesized
+    /// `hand`/`actions` and rewrites `players[].stack` to the frozen pre-blind value. `None` ⇒ the
+    /// state doc is byte-identical to M1 (other desktop specs are unaffected).
+    tracker: Option<HandTracker>,
 }
 
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
@@ -678,6 +684,29 @@ impl DesktopTransport {
         // verify-after-act check) and the raise-confirm chip tolerance.
         let (control, hero, verify_tol) = parse_control(tr, &spec.name)?;
 
+        // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
+        // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
+        // the state doc stays M1-identical.
+        let tracker = match tr.get("tracker") {
+            None => None,
+            Some(t) => match t.get("chip_tol") {
+                None => Some(HandTracker::default()),
+                // validate the tolerance at LOAD: a non-finite or negative chip_tol would defeat the
+                // reconciliation comparisons (NaN compares false ⇒ nothing ever Fails) — reject it.
+                Some(v) => {
+                    let tol = v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| {
+                            format!(
+                                "transport.tracker.chip_tol must be a finite, non-negative number, got {v}"
+                            )
+                        })?;
+                    Some(HandTracker::with_chip_tol(tol))
+                }
+            },
+        };
+
         Ok(DesktopTransport {
             backend,
             templates,
@@ -691,6 +720,7 @@ impl DesktopTransport {
             control,
             hero,
             verify_tol,
+            tracker,
         })
     }
 
@@ -773,6 +803,12 @@ impl DesktopTransport {
             ) {
                 doc["button"] = json!(seat);
             }
+        }
+        // action-log synthesis (M2): parse the shaped doc, advance the tracker, and write the
+        // synthesized hand/actions/pre-blind stacks back ADDITIVELY. Only when a tracker is
+        // configured — otherwise the doc is byte-identical to M1.
+        if let Some(tracker) = self.tracker.as_mut() {
+            emit_tracker(&mut doc, tracker);
         }
         Ok(doc)
     }
@@ -859,15 +895,40 @@ impl DesktopTransport {
 
         // re-read the table now, so the move is planned and confirmed against a fresh frame.
         let before = self.read_state()?;
+        // fail-closed (security review #2/#3): with the action-log synthesizer active, act ONLY on a
+        // POSITIVELY reconciled frame of a hand in play (NewHand/Reconciled) — never on an
+        // Inconclusive (felt reads incomplete), Failed (contradicted the felt) or NoHand frame, and
+        // never merely because the emitted hand id is non-null. Refuse BEFORE planning any GUI action.
+        //
+        // NOT covered here (documented live-loop prerequisite — see the PR body): binding the action
+        // to the hand id + action count the DECISION was made on, so a hand that ADVANCED between
+        // the decision and the click is refused. That TOCTOU binding needs the SESSION to pass the
+        // decided values through the act route; the session side is not built in this read-only
+        // milestone, so the act path is NOT "live-ready" until it lands.
+        if let Some(tracker) = self.tracker.as_ref() {
+            let outcome = tracker.last_outcome();
+            if !act_outcome_ok(outcome) {
+                return Err(format!(
+                    "refusing to act: this frame is not a positively reconciled hand in play ({outcome:?})"
+                ));
+            }
+        }
         can_act_now(&before)?;
 
         // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
         // a bad size fails the whole op rather than half-typing the bet field.
         let bet_text = match mv {
-            Move::RaiseTo(size) => Some(format_bet_size(
-                size,
-                hero_num(&before, &self.hero, "stack"),
-            )?),
+            Move::RaiseTo(size) => {
+                // a raise-TO is sized against the all-in street total (chips in front + stack
+                // behind). Both must be read — refuse to type a bet we cannot size (security #1).
+                let current_bet = hero_num(&before, &self.hero, "bet").ok_or(
+                    "raise needs the hero's current bet to size against, which did not read",
+                )?;
+                let stack_behind = hero_num(&before, &self.hero, "stack").ok_or(
+                    "raise needs the hero's live stack to size against, which did not read",
+                )?;
+                Some(format_bet_size(size, current_bet, stack_behind)?)
+            }
             _ => None,
         };
         let actions = plan_actions(&mv, &targets, bet_text.as_deref())?;
@@ -1155,10 +1216,26 @@ impl StateReader {
                     .ok_or_else(|| format!("{name}: seats[{i}].stack missing"))?
                     .to_string();
                 let bet_slot = o.get("bet").and_then(Value::as_str).map(str::to_string);
+                // optional `active: [x,y,w,h]` — the seat's hole-card region for the in-hand read.
+                let active_slot = match o.get("active") {
+                    None => None,
+                    Some(v) => {
+                        let a = v.as_array().filter(|a| a.len() == 4).ok_or_else(|| {
+                            format!("{name}: seats[{i}].active must be [x,y,w,h]")
+                        })?;
+                        Some(RegionInfo {
+                            x: get_int(&a[0])? as u32,
+                            y: get_int(&a[1])? as u32,
+                            w: get_int(&a[2])? as u32,
+                            h: get_int(&a[3])? as u32,
+                        })
+                    }
+                };
                 seats.push(SeatCfg {
                     id,
                     stack_slot,
                     bet_slot,
+                    active_slot,
                 });
             }
         }
@@ -1280,7 +1357,27 @@ impl StateReader {
         // unchanged), so a key is present only when the spec asked for it.
         let null = Value::Null;
         if !self.seats.is_empty() {
-            let players = shape_players(doc.get("numbers").unwrap_or(&null), &self.seats);
+            let mut players = shape_players(doc.get("numbers").unwrap_or(&null), &self.seats);
+            // per-seat in-hand/folded read (M2): only for seats with an `active` hole-card region;
+            // seats without one stay M1-identical (no `in_hand` key). An out-of-frame or ambiguous
+            // read is `null` (withheld), never a confident wrong flag — money-safe (design §7).
+            if let Some(arr) = players.as_array_mut() {
+                for (entry, seat) in arr.iter_mut().zip(self.seats.iter()) {
+                    let Some(slot) = &seat.active_slot else {
+                        continue;
+                    };
+                    let v = if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
+                        Value::Null
+                    } else {
+                        let crop =
+                            imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                        shape_seat_active(&crop).map_or(Value::Null, Value::Bool)
+                    };
+                    if let Some(o) = entry.as_object_mut() {
+                        o.insert("in_hand".into(), v);
+                    }
+                }
+            }
             doc["players"] = players;
         }
         if !self.hole_slots.is_empty() {
@@ -1321,6 +1418,9 @@ pub struct SeatCfg {
     pub id: String,
     pub stack_slot: String,
     pub bet_slot: Option<String>,
+    /// optional hole-card region (`[x,y,w,h]`) read for the per-seat in-hand/folded signal
+    /// (`seats[].active` in the spec). `None` ⇒ no in-hand read for this seat (M1-unchanged).
+    pub(crate) active_slot: Option<RegionInfo>,
 }
 
 /// a number slot's `value` (`numbers.<slot>.value`), or Null when missing/unreliable.
@@ -1372,6 +1472,178 @@ fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
         })
         .collect();
     Value::Array(arr)
+}
+
+// ---- action-log synthesis bridge (Phase 1b-ii, M2) -----------------------
+// Parse the M1-shaped doc into the pure tracker's `FrameState`, advance the tracker, and write
+// its synthesized outputs back into the doc additively. The tracker itself (hand_tracker.rs) is
+// pure over `FrameState` (no serde, no image); this is the only place the doc shape is coupled to
+// it, so the tracker stays unit-testable with synthetic sequences.
+
+impl FrameState {
+    /// Parse the M1-shaped state doc into the tracker's typed view. Reads the `players` array
+    /// (`id`/`stack`/`bet`/`in_hand`), the `hole`/`board` code arrays, the conventional number
+    /// slots (`pot`/`sb`/`bb`/`ante`) and the scalar `button`. A missing or null field becomes
+    /// `None`/empty — the tracker's guards and the reconciliation gate treat unread inputs as
+    /// inconclusive, never as a value.
+    pub(crate) fn parse(doc: &Value) -> FrameState {
+        let seats = doc
+            .get("players")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|p| SeatFrame {
+                        id: p
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        stack: p.get("stack").and_then(Value::as_f64),
+                        bet: p.get("bet").and_then(Value::as_f64),
+                        in_hand: p.get("in_hand").and_then(Value::as_bool),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let num = |name: &str| {
+            doc.get("numbers")
+                .and_then(|n| n.get(name))
+                .and_then(|s| s.get("value"))
+                .and_then(Value::as_f64)
+        };
+        FrameState {
+            seats,
+            board: code_array(doc.get("board")),
+            hole: code_array(doc.get("hole")),
+            pot: num("pot"),
+            button: doc
+                .get("button")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            sb: num("sb"),
+            bb: num("bb"),
+            ante: num("ante"),
+        }
+    }
+}
+
+/// a doc array of card-code strings → `Vec<String>` (non-strings dropped).
+fn code_array(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// serialize the tracker's actions into the structured codec's shape: `{player, street, kind, to?,
+/// left?}`. `to`/`left` are emitted only when present (never fabricated as 0).
+fn actions_to_json(actions: &[SynthAction]) -> Value {
+    Value::Array(
+        actions
+            .iter()
+            .map(|a| {
+                let mut o = serde_json::Map::new();
+                o.insert("player".into(), json!(a.player));
+                o.insert("street".into(), json!(a.street));
+                o.insert("kind".into(), json!(a.kind.as_str()));
+                if let Some(to) = a.to {
+                    o.insert("to".into(), json!(to));
+                }
+                if let Some(left) = a.left {
+                    o.insert("left".into(), json!(left));
+                }
+                Value::Object(o)
+            })
+            .collect(),
+    )
+}
+
+/// advance the tracker with this frame and write its outputs back into the doc ADDITIVELY: `hand`
+/// (string|null), `actions` (array), and each `players[i].start_stack` set to the frozen pre-blind
+/// value (null until a clean hand). Nothing else in the doc changes.
+///
+/// Two money-safety invariants (security review):
+/// 1. **Live stack preserved.** The frozen pre-blind value is written under a SEPARATE `start_stack`
+///    key; `players[i].stack` keeps the M1 LIVE read. `do_act` caps a raise against the live stack
+///    (`hero_num(doc, "stack")`), so a bet is never sized against the pre-blind ceiling — which would
+///    over-bet beyond the chips the hero has left after committing on earlier streets. The codec maps
+///    its pre-blind `players[].stack` field to `/start_stack`.
+/// 2. **Fail-closed on a non-reconciling frame.** When `observe` reports the frame did not reconcile
+///    with the felt, the hand/actions are WITHHELD (null `hand`, empty `actions`) so the session
+///    idles instead of acting on a log that contradicts the chips on the table.
+fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
+    let fs = FrameState::parse(doc);
+    if matches!(
+        tracker.observe(&fs),
+        FrameOutcome::NewHand | FrameOutcome::Reconciled
+    ) {
+        // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
+        // hand/actions the session may act on.
+        doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
+        doc["actions"] = actions_to_json(tracker.actions());
+    } else {
+        // Inconclusive (a felt read missing/partial — unverified), Failed (contradicts the felt) or
+        // NoHand: withhold the decision inputs so the session idles on a null hand rather than
+        // acting on a log that was not positively reconciled (three-state money-safety invariant).
+        doc["hand"] = Value::Null;
+        doc["actions"] = json!([]);
+    }
+    if let Some(arr) = doc.get_mut("players").and_then(Value::as_array_mut) {
+        for entry in arr.iter_mut() {
+            let id = entry.get("id").and_then(Value::as_str).map(str::to_string);
+            if let (Some(id), Some(o)) = (id, entry.as_object_mut()) {
+                let s = tracker.start_stack(&id);
+                o.insert("start_stack".into(), s.map_or(Value::Null, |v| json!(v)));
+            }
+        }
+    }
+}
+
+// ---- per-seat in-hand / folded read (Phase 1b-ii, M2, action-log synthesizer) ----
+// The action-log synthesizer (hand_tracker.rs) needs to know whether each seat is still IN the
+// hand, so it can record a fold the moment a seat drops out. glance's `TableState::Seat` carried an
+// `in_hand` bool; the M1 reader did not produce one. This is the one new recognition signal M2 adds
+// (design §7). It reads card-back PRESENCE on the seat's hole-card region: a dealt-in seat shows two
+// face-down cards (a solid, card-bright fill covering most of the region); a folded/mucked seat's
+// cards are gone, leaving the dark, near-uniform felt.
+//
+// Money-safety (design §7, A1): the read is confident-or-null. A crop whose card-bright coverage
+// lands in the ambiguous dead-zone returns None — the tracker then treats the seat as UNCHANGED
+// rather than flipping it to folded on a weak read (a false fold drops a live player from the tree).
+// A fold is recorded only on a confident in-hand → out transition.
+//
+// The thresholds below are a calibratable first cut (card backs read brighter than the dark felt in
+// grayscale). They are NOT yet tuned against real spin captures — that is Task 9/VM (design A1, the
+// milestone's riskiest reading dependency); the reconciliation gate (hand_tracker §8.6) is the
+// backstop for a missed or phantom fold until they are.
+
+/// luma above which a pixel counts as "card material" (card backs are brighter than the dark felt).
+const CARD_BACK_LEVEL: u8 = 110;
+/// card-bright coverage at/above which the hole-card region is confidently a dealt-in (two-card) seat.
+const DEALT_IN_MIN: f64 = 0.55;
+/// card-bright coverage at/below which the region is confidently empty felt (folded/mucked).
+const FOLDED_MAX: f64 = 0.20;
+
+/// Read one seat's in-hand state from its hole-card crop: `Some(true)` dealt in, `Some(false)`
+/// folded/mucked, `None` when the card-bright coverage is ambiguous (money-safe: withheld, never a
+/// confident wrong flag). Pure over the crop, so it is unit-testable with synthetic images.
+pub(crate) fn shape_seat_active(crop: &GrayImage) -> Option<bool> {
+    let total = (crop.width() as u64) * (crop.height() as u64);
+    if total == 0 {
+        return None; // nothing to read → withheld
+    }
+    let bright = crop.pixels().filter(|p| p[0] > CARD_BACK_LEVEL).count() as f64;
+    let coverage = bright / total as f64;
+    if coverage >= DEALT_IN_MIN {
+        Some(true) // two card backs cover the region → dealt in
+    } else if coverage <= FOLDED_MAX {
+        Some(false) // only felt → folded/mucked
+    } else {
+        None // ambiguous → withheld (money-safe)
+    }
 }
 
 /// the seat whose anchor is nearest the dealer puck, or `None` when the puck is
@@ -1687,24 +1959,54 @@ fn parse_move(route: &Value) -> Result<Move, String> {
 }
 
 /// clamp a size DOWN to the hero stack when known (never wager more than held); else unchanged.
-fn clamp_to_stack(size: f64, hero_stack: Option<f64>) -> f64 {
-    match hero_stack {
-        Some(s) if s.is_finite() && s > 0.0 && size > s => s,
-        _ => size,
-    }
+/// the all-in ceiling for a raise-TO this street: the chips the hero can have in front at most =
+/// the live stack BEHIND plus what is already IN FRONT this street (`stack + bet`). `None` when
+/// either read is missing — the caller must then refuse to size a raise (never cap against a
+/// missing read). A raise-TO is a street TOTAL, so the stack alone is the wrong unit: it omits the
+/// chips already committed this street.
+fn raise_ceiling(doc: &Value, hero: &str) -> Option<f64> {
+    Some(hero_num(doc, hero, "stack")? + hero_num(doc, hero, "bet")?)
 }
 
-/// format a raise-to size for typing, money-safely: reject a non-finite size or one that rounds to
-/// zero, clamp DOWN to the hero stack (all-in) but never up, and return only digits and at most one
-/// dot so the bet field is never half-typed with a stray character.
-fn format_bet_size(size: f64, hero_stack: Option<f64>) -> Result<String, String> {
+/// Whether the act path may proceed on a frame with this tracker verdict (security review): only a
+/// POSITIVELY reconciled hand in play, or a cleanly-started deal — never an inconclusive, failed, or
+/// no-hand frame, and never inferred merely from a non-null hand id.
+fn act_outcome_ok(o: FrameOutcome) -> bool {
+    matches!(o, FrameOutcome::Reconciled | FrameOutcome::NewHand)
+}
+
+/// format a raise-TO size for typing, money-safely. `current_bet` = chips the hero already has in
+/// front this street; `stack_behind` = the live stack still behind. A raise-TO is a street TOTAL,
+/// capped at the all-in ceiling (`current_bet + stack_behind`) and clamped DOWN to it (never up).
+///
+/// Money-safety (security review, validation-BEFORE-clamp bug): the "above the current bet" test is
+/// applied to the FINAL, clamped-and-rounded amount — not the raw size — so a raise-to that clamps
+/// DOWN to ≤ the current bet is rejected rather than submitted as a bogus "raise" (e.g. a call, or a
+/// no-op). The hero must also have a finite, positive stack behind to raise at all. Returns only
+/// digits and at most one dot so the bet field is never half-typed with a stray character.
+fn format_bet_size(size: f64, current_bet: f64, stack_behind: f64) -> Result<String, String> {
     if !size.is_finite() {
         return Err(format!("raise size {size} is not a finite number"));
     }
-    let size = clamp_to_stack(size, hero_stack);
-    let cents = (size * 100.0).round();
+    if !(stack_behind.is_finite() && stack_behind > 0.0) {
+        return Err(format!(
+            "cannot raise: the hero has no chips behind (stack {stack_behind})"
+        ));
+    }
+    // clamp DOWN to the all-in street total (never up), then round to whole cents.
+    let ceiling = current_bet + stack_behind;
+    let amount = size.min(ceiling);
+    let cents = (amount * 100.0).round();
     if cents <= 0.0 {
-        return Err(format!("raise size {size} must be a positive amount"));
+        return Err(format!("raise size {amount} must be a positive amount"));
+    }
+    // validate AFTER clamp+round: the final amount must be STRICTLY above the current bet in cents,
+    // or the "raise" did not actually raise.
+    if cents <= (current_bet * 100.0).round() {
+        return Err(format!(
+            "raise-to clamps to {} chips, which is not above the current bet {current_bet}",
+            cents / 100.0
+        ));
     }
     let mut s = format!("{:.2}", cents / 100.0);
     while s.contains('.') && s.ends_with('0') {
@@ -1846,13 +2148,24 @@ fn verify_advanced(
                 "hero bet is unreadable after the raise — cannot confirm the chips moved".into(),
             ),
             Some(got) => {
-                let want = clamp_to_stack(*target, hero_num(before, hero, "stack"));
-                if (got - want).abs() <= tol
-                    || hero_num(before, hero, "bet").is_some_and(|b0| got > b0 + tol)
-                {
+                // ONE invariant closes the "did the raise land?" class (security review): a raise
+                // verifies IFF the hero's bet both (a) ROSE above the prior bet at CENT granularity
+                // — not the OCR match tolerance, so a true but tiny increase is not masked — AND
+                // (b) MATCHES the clamped/rounded amount actually typed, within `tol`. Any other
+                // observed bet (unchanged, or increased-but-wrong) is NotAdvanced, never a guess.
+                let want = match raise_ceiling(before, hero) {
+                    Some(c) if *target > c => c,
+                    _ => *target,
+                };
+                let b0 = hero_num(before, hero, "bet").unwrap_or(0.0);
+                let rose = (got * 100.0).round() > (b0 * 100.0).round();
+                let matches_typed = (got - want).abs() <= tol;
+                if rose && matches_typed {
                     Advanced
                 } else {
-                    NotAdvanced(format!("hero bet reads {got}, not the raise-to {want}"))
+                    NotAdvanced(format!(
+                        "raise not confirmed: hero bet {got} (prior {b0}, raise-to {want}) did not both rise and match the typed amount"
+                    ))
                 }
             }
         },
@@ -1905,11 +2218,13 @@ mod shape_tests {
                 id: "1".into(),
                 stack_slot: "p1_stack".into(),
                 bet_slot: None,
+                active_slot: None,
             },
             SeatCfg {
                 id: "2".into(),
                 stack_slot: "p2_stack".into(),
                 bet_slot: None,
+                active_slot: None,
             },
         ];
         assert_eq!(
@@ -1931,6 +2246,38 @@ mod shape_tests {
             shape_card_group(&cards, &["hole1".into(), "hole2".into()]),
             json!(["4h"])
         );
+    }
+
+    /// a seat crop where the top `bright_rows` of `h` rows are card-bright and the rest felt-dark.
+    fn seat_crop(w: u32, h: u32, bright_rows: u32) -> GrayImage {
+        let mut c = GrayImage::from_pixel(w, h, image::Luma([40u8]));
+        for y in 0..bright_rows.min(h) {
+            for x in 0..w {
+                c.put_pixel(x, y, image::Luma([200u8]));
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn shape_seat_active_reads_dealt_in() {
+        // two face-down cards cover the whole hole-card region → card-bright throughout.
+        let crop = GrayImage::from_pixel(60, 40, image::Luma([200u8]));
+        assert_eq!(shape_seat_active(&crop), Some(true));
+    }
+
+    #[test]
+    fn shape_seat_active_reads_folded() {
+        // mucked/empty seat → only the dark felt remains.
+        let crop = GrayImage::from_pixel(60, 40, image::Luma([40u8]));
+        assert_eq!(shape_seat_active(&crop), Some(false));
+    }
+
+    #[test]
+    fn shape_seat_active_ambiguous_is_null() {
+        // ~35% card-bright coverage sits in the dead-zone → withheld (never a confident wrong flag).
+        let crop = seat_crop(60, 40, 14);
+        assert_eq!(shape_seat_active(&crop), None);
     }
 
     #[test]
@@ -1955,6 +2302,47 @@ mod shape_tests {
     }
 
     #[test]
+    fn read_from_emits_in_hand_only_for_active_seats() {
+        // seat 1 has an `active` hole-card region (bright in the frame → dealt in); seat 2 has none
+        // (stays M1-identical, no `in_hand` key).
+        let reader = StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![],
+            seats: vec![
+                SeatCfg {
+                    id: "1".into(),
+                    stack_slot: "p1_stack".into(),
+                    bet_slot: None,
+                    active_slot: Some(RegionInfo {
+                        x: 0,
+                        y: 0,
+                        w: 10,
+                        h: 10,
+                    }),
+                },
+                SeatCfg {
+                    id: "2".into(),
+                    stack_slot: "p2_stack".into(),
+                    bet_slot: None,
+                    active_slot: None,
+                },
+            ],
+            hole_slots: vec![],
+            board_slots: vec![],
+            ui: None,
+            hero_card_slots: std::collections::HashSet::new(),
+        };
+        let frame = GrayImage::from_pixel(20, 20, image::Luma([200u8])); // card-bright
+        let doc = reader.read_from(&frame);
+        assert_eq!(doc["players"][0]["in_hand"], json!(true));
+        // seat 2 has no active slot → no in_hand key at all (M1-identical).
+        assert!(doc["players"][1].get("in_hand").is_none());
+    }
+
+    #[test]
     fn read_from_adds_shaped_keys_without_recognizers() {
         // a gui-free reader built headless: seats + hole group configured, no recognizers.
         let reader = StateReader {
@@ -1968,11 +2356,13 @@ mod shape_tests {
                     id: "1".into(),
                     stack_slot: "p1_stack".into(),
                     bet_slot: None,
+                    active_slot: None,
                 },
                 SeatCfg {
                     id: "2".into(),
                     stack_slot: "p2_stack".into(),
                     bet_slot: None,
+                    active_slot: None,
                 },
             ],
             hole_slots: vec!["hole1".into(), "hole2".into()],
@@ -2273,19 +2663,28 @@ mod operate_tests {
 
     #[test]
     fn format_bet_size_is_money_safe() {
-        assert_eq!(format_bet_size(60.0, None).unwrap(), "60");
-        assert_eq!(format_bet_size(0.5, None).unwrap(), "0.5");
-        assert_eq!(format_bet_size(1.25, None).unwrap(), "1.25");
-        // clamp DOWN to the stack (all-in), never up.
-        assert_eq!(format_bet_size(100.0, Some(60.0)).unwrap(), "60");
-        // never clamp up: a size below the stack is unchanged.
-        assert_eq!(format_bet_size(20.0, Some(60.0)).unwrap(), "20");
-        // reject: NaN, infinity, zero, negative, and a sub-cent size that rounds to zero.
-        assert!(format_bet_size(f64::NAN, None).is_err());
-        assert!(format_bet_size(f64::INFINITY, None).is_err());
-        assert!(format_bet_size(0.0, None).is_err());
-        assert!(format_bet_size(-5.0, None).is_err());
-        assert!(format_bet_size(0.004, None).is_err());
+        // signature is (raise_to, current_bet, stack_behind). The all-in ceiling = current+behind.
+        // 60 in front + 40 behind ⇒ ceiling 100, so a raise-to-80 is legal and types "80".
+        assert_eq!(format_bet_size(80.0, 60.0, 40.0).unwrap(), "80");
+        // clamp DOWN to the all-in ceiling, never up (a larger raise-to caps at 100).
+        assert_eq!(format_bet_size(120.0, 60.0, 40.0).unwrap(), "100");
+        // fractional sizes format cleanly (no current bet, 10 behind).
+        assert_eq!(format_bet_size(0.5, 0.0, 10.0).unwrap(), "0.5");
+        assert_eq!(format_bet_size(1.25, 0.0, 10.0).unwrap(), "1.25");
+        // reject a raise-to that is NOT strictly above the hero's current bet.
+        assert!(format_bet_size(60.0, 60.0, 40.0).is_err());
+        assert!(format_bet_size(50.0, 60.0, 40.0).is_err());
+        // validation-AFTER-clamp: a raise-to that clamps DOWN to ≤ the current bet is rejected, not
+        // submitted as a bogus raise (0.004 behind ⇒ ceiling 60.004 ⇒ rounds to the 60 already in).
+        assert!(format_bet_size(100.0, 60.0, 0.004).is_err());
+        // refuse to raise with no finite, positive stack behind.
+        assert!(format_bet_size(100.0, 60.0, 0.0).is_err());
+        assert!(format_bet_size(100.0, 60.0, -5.0).is_err());
+        assert!(format_bet_size(100.0, 60.0, f64::INFINITY).is_err());
+        // reject: NaN, infinity, and a sub-cent size that rounds to zero chips.
+        assert!(format_bet_size(f64::NAN, 0.0, 100.0).is_err());
+        assert!(format_bet_size(f64::INFINITY, 0.0, 100.0).is_err());
+        assert!(format_bet_size(0.004, 0.0, 100.0).is_err());
     }
 
     #[test]
@@ -2357,6 +2756,16 @@ mod operate_tests {
         assert!(na(&verify_advanced(
             &before,
             &before,
+            &Move::RaiseTo(60.0),
+            "1",
+            0.5
+        )));
+        // an INCREASED but WRONG amount (bet rose to 40, but the raise-to was 60) must NOT verify —
+        // a rise alone is not enough; it must match the typed amount within tol (security review).
+        let wrong = json!({"players": [{"id": "1", "stack": 60.0, "bet": 40.0}]});
+        assert!(na(&verify_advanced(
+            &before,
+            &wrong,
             &Move::RaiseTo(60.0),
             "1",
             0.5
@@ -2515,6 +2924,7 @@ mod operate_tests {
                 id: "1".into(),
                 stack_slot: "p1_stack".into(),
                 bet_slot: Some("p1_bet".into()),
+                active_slot: None,
             }],
             hole_slots: vec![],
             board_slots: vec![],
@@ -2524,7 +2934,7 @@ mod operate_tests {
     }
 
     #[test]
-    fn act_raise_dispatches_the_sequence_then_fails_closed_when_unverifiable() {
+    fn act_raise_fails_closed_when_the_stack_is_unreadable() {
         let rec = Arc::new(Mutex::new(Record::default()));
         let backend = Box::new(RecordingBackend { rec: rec.clone() });
         let mut t = DesktopTransport::for_test(
@@ -2540,15 +2950,22 @@ mod operate_tests {
             &Vars::new(),
         );
 
-        // the proven sequence reached the backend: click bet_field centre, type "60", click raise.
-        {
-            let g = rec.lock().unwrap();
-            assert_eq!(g.clicks, vec![(1221, 680), (1186, 721)]);
-            assert_eq!(g.typed, vec!["60".to_string()]);
-        }
-        // but the headless reader cannot read a bet, so the move is NOT verified → an error, not
-        // a false success (money-safety: a read that can't confirm is a failure).
-        assert!(r.is_err(), "unverifiable act must fail, got {r:?}");
+        // the headless reader cannot read the hero's stack/bet, so the raise cannot be sized against
+        // the chips in front/behind — it fails BEFORE any GUI action (never half-type a bet we could
+        // not size). The click sequence itself is covered by `plan_actions_builds_the_right_sequence`.
+        assert!(
+            r.is_err(),
+            "a raise with an unreadable stack must fail, got {r:?}"
+        );
+        let g = rec.lock().unwrap();
+        assert!(
+            g.clicks.is_empty(),
+            "no click before a sizeable stack is read"
+        );
+        assert!(
+            g.typed.is_empty(),
+            "no bet typed before a sizeable stack is read"
+        );
     }
 
     #[test]
@@ -2581,6 +2998,228 @@ mod operate_tests {
         // observe mode never touches the backend.
         assert!(rec.lock().unwrap().clicks.is_empty());
     }
+
+    /// Fail-closed (security review #2): with the action-log synthesizer active, `do_act` must not
+    /// operate on a frame whose `hand` is null — a null hand means the frame did not reconcile with
+    /// the felt (or no clean hand is tracked), so acting on it would act on a stale/contradicted log.
+    #[test]
+    fn act_refuses_on_null_hand_with_tracker() {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        // tracker configured + a headless reader (no hole cards) ⇒ emit_tracker sets hand = null.
+        let mut t = DesktopTransport::for_test_tracked(
+            backend,
+            headless_reader(),
+            Some(targets()),
+            "1".into(),
+            0.5,
+            Some(HandTracker::default()),
+        );
+        let r = t.call(&json!({"op": "act", "move": "fold"}), &Vars::new());
+        assert!(r.is_err(), "acting on a null (unreconciled) hand must fail");
+        // and NOTHING was clicked — fail-closed before any GUI action.
+        assert!(rec.lock().unwrap().clicks.is_empty());
+    }
+
+    /// The act path proceeds ONLY on a positively reconciled hand in play (NewHand/Reconciled) —
+    /// never on an inconclusive/failed/no-hand frame (security review #2/#3).
+    #[test]
+    fn act_outcome_policy_is_positive_reconciliation_only() {
+        assert!(act_outcome_ok(FrameOutcome::Reconciled));
+        assert!(act_outcome_ok(FrameOutcome::NewHand));
+        assert!(!act_outcome_ok(FrameOutcome::Inconclusive));
+        assert!(!act_outcome_ok(FrameOutcome::Failed));
+        assert!(!act_outcome_ok(FrameOutcome::NoHand));
+    }
+
+    // ---- M2 action-log synthesis wiring (state op) ----
+
+    /// one shaped preflop doc in exactly the shape `read_from` produces (players + hole + board +
+    /// numbers + button), so the parse path is tested against the real M1 contract.
+    fn shaped_preflop(s1: f64, b1: f64, s2: f64, b2: f64, s3: f64, b3: f64, pot: f64) -> Value {
+        json!({
+            "players": [
+                {"id": "1", "stack": s1, "bet": b1, "in_hand": true},
+                {"id": "2", "stack": s2, "bet": b2, "in_hand": true},
+                {"id": "3", "stack": s3, "bet": b3, "in_hand": true},
+            ],
+            "hole": ["Ah", "Kd"],
+            "board": [],
+            "numbers": {
+                "pot": {"value": pot, "text": "", "reliable": true},
+                "sb": {"value": 5.0, "text": "", "reliable": true},
+                "bb": {"value": 10.0, "text": "", "reliable": true},
+            },
+            "button": "1",
+        })
+    }
+
+    #[test]
+    fn frame_state_parse_reads_the_shaped_doc() {
+        let doc = json!({
+            "players": [
+                {"id": "1", "stack": 200.0, "bet": 0.0, "in_hand": true},
+                {"id": "2", "stack": 95.0, "bet": 5.0},
+            ],
+            "hole": ["Ah", "Kd"],
+            "board": ["2c", "7d", "9h"],
+            "numbers": {
+                "pot": {"value": 15.0, "reliable": true},
+                "sb": {"value": 5.0, "reliable": true},
+                "bb": {"value": 10.0, "reliable": true},
+            },
+            "button": "1",
+        });
+        let fs = FrameState::parse(&doc);
+        assert_eq!(fs.seats.len(), 2);
+        assert_eq!(fs.seats[0].id, "1");
+        assert_eq!(fs.seats[0].stack, Some(200.0));
+        assert_eq!(fs.seats[0].bet, Some(0.0));
+        assert_eq!(fs.seats[0].in_hand, Some(true));
+        // seat 2 has no in_hand key → None (unknown), never a fabricated flag.
+        assert_eq!(fs.seats[1].in_hand, None);
+        assert_eq!(fs.hole, vec!["Ah".to_string(), "Kd".to_string()]);
+        assert_eq!(
+            fs.board,
+            vec!["2c".to_string(), "7d".to_string(), "9h".to_string()]
+        );
+        assert_eq!(fs.pot, Some(15.0));
+        assert_eq!(fs.sb, Some(5.0));
+        assert_eq!(fs.bb, Some(10.0));
+        assert_eq!(fs.ante, None); // unconfigured slot → None
+        assert_eq!(fs.button.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn emit_tracker_completes_a_hand_over_a_frame_sequence() {
+        let mut tracker = HandTracker::default();
+        // frame 1: a clean preflop (start stacks 200 / 100 / 100) begins the hand.
+        let mut d1 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        assert_eq!(d1["actions"], json!([]));
+        // frame 2: seat 3 opens to 60 (stack 90→40, pot 65) — chip-consistent, so the gate advances.
+        let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 65.0);
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(d2["hand"], json!("1"));
+        assert_eq!(
+            d2["actions"],
+            json!([{"player": "3", "street": 0, "kind": "raise", "to": 60.0}])
+        );
+        // Pre-blind stacks go under `start_stack` (the key the codec maps); the LIVE `stack` read is
+        // PRESERVED so the act path caps a raise against the chips the hero actually has left.
+        assert_eq!(d2["players"][0]["start_stack"], json!(200.0));
+        assert_eq!(d2["players"][1]["start_stack"], json!(100.0));
+        assert_eq!(d2["players"][2]["start_stack"], json!(100.0));
+        assert_eq!(d2["players"][0]["stack"], json!(200.0)); // live (seat 1 uncommitted)
+        assert_eq!(d2["players"][1]["stack"], json!(95.0)); // live
+        assert_eq!(d2["players"][2]["stack"], json!(40.0)); // live (committed 60)
+    }
+
+    /// Regression (money-safety, security review #1): `emit_tracker` must NOT clobber
+    /// `players[].stack` with the frozen pre-blind value, AND the raise-TO cap must be the all-in
+    /// street total (live stack behind + chips already in front), not the frozen pre-blind nor the
+    /// live stack alone. A raise-TO is a street total; sizing it against the stack alone under-caps
+    /// a legal raise, and sizing it against the frozen pre-blind over-caps beyond the chips the hero
+    /// has left. The pre-blind value belongs under `start_stack` (consumed by the codec).
+    #[test]
+    fn act_cap_uses_live_stack_not_frozen() {
+        let mut tracker = HandTracker::default();
+        // clean preflop: hero = seat 1, pre-blind 100 each; blinds 5/10.
+        let mut d1 = shaped_preflop(100.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        // hero (seat 1) has 60 in front and 40 behind (pre-blind 100). pot = 60+5+10 = 75 (reconciles).
+        let mut d2 = shaped_preflop(40.0, 60.0, 95.0, 5.0, 90.0, 10.0, 75.0);
+        emit_tracker(&mut d2, &mut tracker);
+        // the frozen pre-blind (100) is available under start_stack for the codec,
+        assert_eq!(d2["players"][0]["start_stack"], json!(100.0));
+        // but the LIVE stack read survives on players[].stack (40 behind), and the raise ceiling is
+        // the all-in street total stack+bet = 40+60 = 100.
+        assert_eq!(hero_num(&d2, "1", "stack"), Some(40.0));
+        assert_eq!(raise_ceiling(&d2, "1"), Some(100.0)); // stack+bet, used by verify_advanced
+        let current_bet = hero_num(&d2, "1", "bet").unwrap(); // 60 in front
+        let stack_behind = hero_num(&d2, "1", "stack").unwrap(); // 40 behind
+                                                                 // a raise-to-80 is legal (80 ≤ 100 all-in): types "80", not under-capped to the 40 behind.
+        assert_eq!(
+            format_bet_size(80.0, current_bet, stack_behind).unwrap(),
+            "80"
+        );
+        // a larger raise-to caps at the 100 all-in, never above the hero's actual chips.
+        assert_eq!(
+            format_bet_size(140.0, current_bet, stack_behind).unwrap(),
+            "100"
+        );
+    }
+
+    /// Regression (money-safety, security review #2): a frame that FAILS the reconciliation gate must
+    /// not surface a hand the session would act on. The gate withholds the action internally (rolls
+    /// back), but the emitted doc must also drop the decision inputs — a null `hand` makes the
+    /// session idle (it only builds a spot for a non-empty hand), so play never advances on a log that
+    /// contradicts the felt.
+    #[test]
+    fn emit_tracker_withholds_hand_on_reconciliation_failure() {
+        let mut tracker = HandTracker::default();
+        let mut d1 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        // seat 3 opens to 60 but the pot reads 999 — the chips on the felt cannot be reconciled with
+        // the synthesized log, so the frame is withheld.
+        let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 999.0);
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(
+            d2["hand"],
+            Value::Null,
+            "an unreconciled frame emits no hand"
+        );
+        assert_eq!(d2["actions"], json!([]), "and no actions to act on");
+    }
+
+    #[test]
+    fn emit_tracker_withholds_hand_on_inconclusive_frame() {
+        // only a POSITIVELY reconciled frame surfaces a hand: a frame with a seat's stack unread is
+        // Inconclusive (unverified), so the emitted hand is null and the session idles.
+        let mut tracker = HandTracker::default();
+        let mut d1 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        let mut d2 = shaped_preflop(200.0, 0.0, 95.0, 5.0, 40.0, 60.0, 75.0);
+        d2["players"][1]["stack"] = Value::Null; // seat 2's stack did not read this frame
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(
+            d2["hand"],
+            Value::Null,
+            "an inconclusive (partially-read) frame emits no hand"
+        );
+        assert_eq!(d2["actions"], json!([]));
+    }
+
+    #[test]
+    fn read_state_emits_tracker_keys_only_when_configured() {
+        // with a tracker configured, the state op additively emits hand/actions (null/empty here,
+        // since the headless reader reads no hole cards → no clean hand).
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec: rec.clone() });
+        let mut tracked = DesktopTransport::for_test_tracked(
+            backend,
+            headless_reader(),
+            None,
+            "1".into(),
+            0.5,
+            Some(HandTracker::default()),
+        );
+        let doc = tracked.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        assert_eq!(doc.get("hand"), Some(&Value::Null));
+        assert_eq!(doc.get("actions"), Some(&json!([])));
+
+        // without a tracker, the doc is M1-identical: neither key is present.
+        let rec2 = Arc::new(Mutex::new(Record::default()));
+        let backend2 = Box::new(RecordingBackend { rec: rec2 });
+        let mut plain =
+            DesktopTransport::for_test(backend2, headless_reader(), None, "1".into(), 0.5);
+        let doc2 = plain.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        assert!(doc2.get("hand").is_none());
+        assert!(doc2.get("actions").is_none());
+    }
 }
 
 #[cfg(test)]
@@ -2593,6 +3232,19 @@ impl DesktopTransport {
         control: Option<ControlTargets>,
         hero: String,
         verify_tol: f64,
+    ) -> DesktopTransport {
+        Self::for_test_tracked(backend, reader, control, hero, verify_tol, None)
+    }
+
+    /// as [`for_test`], with an optional action-log tracker so the M2 `state`-op wiring can be
+    /// exercised off a VM.
+    fn for_test_tracked(
+        backend: Box<dyn GuiBackend>,
+        reader: StateReader,
+        control: Option<ControlTargets>,
+        hero: String,
+        verify_tol: f64,
+        tracker: Option<HandTracker>,
     ) -> DesktopTransport {
         DesktopTransport {
             backend,
@@ -2607,6 +3259,7 @@ impl DesktopTransport {
             control,
             hero,
             verify_tol,
+            tracker,
         }
     }
 }
