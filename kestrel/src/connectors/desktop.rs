@@ -896,10 +896,17 @@ impl DesktopTransport {
         // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
         // a bad size fails the whole op rather than half-typing the bet field.
         let bet_text = match mv {
-            Move::RaiseTo(size) => Some(format_bet_size(
-                size,
-                hero_num(&before, &self.hero, "stack"),
-            )?),
+            Move::RaiseTo(size) => {
+                // a raise-TO is sized against the all-in street total (stack behind + chips in
+                // front). Both must be read — refuse to type a bet we cannot size (security #1).
+                let current_bet = hero_num(&before, &self.hero, "bet").ok_or(
+                    "raise needs the hero's current bet to size against, which did not read",
+                )?;
+                let ceiling = raise_ceiling(&before, &self.hero).ok_or(
+                    "raise needs the hero's live stack and bet to size against, which did not read",
+                )?;
+                Some(format_bet_size(size, current_bet, ceiling)?)
+            }
             _ => None,
         };
         let actions = plan_actions(&mv, &targets, bet_text.as_deref())?;
@@ -1916,21 +1923,36 @@ fn parse_move(route: &Value) -> Result<Move, String> {
 }
 
 /// clamp a size DOWN to the hero stack when known (never wager more than held); else unchanged.
-fn clamp_to_stack(size: f64, hero_stack: Option<f64>) -> f64 {
-    match hero_stack {
-        Some(s) if s.is_finite() && s > 0.0 && size > s => s,
-        _ => size,
-    }
+/// the all-in ceiling for a raise-TO this street: the chips the hero can have in front at most =
+/// the live stack BEHIND plus what is already IN FRONT this street (`stack + bet`). `None` when
+/// either read is missing — the caller must then refuse to size a raise (never cap against a
+/// missing read). A raise-TO is a street TOTAL, so the stack alone is the wrong unit: it omits the
+/// chips already committed this street.
+fn raise_ceiling(doc: &Value, hero: &str) -> Option<f64> {
+    Some(hero_num(doc, hero, "stack")? + hero_num(doc, hero, "bet")?)
 }
 
-/// format a raise-to size for typing, money-safely: reject a non-finite size or one that rounds to
-/// zero, clamp DOWN to the hero stack (all-in) but never up, and return only digits and at most one
-/// dot so the bet field is never half-typed with a stray character.
-fn format_bet_size(size: f64, hero_stack: Option<f64>) -> Result<String, String> {
+/// format a raise-TO size for typing, money-safely. `current_bet` = chips the hero already has in
+/// front this street; `ceiling` = the all-in street total (live stack behind + `current_bet`). A
+/// raise-TO is a street TOTAL, so it must be STRICTLY above the current bet and is clamped DOWN to
+/// the all-in ceiling (never up). Rejects a non-finite size, one not above the current bet, or one
+/// that rounds to zero chips; returns only digits and at most one dot so the bet field is never
+/// half-typed with a stray character.
+fn format_bet_size(size: f64, current_bet: f64, ceiling: f64) -> Result<String, String> {
     if !size.is_finite() {
         return Err(format!("raise size {size} is not a finite number"));
     }
-    let size = clamp_to_stack(size, hero_stack);
+    if size <= current_bet {
+        return Err(format!(
+            "raise-to {size} is not above the hero's current bet {current_bet}"
+        ));
+    }
+    // clamp DOWN to the all-in ceiling (never up); a non-finite ceiling leaves the size unchanged.
+    let size = if ceiling.is_finite() && size > ceiling {
+        ceiling
+    } else {
+        size
+    };
     let cents = (size * 100.0).round();
     if cents <= 0.0 {
         return Err(format!("raise size {size} must be a positive amount"));
@@ -2075,7 +2097,11 @@ fn verify_advanced(
                 "hero bet is unreadable after the raise — cannot confirm the chips moved".into(),
             ),
             Some(got) => {
-                let want = clamp_to_stack(*target, hero_num(before, hero, "stack"));
+                // the same all-in ceiling the plan used: a raise-TO clamps to stack+bet, not stack.
+                let want = match raise_ceiling(before, hero) {
+                    Some(c) if *target > c => c,
+                    _ => *target,
+                };
                 if (got - want).abs() <= tol
                     || hero_num(before, hero, "bet").is_some_and(|b0| got > b0 + tol)
                 {
@@ -2578,19 +2604,21 @@ mod operate_tests {
 
     #[test]
     fn format_bet_size_is_money_safe() {
-        assert_eq!(format_bet_size(60.0, None).unwrap(), "60");
-        assert_eq!(format_bet_size(0.5, None).unwrap(), "0.5");
-        assert_eq!(format_bet_size(1.25, None).unwrap(), "1.25");
-        // clamp DOWN to the stack (all-in), never up.
-        assert_eq!(format_bet_size(100.0, Some(60.0)).unwrap(), "60");
-        // never clamp up: a size below the stack is unchanged.
-        assert_eq!(format_bet_size(20.0, Some(60.0)).unwrap(), "20");
-        // reject: NaN, infinity, zero, negative, and a sub-cent size that rounds to zero.
-        assert!(format_bet_size(f64::NAN, None).is_err());
-        assert!(format_bet_size(f64::INFINITY, None).is_err());
-        assert!(format_bet_size(0.0, None).is_err());
-        assert!(format_bet_size(-5.0, None).is_err());
-        assert!(format_bet_size(0.004, None).is_err());
+        // a raise-TO is a STREET TOTAL: the ceiling is stack BEHIND + chips already IN FRONT.
+        // 60 in front + 40 behind ⇒ ceiling 100, so a raise-to-80 is legal and types "80".
+        assert_eq!(format_bet_size(80.0, 60.0, 100.0).unwrap(), "80");
+        // clamp DOWN to the all-in ceiling, never up (a larger raise-to caps at 100).
+        assert_eq!(format_bet_size(120.0, 60.0, 100.0).unwrap(), "100");
+        // fractional sizes format cleanly (no current bet, deep ceiling).
+        assert_eq!(format_bet_size(0.5, 0.0, 10.0).unwrap(), "0.5");
+        assert_eq!(format_bet_size(1.25, 0.0, 10.0).unwrap(), "1.25");
+        // reject a raise-to that is NOT strictly above the hero's current bet.
+        assert!(format_bet_size(60.0, 60.0, 100.0).is_err());
+        assert!(format_bet_size(50.0, 60.0, 100.0).is_err());
+        // reject: NaN, infinity, and a sub-cent size that rounds to zero chips.
+        assert!(format_bet_size(f64::NAN, 0.0, 100.0).is_err());
+        assert!(format_bet_size(f64::INFINITY, 0.0, 100.0).is_err());
+        assert!(format_bet_size(0.004, 0.0, 100.0).is_err());
     }
 
     #[test]
@@ -2830,7 +2858,7 @@ mod operate_tests {
     }
 
     #[test]
-    fn act_raise_dispatches_the_sequence_then_fails_closed_when_unverifiable() {
+    fn act_raise_fails_closed_when_the_stack_is_unreadable() {
         let rec = Arc::new(Mutex::new(Record::default()));
         let backend = Box::new(RecordingBackend { rec: rec.clone() });
         let mut t = DesktopTransport::for_test(
@@ -2846,15 +2874,16 @@ mod operate_tests {
             &Vars::new(),
         );
 
-        // the proven sequence reached the backend: click bet_field centre, type "60", click raise.
-        {
-            let g = rec.lock().unwrap();
-            assert_eq!(g.clicks, vec![(1221, 680), (1186, 721)]);
-            assert_eq!(g.typed, vec!["60".to_string()]);
-        }
-        // but the headless reader cannot read a bet, so the move is NOT verified → an error, not
-        // a false success (money-safety: a read that can't confirm is a failure).
-        assert!(r.is_err(), "unverifiable act must fail, got {r:?}");
+        // the headless reader cannot read the hero's stack/bet, so the raise cannot be sized against
+        // the chips in front/behind — it fails BEFORE any GUI action (never half-type a bet we could
+        // not size). The click sequence itself is covered by `plan_actions_builds_the_right_sequence`.
+        assert!(
+            r.is_err(),
+            "a raise with an unreadable stack must fail, got {r:?}"
+        );
+        let g = rec.lock().unwrap();
+        assert!(g.clicks.is_empty(), "no click before a sizeable stack is read");
+        assert!(g.typed.is_empty(), "no bet typed before a sizeable stack is read");
     }
 
     #[test]
@@ -2991,28 +3020,32 @@ mod operate_tests {
     }
 
     /// Regression (money-safety, security review #1): `emit_tracker` must NOT clobber
-    /// `players[].stack` with the frozen pre-blind value. `do_act` caps a raise against
-    /// `hero_num(doc, "stack")`; a frozen pre-blind ceiling would let the raise exceed the chips the
-    /// hero actually has left after committing on earlier streets. The pre-blind value belongs under
-    /// `start_stack` (consumed by the codec); the LIVE stack must survive for the act path.
+    /// `players[].stack` with the frozen pre-blind value, AND the raise-TO cap must be the all-in
+    /// street total (live stack behind + chips already in front), not the frozen pre-blind nor the
+    /// live stack alone. A raise-TO is a street total; sizing it against the stack alone under-caps
+    /// a legal raise, and sizing it against the frozen pre-blind over-caps beyond the chips the hero
+    /// has left. The pre-blind value belongs under `start_stack` (consumed by the codec).
     #[test]
     fn act_cap_uses_live_stack_not_frozen() {
         let mut tracker = HandTracker::default();
         // clean preflop: hero = seat 1, pre-blind 100 each; blinds 5/10.
         let mut d1 = shaped_preflop(100.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
         emit_tracker(&mut d1, &mut tracker);
-        // hero (seat 1) raises to 60: live stack 100→40. pot = 60+5+10 = 75 (reconciles).
+        // hero (seat 1) has 60 in front and 40 behind (pre-blind 100). pot = 60+5+10 = 75 (reconciles).
         let mut d2 = shaped_preflop(40.0, 60.0, 95.0, 5.0, 90.0, 10.0, 75.0);
         emit_tracker(&mut d2, &mut tracker);
         // the frozen pre-blind (100) is available under start_stack for the codec,
         assert_eq!(d2["players"][0]["start_stack"], json!(100.0));
-        // but the stack `do_act` reads is the LIVE remaining 40, not the frozen 100.
+        // but the LIVE stack read survives on players[].stack (40 behind), and the raise ceiling is
+        // the all-in street total stack+bet = 40+60 = 100.
         assert_eq!(hero_num(&d2, "1", "stack"), Some(40.0));
-        // so a raise-to-80 caps at the hero's actual 40 chips (all-in), never the frozen ceiling.
-        assert_eq!(
-            format_bet_size(80.0, hero_num(&d2, "1", "stack")).unwrap(),
-            "40"
-        );
+        assert_eq!(raise_ceiling(&d2, "1"), Some(100.0));
+        let current_bet = hero_num(&d2, "1", "bet").unwrap();
+        let ceiling = raise_ceiling(&d2, "1").unwrap();
+        // a raise-to-80 is legal (80 ≤ 100 all-in): types "80", not under-capped to the 40 behind.
+        assert_eq!(format_bet_size(80.0, current_bet, ceiling).unwrap(), "80");
+        // a larger raise-to caps at the 100 all-in, never above the hero's actual chips.
+        assert_eq!(format_bet_size(140.0, current_bet, ceiling).unwrap(), "100");
     }
 
     /// Regression (money-safety, security review #2): a frame that FAILS the reconciliation gate must
