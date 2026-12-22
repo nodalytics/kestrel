@@ -291,25 +291,43 @@ impl HandTracker {
 
     /// Three-state clean-start reconciliation: the pot must equal the chips in front of the dealt-in
     /// seats plus antes (at a clean start each dealt-in seat's contribution is exactly its posted
-    /// bet, since `start_stack = stack + bet`). `Pass` ONLY when the pot was read, every seat's
-    /// dealt-in status is known, every dealt-in seat's stack AND bet were read, at least two seats
-    /// are dealt in, and the check passed. `Inconclusive` when anything needed is unread (unknown,
-    /// not a contradiction). `Fail` when the complete check is out of tolerance.
+    /// bet, since `start_stack = stack + bet`). `Pass` ONLY when the pot AND the blinds were read,
+    /// EVERY seat's dealt-in status is known, every dealt-in seat's stack AND bet were read, at least
+    /// two seats are dealt in, the chips in front are ONLY the posted blinds (no voluntary pre-action
+    /// — a limp/raise/stray blind rejects the deal), and the pot check passed. `Inconclusive` when
+    /// anything needed is unread. `Fail` when a complete check is out of tolerance OR a seat has
+    /// voluntary chips in front (not a fresh deal).
     fn clean_start_state(&self, f: &FrameState) -> ReconcileState {
         let Some(pot) = f.pot else {
             return ReconcileState::Inconclusive;
         };
+        // The blinds anchor the "no voluntary action yet" check; without them we cannot tell a fresh
+        // deal from an in-progress pot, so withhold.
+        let (Some(sb), Some(bb)) = (f.sb, f.bb) else {
+            return ReconcileState::Inconclusive;
+        };
+        let tol = self.chip_tol;
         let mut sum = 0.0;
         let mut n = 0u32;
+        let mut nonzero = 0u32;
         for s in &f.seats {
-            // A seat whose dealt-in status is UNKNOWN (neither in_hand nor stack read) might be a
-            // dealt-in player we would miss — we cannot baseline the deal without knowing who is in.
-            if s.in_hand.is_none() && s.stack.is_none() {
+            // Every seat's dealt-in status must be KNOWN to baseline the deal (we must not miss a
+            // dealt-in player, nor count one that is out).
+            if s.in_hand.is_none() {
                 return ReconcileState::Inconclusive;
             }
             if Self::dealt_in(s) {
                 match (s.stack, s.bet) {
                     (Some(_), Some(bet)) => {
+                        if bet != 0.0 {
+                            // At a genuine clean start ONLY the blinds are in front: every nonzero
+                            // bet is exactly the SB or the BB. Anything else is voluntary action
+                            // (a limp, an open, a straddle) → this is not a fresh pre-action deal.
+                            nonzero += 1;
+                            if (bet - sb).abs() > tol && (bet - bb).abs() > tol {
+                                return ReconcileState::Fail;
+                            }
+                        }
                         sum += bet;
                         n += 1;
                     }
@@ -322,8 +340,13 @@ impl HandTracker {
             // reconcilable deal (likely a mid-read frame), so withhold rather than baseline it.
             return ReconcileState::Inconclusive;
         }
+        if nonzero > 2 {
+            // More than two seats with chips in front: at least one limped/called — action already
+            // happened, so this is not a clean pre-action start.
+            return ReconcileState::Fail;
+        }
         let ante_total = f.ante.unwrap_or(0.0) * f64::from(n);
-        if (sum + ante_total - pot).abs() <= self.chip_tol {
+        if (sum + ante_total - pot).abs() <= tol {
             ReconcileState::Pass
         } else {
             ReconcileState::Fail
@@ -363,8 +386,9 @@ impl HandTracker {
     /// on was read AND consistent; any unread ⇒ `Inconclusive`; any contradiction ⇒ `Fail`):
     ///   1. a hand is baselined (`start_stacks` non-empty) — set only by a complete clean start;
     ///   2. the pot was read;
-    ///   3. every tracked (dealt-in-at-start) seat's CURRENT stack was read, and its stack invariant
-    ///      (`committed+last_bet ≈ start−stack`) holds;
+    ///   3. every tracked (dealt-in-at-start) seat's stack invariant (`committed+last_bet ≈
+    ///      start−stack`) actually RAN (its stack read, plus its bet while still in hand) and held —
+    ///      a seat whose check was SKIPPED for a missing read leaves the frame unverified;
     ///   4. the pot invariant (`Σ(start−stack)+antes ≈ pot`) holds over all tracked seats;
     ///   5. every seat we still track as in-hand had its BET read this frame (attribution complete);
     ///   6. every seat we still track as in-hand had its IN-HAND status read this frame, so a fold is
@@ -376,19 +400,26 @@ impl HandTracker {
     /// A partial or garbled frame is NEVER a `Pass`. Only a `Pass`/`NewHand` frame is actionable.
     fn reconcile_state(&self, f: &FrameState) -> ReconcileState {
         let tol = self.chip_tol;
-        // Fail fast on any complete contradiction (stack invariant). Run it only for a seat whose
-        // start stack, CURRENT stack AND CURRENT bet were all read: if the bet is unread this frame
-        // the running `last_bet` is stale, so a moved stack is missing-information (inconclusive),
-        // NOT a contradiction — do not false-Fail it.
-        for s in &f.seats {
-            let (Some(start), Some(stack), Some(_bet)) = (self.start_stack(&s.id), s.stack, s.bet)
-            else {
-                continue;
-            };
-            let log_c = self.committed.get(&s.id).copied().unwrap_or(0.0)
-                + self.last_bet.get(&s.id).copied().unwrap_or(0.0);
-            if (log_c - (start - stack)).abs() > tol {
-                return ReconcileState::Fail;
+        // Stack invariant, over EVERY tracked (dealt-in-at-start) seat. A seat's check runs when its
+        // current stack is read AND — for a seat STILL in hand — its current bet is read too (an
+        // unread bet leaves `last_bet` stale, so a moved stack would be missing-information, not a
+        // contradiction). A FOLDED seat's committed total is final, so it is checked on the stack
+        // alone regardless of its bet. A tracked seat whose check could NOT run leaves the frame
+        // unverified: `all_tracked_checked` falls false so a SKIPPED check can never reach `Pass`.
+        let mut all_tracked_checked = true;
+        for (id, &start) in &self.start_stacks {
+            let seat = f.seats.iter().find(|s| &s.id == id);
+            let in_hand_now = self.in_hand.get(id).copied().unwrap_or(false);
+            let bet_read = seat.and_then(|s| s.bet).is_some();
+            match seat.and_then(|s| s.stack) {
+                Some(stack) if !in_hand_now || bet_read => {
+                    let log_c = self.committed.get(id).copied().unwrap_or(0.0)
+                        + self.last_bet.get(id).copied().unwrap_or(0.0);
+                    if (log_c - (start - stack)).abs() > tol {
+                        return ReconcileState::Fail;
+                    }
+                }
+                _ => all_tracked_checked = false, // this tracked seat's invariant could not run
             }
         }
         // Pot invariant, when the pot and every tracked seat's current stack are read.
@@ -436,6 +467,7 @@ impl HandTracker {
         if have_tracked
             && f.pot.is_some()
             && all_stacks_read
+            && all_tracked_checked
             && all_inhand_bets_read
             && inhand_status_known
             && board_ok
@@ -1495,6 +1527,77 @@ mod tests {
         assert_eq!(t.start_stack("1"), Some(200.0));
         assert_eq!(t.start_stack("2"), Some(100.0));
         assert_eq!(t.start_stack("3"), Some(100.0));
+    }
+
+    /// security review R6 #1 (HIGH): a FOLDED seat's stack invariant must still run (on its stack
+    /// alone — its committed total is final) even when its bet is unread; a skipped check must not
+    /// let a contradiction slip through to `Pass`.
+    #[test]
+    fn folded_seat_contradiction_is_caught_with_unread_bet() {
+        let mut t = HandTracker::default();
+        assert_eq!(
+            t.observe(&clean_preflop(&["Ah", "Kd"])),
+            FrameOutcome::NewHand
+        );
+        // seat 2 folds (complete, reconciles): only its SB is in.
+        assert_eq!(
+            t.observe(&preflop_pot(
+                vec![
+                    seat("1", Some(200.0), Some(0.0), Some(true)),
+                    seat("2", Some(95.0), Some(5.0), Some(false)),
+                    seat("3", Some(90.0), Some(10.0), Some(true)),
+                ],
+                Some(15.0),
+            )),
+            FrameOutcome::Reconciled
+        );
+        // the folded seat's stack now implies 50 chips left it (not the 5 it committed), with its
+        // BET unread and the POT unread so only the stack invariant can catch it.
+        assert_eq!(
+            t.observe(&preflop_pot(
+                vec![
+                    seat("1", Some(200.0), Some(0.0), Some(true)),
+                    seat("2", Some(50.0), None, Some(false)),
+                    seat("3", Some(90.0), Some(10.0), Some(true)),
+                ],
+                None,
+            )),
+            FrameOutcome::Failed
+        );
+    }
+
+    /// security review R6 #2: a limped/called pot (a third seat with chips in front) is NOT a fresh
+    /// pre-action deal — clean-start rejects it rather than baselining a mid-action frame.
+    #[test]
+    fn a_limped_pot_is_not_a_clean_start() {
+        let mut t = HandTracker::default();
+        let f = FrameState {
+            seats: vec![
+                seat("1", Some(190.0), Some(10.0), Some(true)), // button limps the BB in
+                seat("2", Some(95.0), Some(5.0), Some(true)),   // SB
+                seat("3", Some(90.0), Some(10.0), Some(true)),  // BB
+            ],
+            board: vec![],
+            hole: vec!["Ah".into(), "Kd".into()],
+            pot: Some(25.0),
+            button: Some("1".into()),
+            sb: Some(5.0),
+            bb: Some(10.0),
+            ante: None,
+        };
+        assert_eq!(t.observe(&f), FrameOutcome::NoHand);
+        assert_eq!(t.hand_id(), None);
+    }
+
+    /// security review R6 #3: a clean start requires EVERY seat's dealt-in status to be read (not
+    /// just that at least one of in_hand/stack is present) — else we might miscount who is in.
+    #[test]
+    fn clean_start_requires_every_seat_dealt_in_status() {
+        let mut t = HandTracker::default();
+        let mut f = clean_preflop(&["Ah", "Kd"]);
+        f.seats[0].in_hand = None; // stack read, but dealt-in status unknown
+        assert_eq!(t.observe(&f), FrameOutcome::Inconclusive);
+        assert_eq!(t.hand_id(), None);
     }
 
     /// a preflop frame (hole unchanged) with the given seats and an explicit pot.
