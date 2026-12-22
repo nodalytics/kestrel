@@ -14,6 +14,10 @@ street, type, to}]}, payouts (prize shares of the places still to be paid, first
 chips. "to" is the player's street total after a bet, raise or all-in.
 
 Usage: uv run python ../kestrel/testplatform/ninemax_platform.py [--port 8793] [--players 9] [--seed 1]
+
+With --co-seat N the joins sit at one shared table as fleet-1..fleet-N (the rest are rule bots): two or more
+real Kestrels co-seated at a table, where the fleet's in-play hand sharing applies (each Kestrel learns its
+own name from the view's "you", and the table id names the hands shared at it).
 """
 
 import argparse
@@ -72,16 +76,18 @@ def strength(hole, board):
 
 
 class Tournament:
-    def __init__(self, name, players, rng, ante=True, outbox=None, memory=None, table=None):
+    def __init__(self, name, players, rng, ante=True, outbox=None, memory=None, table=None, clients=None):
         self.table = table  # this table's id: it names the in-play hands Kestrels share at it
         self.use_ante, self.outbox, self.board_seen, self.last = ante, outbox, 0, None
         self.memory = (
             memory if memory is not None else {}
         )  # each bot's state across tournaments, by name
         self.rng = rng
-        self.names = [name] + [f"{BOTS[k % len(BOTS)]}{k}" for k in range(1, players)]
-        self.kind = {n: n.rstrip("0123456789") for n in self.names[1:]}
-        self.me = name
+        # the real clients at this table (one, or co-seated: several Kestrels at one table, the rest rule bots)
+        self.clients = [name] if clients is None else list(clients)
+        self.names = self.clients + [f"{BOTS[k % len(BOTS)]}{k}" for k in range(len(self.clients), players)]
+        self.kind = {n: n.rstrip("0123456789") for n in self.names[len(self.clients):]}
+        self.me = self.clients[0]
         self.rng.shuffle(self.names)
         self.chips = {n: 20 * int(20 * rng.uniform(0.5, 2.5)) for n in self.names}
         self.ring = list(self.names)  # seat order, busted players removed
@@ -99,7 +105,7 @@ class Tournament:
             for n in [n for n in self.ring if self.chips[n] <= 0]:
                 self.places[n] = len(self.ring)
                 self.ring.remove(n)
-            if self.me not in self.ring or len(self.ring) == 1:
+            if not any(c in self.ring for c in self.clients) or len(self.ring) == 1:
                 if len(self.ring) == 1:
                     self.places[self.ring[0]] = 1
                 self.state = None
@@ -147,7 +153,7 @@ class Tournament:
         for p, s in zip(self.order, self.state.stacks):
             self.chips[p] = s
         for p in self.order:  # the planted behaviours' memory
-            if p == self.me:
+            if p in self.clients:
                 continue
             m = self.memory.setdefault(p, {"hands": 0, "tilt": 0})
             m["hands"] += 1
@@ -404,26 +410,28 @@ class Tournament:
                 self.finish_hand()
                 self.new_hand()
                 continue
-            if self.order[i] == self.me:
+            if self.order[i] in self.clients:
                 return
             self.apply(i, *self.bot(i))
 
-    def view(self):
+    def view(self, client=None):
+        """The table as one client sees it: its hole, its turn, the whole betting."""
+        client = self.me if client is None else client
         alive = len(self.ring)
-        if self.me in self.places:
-            p = self.places[self.me]
-            return {"you": self.me, "table": self.table, "finished": True, "place": p,
+        if client in self.places:
+            p = self.places[client]
+            return {"you": client, "table": self.table, "finished": True, "place": p,
                     "prize": PAYOUTS[p - 1] if p <= len(PAYOUTS) else 0,
-                    "chips": self.chips.get(self.me, 0), "hands": self.hands}  # fmt: skip
+                    "chips": self.chips.get(client, 0), "hands": self.hands}  # fmt: skip
         st = self.state
-        i = self.order.index(self.me)
+        i = self.order.index(client)
         return {
-            "you": self.me,
+            "you": client,
             "table": self.table,
             "finished": False,
             "last_hand": self.last,
             "payouts": PAYOUTS[:alive],
-            "chips": self.chips[self.me],
+            "chips": self.chips[client],
             "hand": {
                 "id": self.hands,
                 "players": [
@@ -446,7 +454,7 @@ class Tournament:
 
 
 class Platform:
-    def __init__(self, players, seed):
+    def __init__(self, players, seed, co_seats=0):
         self.players, self.rng, self.lock, self.t = (
             players,
             random.Random(seed),
@@ -455,35 +463,59 @@ class Platform:
         )
         self.memory = {}  # the bots' state across tournaments
         self.tables_n = 0  # each join makes a new table; its id names the in-play hands at it
+        # co-seat mode: every join sits at one shared table, as fleet-1..fleet-N (real Kestrels, co-seated)
+        self.co_seats, self.co_join, self.co_table = co_seats, 0, None
 
     def handle(self, method, path, q, body):
         with self.lock:
             if method == "POST" and path == "/join":
                 tok = secrets.token_hex(8)
+                if self.co_seats:
+                    if self.co_join >= self.co_seats:
+                        return {"error": f"the shared table seats {self.co_seats} clients"}
+                    if self.co_table is None:
+                        self.tables_n += 1
+                        self.co_table = Tournament(
+                            f"fleet-{self.co_join + 1}",
+                            self.players,
+                            self.rng,
+                            memory=self.memory,
+                            table=f"t-{self.tables_n}",
+                            clients=[f"fleet-{k + 1}" for k in range(self.co_seats)],
+                        )
+                    name = f"fleet-{self.co_join + 1}"
+                    self.co_join += 1
+                    self.t[tok] = (self.co_table, name)
+                    return {"token": tok}
                 self.tables_n += 1
-                self.t[tok] = Tournament(
-                    str(body.get("name", "kestrel")),
-                    self.players,
-                    self.rng,
-                    memory=self.memory,
-                    table=f"t-{self.tables_n}",
+                name = str(body.get("name", "kestrel"))
+                self.t[tok] = (
+                    Tournament(
+                        name,
+                        self.players,
+                        self.rng,
+                        memory=self.memory,
+                        table=f"t-{self.tables_n}",
+                    ),
+                    name,
                 )
                 return {"token": tok}
-            t = self.t.get(
+            entry = self.t.get(
                 q.get("token", [body.get("token", "")])[0]
                 if method == "GET"
                 else body.get("token", "")
             )
-            if t is None:
+            if entry is None:
                 return {"error": "unknown token"}
+            t, client = entry
             if method == "GET" and path == "/state":
-                return t.view()
+                return t.view(client)
             if method == "POST" and path == "/act":
                 st = t.state
                 if (
                     st is None
                     or st.actor_index is None
-                    or t.order[st.actor_index] != t.me
+                    or t.order[st.actor_index] != client
                 ):
                     return {"error": "not your turn"}
                 a = body.get("action", "")
@@ -506,10 +538,18 @@ def main():
         "--bots",
         help="the bots, comma-separated (e.g. tag,switcher,tilter,ally,ally,station,limper,odd)",
     )
+    ap.add_argument(
+        "--co-seat",
+        type=int,
+        default=0,
+        metavar="N",
+        help="sit N real clients at one shared table (fleet-1..fleet-N, the rest rule bots), for "
+        "co-seated Kestrels that share their hands in play",
+    )
     a = ap.parse_args()
     if a.bots:
         BOTS[:] = a.bots.split(",")
-    serve(Platform(a.players, a.seed), a.port)
+    serve(Platform(a.players, a.seed, a.co_seat), a.port)
 
 
 def serve(plat, port):
