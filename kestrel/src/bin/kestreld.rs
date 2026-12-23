@@ -58,6 +58,11 @@ fn usage() -> i32 {
                      [--observe on|off]   (paper-trading: advise moves + log them, never execute; no desktop input)
                      [--collude none|concede]   (co-seat collusion: concede = a hand strictly behind a
                      co-seated Kestrel's pinned hand commits no more chips, check if free; docs/gossip.md)
+       kestreld grind CONNECTOR --dry-run | --live [--arm]   game-selection auto-pilot: scan the lobby,
+                     size the entry by bankroll and play the best +EV game
+                     [--model M] [--pack DIR] [--db FILE|off] [--max-cycles N]
+                     [--floor F] [--max-buyin B] [--stop-loss L] [--take-profit P] [--max-entries N]
+                     (dry-run logs intents and commits nothing; live needs --arm + --model + --pack)
        kestreld                         (no arguments: start the app and open it, as a double-click does)
        kestreld start                   the same without opening the browser (the desktop app runs it)
        kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...

@@ -189,7 +189,12 @@ pub fn parse_lobby_rows(raw: &Value) -> Vec<GameCandidate> {
             Some(f) => f,
             None => continue,
         };
-        let field = row.get("field").and_then(Value::as_u64).unwrap_or(0) as u32;
+        // `read_cell` emits the OCR'd field as json!(f64) ⇒ a float number, so accept a float as
+        // well as an integer; `as_u64` alone would read every live frame's field as 0.
+        let field = row
+            .get("field")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f as u64)))
+            .unwrap_or(0) as u32;
         // enrich `extra` with per-format economics the EV model reads; other
         // formats keep the whole row unchanged (no schema change here).
         let extra = match format {
@@ -429,6 +434,19 @@ mod tests {
         let b = &got[1];
         assert_eq!(b.format, Format::Sng);
         assert!(b.extra.get("payouts").is_none(), "no synthesised ladder");
+    }
+
+    #[test]
+    fn field_reads_a_float_cell() {
+        // read_cell emits the OCR'd field as json!(f64) ⇒ e.g. 6.0, so the parser must accept a
+        // float, not only an integer: as_u64 alone silently yields field = 0 on every live frame.
+        let raw = json!({"rows":[
+            {"name":"Hyper SNG","kind":"sng","buyin":1.0,"field":6.0,"fee":0.09,
+             "payouts":[2.73,1.638,1.092],"speed":"hyper"}
+        ]});
+        let got = parse_lobby_rows(&raw);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].field, 6, "a float field cell must parse to 6, not 0");
     }
 
     #[test]
