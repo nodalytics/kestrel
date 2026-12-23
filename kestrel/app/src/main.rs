@@ -1093,6 +1093,13 @@ impl App {
         if !solvers.contains(&f.solver) {
             f.solver = solvers.first().cloned().unwrap_or_default();
         }
+        // the chosen solver's own note: kestrel-river's says it loses as shipped, and it must not be picked unread
+        let solver_about = self
+            .solvers
+            .iter()
+            .find(|s| string(s, "name") == f.solver && f.solver != "none")
+            .map(|s| string(s, "about"))
+            .unwrap_or_default();
         let mut done = None;
         egui::Modal::new(egui::Id::unique("new_table")).show(ctx, |ui| {
             ui.heading("New table");
@@ -1114,6 +1121,14 @@ impl App {
                     ui.label("Solver");
                     combo(ui, "nt_solver", &mut f.solver, &solvers);
                     ui.end_row();
+                    if !solver_about.is_empty() {
+                        ui.label("");
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(&solver_about).weak())
+                                .wrap_mode(egui::TextWrapMode::Wrap),
+                        );
+                        ui.end_row();
+                    }
                     ui.label("Hands");
                     ui.add(egui::DragValue::new(&mut f.hands).range(1..=1_000_000));
                     ui.end_row();
