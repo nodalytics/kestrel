@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use kestrel::core::buckets::buckets_init;
 use kestrel::core::net::Net;
 use kestrel::core::practice::{
-    position_names, practice_mismatch, PracticeConfig, PracticeSeat, PracticeTournament,
+    position_names, practice_mismatch, Answer, PracticeConfig, PracticeSeat, PracticeTournament,
 };
 
 fn run(t: &mut PracticeTournament, max_hands: i32) -> Value {
@@ -23,7 +23,7 @@ fn run(t: &mut PracticeTournament, max_hands: i32) -> Value {
             break;
         }
         let mut emit = |e: &Value| cell.borrow_mut().push(e.clone());
-        let mut ask = |q: &Value| -> i32 {
+        let mut slot_of = |q: &Value| -> i32 {
             cell.borrow_mut().push(q.clone());
             asked += 1;
             let c = q["choices"].as_array().expect("choices");
@@ -44,6 +44,10 @@ fn run(t: &mut PracticeTournament, max_hands: i32) -> Value {
             c[(asked * 7 + street) % c.len()]["slot"]
                 .as_i64()
                 .unwrap_or(0) as i32
+        };
+        let mut ask = |q: &Value| match slot_of(q) {
+            x if x < 0 => Answer::Stop,
+            x => Answer::Slot(x as usize),
         };
         t.play_hand(&mut emit, Some(&mut ask)).expect("play a hand");
     }

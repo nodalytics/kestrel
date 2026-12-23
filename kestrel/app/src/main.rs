@@ -128,6 +128,8 @@ struct App {
     selected: Option<i64>,
     grid: bool,
     advice: bool,
+    /// a size of the person's own at their turn, in bb, and the turn it was typed for
+    custom_to: (String, f64),
     new_table: Option<NewTable>,
     new_practice: Option<NewPractice>,
     // models, connectors, settings, log
@@ -144,6 +146,16 @@ struct App {
     trainer: TrainerPage,
     opponents: OpponentsPage,
     results: ResultsPage,
+}
+
+/// big blinds as "4" or "4.5"
+fn fmt_bb(x: f64) -> String {
+    let r = (x * 10.0).round() / 10.0;
+    if (r - r.round()).abs() < 1e-9 {
+        format!("{r:.0}")
+    } else {
+        format!("{r:.1}")
+    }
 }
 
 fn names(a: &[Value], keep: impl Fn(&Value) -> bool) -> Vec<String> {
@@ -262,6 +274,7 @@ impl App {
             selected: None,
             grid: false,
             advice: false,
+            custom_to: (String::new(), 0.0),
             new_table: None,
             new_practice: None,
             models: vec![],
@@ -845,6 +858,67 @@ impl App {
                 }
                 ui.checkbox(&mut self.advice, "Kestrel's advice");
             });
+            // sizes beyond the model's: the server's presets, and an amount of one's own clamped to the legal range
+            let mut to_bb = None;
+            let r = e.get("raise").filter(|r| !arr(r, "sizes").is_empty());
+            if let Some(r) = r {
+                let (lo, hi) = (num(r, "min_bb", 0.0), num(r, "max_bb", 0.0));
+                let key = format!(
+                    "{id}:{}:{}:{}",
+                    int(&e, "hand", 0),
+                    int(&e, "street", 0),
+                    arr(&e, "log").len()
+                );
+                if self.custom_to.0 != key {
+                    self.custom_to = (key, num(&arr(r, "sizes")[0], "to_bb", lo));
+                }
+                let bet = r.get("bet").and_then(Value::as_bool) == Some(true);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(muted(
+                        p,
+                        if bet {
+                            "Other sizes (bet, bb):"
+                        } else {
+                            "Other sizes (raise to, bb):"
+                        },
+                    ));
+                    for z in arr(r, "sizes") {
+                        let x = num(z, "to_bb", 0.0);
+                        if ui
+                            .button(format!("{} {}", string(z, "label"), fmt_bb(x)))
+                            .clicked()
+                        {
+                            to_bb = Some(x);
+                        }
+                    }
+                    ui.add(
+                        egui::DragValue::new(&mut self.custom_to.1)
+                            .range(lo..=hi)
+                            .speed(0.5)
+                            .max_decimals(1),
+                    );
+                    let word = if bet { "Bet" } else { "Raise to" };
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(word).color(Color32::WHITE).strong())
+                                .fill(p.accent),
+                        )
+                        .clicked()
+                    {
+                        to_bb = Some(self.custom_to.1.clamp(lo, hi));
+                    }
+                });
+            }
+            if let Some(x) = to_bb {
+                if let Some(Value::Object(s)) = self.state.get_mut(&id) {
+                    s.insert("type".into(), json!("practice_waiting"));
+                }
+                self.client.post(
+                    format!("/v1/practice/{id}/act"),
+                    json!({"to_bb": x}),
+                    Tag::Act(id),
+                );
+            }
             if let Some(slot) = act {
                 // the buttons go until the next turn
                 if let Some(Value::Object(s)) = self.state.get_mut(&id) {

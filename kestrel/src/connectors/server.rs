@@ -35,7 +35,8 @@ use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
 use crate::core::ninemax_spot::{ninemax_decide, NMSpot};
 use crate::core::practice::{
-    practice_mismatch, HeadsUp, PracticeConfig, PracticeSeat, PracticeTournament,
+    practice_mismatch, raise_json, Answer, HeadsUp, PracticeConfig, PracticeSeat,
+    PracticeTournament,
 };
 use crate::core::random::{std_sort, Mt64};
 use crate::core::texassolver::TexasSolverConfig;
@@ -467,8 +468,10 @@ struct TableState {
 struct Wait {
     /// the pending question, or null
     your_turn: Value,
-    /// the chosen slot (-2: none yet)
+    /// the chosen slot (-2: none yet, -3: a size of the person's own, in `to`)
     answer: i32,
+    /// that size, in chips, in the units of the question's `raise` range
+    to: i64,
 }
 
 struct TableRun {
@@ -519,6 +522,7 @@ impl TableRun {
             wait: Mutex::new(Wait {
                 your_turn: Value::Null,
                 answer: -2,
+                to: 0,
             }),
             wait_cv: Condvar::new(),
             th: Mutex::new(None),
@@ -2205,7 +2209,7 @@ fn practice_thread(
             }
         };
         while !tour.over() && !t.stopped() && lock(&t.st).done < t.hands {
-            let mut ask = |q: &Value| -> i32 {
+            let mut ask = |q: &Value| -> Answer {
                 let mut ev = q.clone();
                 ev["table"] = json!(t.id);
                 ev["connector"] = json!("practice");
@@ -2223,9 +2227,11 @@ fn practice_thread(
                 }
                 w.your_turn = Value::Null;
                 if t.stopped() {
-                    -1
+                    Answer::Stop
+                } else if w.answer == -3 {
+                    Answer::To(w.to)
                 } else {
-                    w.answer
+                    Answer::Slot(w.answer.max(0) as usize)
                 }
             };
             let mut emit = |e: &Value| {
@@ -2498,8 +2504,20 @@ fn hu_practice_thread(
                     .enumerate()
                     .map(|(k, x)| json!({"slot": k, "label": x.2, "advice": x.3}))
                     .collect();
+                let raise = if s.can_raise {
+                    raise_json(
+                        0,
+                        s.their_bet.max(s.my_bet),
+                        s.min_to,
+                        s.max_to,
+                        s.pot,
+                        s.their_bet - s.my_bet,
+                    )
+                } else {
+                    Value::Null
+                };
                 let mut ev = json!({"type": "practice_your_turn", "hand": hand, "street": street_of(s), "actor": seat,
-                    "pos": pos[seat], "choices": choices, "seats": seats(s, seat, s.my_bet, s.their_bet),
+                    "pos": pos[seat], "choices": choices, "raise": raise, "seats": seats(s, seat, s.my_bet, s.their_bet),
                     "board": board_of(s), "pot_bb": s.pot as f64 / 100.0, "log": log.borrow().clone(),
                     "players_left": 2});
                 publish(&mut ev);
@@ -2518,9 +2536,13 @@ fn hu_practice_thread(
                 if t.stopped() {
                     return None;
                 }
-                let k = (w.answer.max(0) as usize).min(ch.len() - 1);
                 *last.borrow_mut() = None;
                 *picked.borrow_mut() = ch.clone();
+                if w.answer == -3 && s.can_raise {
+                    // the person's own size: the model maps it into its tree as it does Slumbot's (decide)
+                    return Some((b'b', w.to.clamp(s.min_to, s.max_to)));
+                }
+                let k = (w.answer.max(0) as usize).min(ch.len() - 1);
                 return Some((ch[k].0, ch[k].1));
             }
             let e = engines[p].as_mut().expect("a model seat has an engine");
@@ -2698,12 +2720,36 @@ fn practice_act(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) ->
         return Ok(());
     };
     let body = parse_body(req);
+    let to_bb = body
+        .as_ref()
+        .and_then(|b| obj_get(b, "to_bb"))
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite());
+    if let Some(x) = to_bb {
+        // a size of the person's own: clamped to the question's legal range
+        let mut w = lock(&t.wait);
+        if w.your_turn.is_null() {
+            reply(res, json!({"error": "not your turn"}), 409);
+            return Ok(());
+        }
+        let r = &w.your_turn["raise"];
+        let (Some(lo), Some(hi)) = (r["min_bb"].as_f64(), r["max_bb"].as_f64()) else {
+            reply(res, json!({"error": "no bet or raise is legal here"}), 400);
+            return Ok(());
+        };
+        w.to = (x.clamp(lo, hi) * 100.0).round() as i64;
+        w.answer = -3;
+        drop(w);
+        t.wait_cv.notify_all();
+        reply(res, json!({"ok": true}), 200);
+        return Ok(());
+    }
     let Some(slot) = body
         .as_ref()
         .and_then(|b| obj_get(b, "slot"))
         .filter(|v| is_int(v))
     else {
-        reply(res, json!({"error": "need slot"}), 400);
+        reply(res, json!({"error": "need slot or to_bb"}), 400);
         return Ok(());
     };
     let slot = slot.as_i64().unwrap_or(i64::MAX);
