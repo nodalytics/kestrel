@@ -116,6 +116,21 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
     // bypass the HTTP/WS route checks on an ordinary connector.
     let transport_type = value_str(&r["transport"], "type", "")?;
     let desktop = transport_type == "desktop" || transport_type == "vnc";
+    // `observe_only` pins a connector to reads — a hard safety gate — so fail CLOSED: reject anything
+    // but a real boolean (a YAML `yes`/`True`/quoted string parses as non-bool here and must NOT be
+    // silently ignored), and reject it on a transport that cannot enforce it (only the desktop/vnc
+    // transport forces Observe; see DesktopTransport::build).
+    if let Some(v) = r.get("observe_only").filter(|v| !v.is_null()) {
+        if !v.is_boolean() {
+            return Err(format!("{}: observe_only must be true or false", c.name));
+        }
+        if !desktop {
+            return Err(format!(
+                "{}: observe_only needs a desktop or vnc transport (nothing else enforces it)",
+                c.name
+            ));
+        }
+    }
     const DESKTOP_OPS: &[&str] = &["state", "find", "click", "type", "act", "capture", "list"];
     for (name, rt) in pairs(&r["routes"]) {
         if let Some(op) = rt.get("op").and_then(Value::as_str) {
@@ -177,21 +192,29 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
     scan(r, &c.name, &mut env)?;
     c.env = env;
     let tr = &r["transport"];
-    let ws = value_str(tr, "websocket", "")?; // the default is worked out first, as the C++ argument is
-    let base = value_str(tr, "base_url", &ws)?;
-    if !base.is_empty() {
-        c.hosts.push(base);
-    }
-    // Disclose the control surface a desktop/vnc connector drives, so `kestreld check` and every
-    // review shows it talks to a screen/keyboard (and which VNC host), not only an HTTP endpoint.
     if desktop {
+        // A desktop/vnc connector drives a screen/keyboard, not an HTTP endpoint. Disclose THAT as its
+        // only host — base_url/websocket are meaningless here and are deliberately not listed, so a
+        // stray one cannot mask the real control surface in `kestreld check` or a review. The vnc
+        // entry also flags `insecure` (cleartext, no TLS) when set.
         let host = value_str(tr, "host", "")?;
         c.hosts
             .push(if transport_type == "vnc" && !host.is_empty() {
-                format!("vnc://{host}:{}", value_i64(tr, "port", 5900)?)
+                let insecure = tr.get("insecure").and_then(Value::as_bool).unwrap_or(false);
+                format!(
+                    "vnc://{host}:{}{}",
+                    value_i64(tr, "port", 5900)?,
+                    if insecure { " (insecure: no TLS)" } else { "" }
+                )
             } else {
                 "desktop: this computer's screen, mouse and keyboard".to_string()
             });
+    } else {
+        let ws = value_str(tr, "websocket", "")?; // default worked out first, as the C++ argument is
+        let base = value_str(tr, "base_url", &ws)?;
+        if !base.is_empty() {
+            c.hosts.push(base);
+        }
     }
     for (_, rt) in pairs(&r["routes"]) {
         let p = value_str(rt, "path", "")?;
@@ -1278,6 +1301,56 @@ fields:
         assert!(
             load_yaml(&yaml).is_err(),
             "an unknown op must be rejected at load time"
+        );
+    }
+
+    /// `observe_only` is a safety gate: load fails CLOSED on a non-boolean value (a quoted string or
+    /// a number) rather than silently treating it as "not pinned".
+    #[test]
+    fn observe_only_must_be_boolean() {
+        for bad in ["\"true\"", "maybe", "1"] {
+            let yaml =
+                DESKTOP_YAML.replace("players: 3}", &format!("players: 3}}\nobserve_only: {bad}"));
+            assert!(
+                load_yaml(&yaml).is_err(),
+                "observe_only: {bad} (non-boolean) must be rejected"
+            );
+        }
+    }
+
+    /// A real boolean `observe_only` loads on a desktop transport.
+    #[test]
+    fn observe_only_true_loads_on_desktop() {
+        let yaml = DESKTOP_YAML.replace("players: 3}", "players: 3}\nobserve_only: true");
+        assert!(
+            load_yaml(&yaml).is_ok(),
+            "observe_only: true should load on desktop"
+        );
+    }
+
+    /// `observe_only` is rejected on a transport that cannot enforce it (HTTP), so it can never give
+    /// a false sense of safety on a connector that would still act.
+    #[test]
+    fn observe_only_rejected_on_non_desktop() {
+        let yaml = r#"
+name: test-http-observe
+codec: structured
+game: {variant: nlhe, players: 3}
+observe_only: true
+transport:
+  base_url: http://127.0.0.1:9/
+routes:
+  state: { path: /state, method: GET }
+  act: { path: /act }
+flow:
+  start: state
+  act: act
+fields:
+  me: { value: "1" }
+"#;
+        assert!(
+            load_yaml(yaml).is_err(),
+            "observe_only on an HTTP transport must be rejected"
         );
     }
 }

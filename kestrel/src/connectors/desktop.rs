@@ -520,6 +520,19 @@ fn effective_mode(observe_only: bool, requested: RunMode) -> RunMode {
     }
 }
 
+/// Read the `observe_only` safety flag, failing CLOSED. Absent or `false` → not pinned; `true` →
+/// pinned; any malformed value (a string like `"yes"`, a number) → pinned, never silently ignored.
+/// `load_connector` rejects a malformed value outright so a user gets a clear error; this keeps the
+/// transport safe even when built directly from a spec that skipped that check — the read-only
+/// capture example, or the dry-run path.
+fn observe_only_flag(raw: &Value) -> bool {
+    match raw.get("observe_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => true,
+    }
+}
+
 /// the result a suppressed op returns in observe mode: a marker plus what it would have done.
 fn simulated_response(op: &str, route: &Value) -> Value {
     json!({"simulated": true, "would": {"op": op, "route": route.clone()}})
@@ -545,13 +558,7 @@ impl DesktopTransport {
 
     fn build(spec: &ConnectorSpec, mode: RunMode) -> Result<DesktopTransport, String> {
         // Fail-closed: a spec marked `observe_only` can never commit, whatever mode was requested.
-        let mode = effective_mode(
-            spec.raw
-                .get("observe_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            mode,
-        );
+        let mode = effective_mode(observe_only_flag(&spec.raw), mode);
         let tr = super::json_util::at(&spec.raw, "transport")?;
         let tr = tr
             .as_object()
@@ -2845,6 +2852,17 @@ mod observe_tests {
         // without it, the requested mode is honoured unchanged.
         assert_eq!(effective_mode(false, RunMode::Live), RunMode::Live);
         assert_eq!(effective_mode(false, RunMode::DryRun), RunMode::DryRun);
+    }
+
+    #[test]
+    fn observe_only_flag_fails_closed() {
+        assert!(!observe_only_flag(&json!({}))); // absent
+        assert!(!observe_only_flag(&json!({ "observe_only": false })));
+        assert!(observe_only_flag(&json!({ "observe_only": true })));
+        // malformed values (string, number) are treated as PINNED, never silently ignored.
+        assert!(observe_only_flag(&json!({ "observe_only": "true" })));
+        assert!(observe_only_flag(&json!({ "observe_only": "yes" })));
+        assert!(observe_only_flag(&json!({ "observe_only": 1 })));
     }
 
     #[test]
