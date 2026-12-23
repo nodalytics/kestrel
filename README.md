@@ -5,6 +5,9 @@
 Kestrel is a poker advisor and self-playing bot for 9-max tournaments, with heads-up as a second mode. It plays on
 platforms that offer a bot API, through connectors described in a file, and comes with a web page and a desktop app.
 
+For now Kestrel plays no-limit Texas hold'em (NLHE) only: a connector for any other game (Omaha, limit, short deck) is
+refused when it loads, and supporting one would take new models, not a new connector file.
+
 Kestrel's advice is for study and its own bot tables, not for real-money sites or real-time assistance there.
 
 ## Start it
