@@ -110,7 +110,26 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
             return Err(format!("{}: flow.{k} is required", c.name));
         }
     }
+    // Desktop/VNC connectors declare routes by an `op` (state/find/click/type/act/capture/list) that
+    // the desktop transport builder runs, not by an HTTP `path` or a WebSocket `message`. Accept an
+    // `op` route ONLY on a desktop/vnc transport, and only for a known op, so an `op` field can never
+    // bypass the HTTP/WS route checks on an ordinary connector.
+    let transport_type = value_str(&r["transport"], "type", "")?;
+    let desktop = transport_type == "desktop" || transport_type == "vnc";
+    const DESKTOP_OPS: &[&str] = &["state", "find", "click", "type", "act", "capture", "list"];
     for (name, rt) in pairs(&r["routes"]) {
+        if let Some(op) = rt.get("op").and_then(Value::as_str) {
+            if !desktop {
+                return Err(format!(
+                    "{}: routes.{name}: an `op` route needs a desktop or vnc transport",
+                    c.name
+                ));
+            }
+            if !DESKTOP_OPS.contains(&op) {
+                return Err(format!("{}: routes.{name}: unknown op `{op}`", c.name));
+            }
+            continue;
+        }
         if !contains(rt, "path") && !contains(rt, "message") {
             return Err(format!(
                 "{}: routes.{name} has no path (HTTP) or message (WebSocket)",
@@ -159,7 +178,21 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
     c.env = env;
     let tr = &r["transport"];
     let ws = value_str(tr, "websocket", "")?; // the default is worked out first, as the C++ argument is
-    c.hosts.push(value_str(tr, "base_url", &ws)?);
+    let base = value_str(tr, "base_url", &ws)?;
+    if !base.is_empty() {
+        c.hosts.push(base);
+    }
+    // Disclose the control surface a desktop/vnc connector drives, so `kestreld check` and every
+    // review shows it talks to a screen/keyboard (and which VNC host), not only an HTTP endpoint.
+    if desktop {
+        let host = value_str(tr, "host", "")?;
+        c.hosts
+            .push(if transport_type == "vnc" && !host.is_empty() {
+                format!("vnc://{host}:{}", value_i64(tr, "port", 5900)?)
+            } else {
+                "desktop: this computer's screen, mouse and keyboard".to_string()
+            });
+    }
     for (_, rt) in pairs(&r["routes"]) {
         let p = value_str(rt, "path", "")?;
         if p.contains("://") {
@@ -1160,6 +1193,91 @@ mod redirect_tests {
         assert!(
             elsewhere.accept().is_err(),
             "the redirect's target was contacted"
+        );
+    }
+}
+
+#[cfg(test)]
+mod desktop_route_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// write `yaml` to a unique temp file, load it, clean up, and return the result
+    fn load_yaml(yaml: &str) -> Result<ConnectorSpec, String> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "kestrel_route_test_{}_{}.yaml",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, yaml).unwrap();
+        let r = load_connector(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        r
+    }
+
+    const DESKTOP_YAML: &str = r#"
+name: test-desktop-op
+codec: structured
+game: {variant: nlhe, players: 3}
+transport:
+  type: desktop
+routes:
+  state: { op: state }
+  act: { op: act, move: "${action}", size: "${num:amount}" }
+flow:
+  start: state
+  state: state
+  act: act
+fields:
+  me: { value: "1" }
+"#;
+
+    /// A desktop connector declares its routes with an `op` field (not an HTTP `path` or a
+    /// WebSocket `message`); the desktop transport builder is what validates those ops, so
+    /// `load_connector` must accept such a connector rather than reject it for "no path".
+    #[test]
+    fn desktop_op_routes_load() {
+        let r = load_yaml(DESKTOP_YAML);
+        assert!(
+            r.is_ok(),
+            "a desktop op-route connector should load, got {:?}",
+            r.err()
+        );
+    }
+
+    /// An `op` route must NOT be a back door around the HTTP/WS route checks on an ordinary
+    /// connector: it is rejected unless the transport is desktop/vnc.
+    #[test]
+    fn op_route_rejected_on_http_transport() {
+        let yaml = r#"
+name: test-http-op
+codec: structured
+game: {variant: nlhe, players: 3}
+transport:
+  base_url: http://127.0.0.1:9/
+routes:
+  state: { op: state }
+  act: { op: act }
+flow:
+  start: state
+  act: act
+fields:
+  me: { value: "1" }
+"#;
+        assert!(
+            load_yaml(yaml).is_err(),
+            "an op route on an HTTP transport must be rejected"
+        );
+    }
+
+    /// Only the known desktop ops are accepted; an unknown op is rejected at load time.
+    #[test]
+    fn unknown_op_is_rejected() {
+        let yaml = DESKTOP_YAML.replace("op: state", "op: wipe_disk");
+        assert!(
+            load_yaml(&yaml).is_err(),
+            "an unknown op must be rejected at load time"
         );
     }
 }

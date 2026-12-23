@@ -508,6 +508,18 @@ fn allowed(tier: OpTier, mode: RunMode) -> bool {
     }
 }
 
+/// A connector that pins itself to reads only (`observe_only: true`) is forced to Observe no matter
+/// which mode is requested, so a mis-set `--observe off` can never make it commit a click/act. This is
+/// the fail-closed enforcement behind the spec's observe-only note; drop it once the act path binds
+/// each decision to its hand id / action count and refuses a stale click.
+fn effective_mode(observe_only: bool, requested: RunMode) -> RunMode {
+    if observe_only {
+        RunMode::Observe
+    } else {
+        requested
+    }
+}
+
 /// the result a suppressed op returns in observe mode: a marker plus what it would have done.
 fn simulated_response(op: &str, route: &Value) -> Value {
     json!({"simulated": true, "would": {"op": op, "route": route.clone()}})
@@ -532,6 +544,14 @@ impl DesktopTransport {
     }
 
     fn build(spec: &ConnectorSpec, mode: RunMode) -> Result<DesktopTransport, String> {
+        // Fail-closed: a spec marked `observe_only` can never commit, whatever mode was requested.
+        let mode = effective_mode(
+            spec.raw
+                .get("observe_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            mode,
+        );
         let tr = super::json_util::at(&spec.raw, "transport")?;
         let tr = tr
             .as_object()
@@ -2815,6 +2835,16 @@ mod observe_tests {
         assert_eq!(op_tier("buy_in"), OpTier::Commit);
         // OPERATE: `act` is a commit, so observe/dry-run suppress it (never a live move).
         assert_eq!(op_tier("act"), OpTier::Commit);
+    }
+
+    #[test]
+    fn observe_only_forces_observe_over_any_mode() {
+        // `observe_only: true` pins the transport to reads even if Live/DryRun is requested.
+        assert_eq!(effective_mode(true, RunMode::Live), RunMode::Observe);
+        assert_eq!(effective_mode(true, RunMode::DryRun), RunMode::Observe);
+        // without it, the requested mode is honoured unchanged.
+        assert_eq!(effective_mode(false, RunMode::Live), RunMode::Live);
+        assert_eq!(effective_mode(false, RunMode::DryRun), RunMode::DryRun);
     }
 
     #[test]
