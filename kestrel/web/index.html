@@ -144,6 +144,11 @@ main { padding: 18px; max-width: 1400px; margin: 0 auto; }
 .mini .pt .streetlabel { font-size: 9px; top: 8px; left: 10px; } .mini .pt .pot { font-size: 10px; } .mini .pt .pot b { font-size: 12px; }
 .moves { display: flex; flex-wrap: wrap; gap: 8px; }
 .moves .btn { flex: 1 1 auto; min-width: 92px; }
+.sizes { margin-top: 10px; }
+.sizes .moves .btn { min-width: 64px; font-size: 12px; padding: 6px 8px; }
+.sizes .custom { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+.sizes .custom input { width: 96px; }
+.movehead { font-size: 11px; color: var(--muted); margin: 0 0 6px; }
 .advice { margin-top: 12px; }
 .paper { margin: 0 0 10px; padding: 6px 10px; border-radius: 6px; background: var(--line); font-weight: 600; font-size: 13px; }
 .advice-badge { margin-top: 8px; display: inline-block; padding: 3px 8px; border-radius: 6px; background: var(--line); font-size: 12px; font-weight: 600; }
@@ -437,7 +442,7 @@ function movesPanel(t) {
   const best = Math.max(...q.choices.map(c => c.advice));
   const adv = showAdvice ? `<div class="bars advice">${q.choices.map(c => `<div class="bar ${c.advice === best ? "pick" : ""}"><span class="lab">${esc(c.label)}</span><div class="t"><div class="f" style="width:${(c.advice * 100).toFixed(1)}%"></div></div><span class="p mono">${(c.advice * 100).toFixed(0)}%</span></div>`).join("")}</div>` : "";
   return `<div class="panel"><h3>Your move · ${esc(q.pos)} · pot ${(+q.pot_bb).toFixed(1)} bb</h3>
-    <div class="moves">${q.choices.map(c => `<button class="btn ${c.slot === 0 ? "" : "primary"}" onclick="act(${t.id}, ${c.slot})">${esc(c.label)}</button>`).join("")}</div>
+    ${q.raise ? `<div class="movehead">The model's moves</div>` : ""}<div class="moves">${q.choices.map(c => `<button class="btn ${c.slot === 0 ? "" : "primary"}" onclick="act(${t.id}, ${c.slot})">${esc(c.label)}</button>`).join("")}</div>${sizesRow(t, q)}
     <label class="reach" style="display:flex;gap:6px;align-items:center;margin-top:12px"><input type="checkbox" ${showAdvice ? "checked" : ""} onchange="toggleAdvice(this.checked)" style="width:auto"> Kestrel's advice for this spot</label>${adv}</div>`;
 }
 function lastMove(t) {
@@ -447,9 +452,30 @@ function lastMove(t) {
   return `<div class="why" style="margin-top:8px">Last: ${esc(d.pos)} ${esc(d.name)} ${o ? esc(o.label) : ""}</div>`;
 }
 function toggleAdvice(v) { showAdvice = v; try { localStorage.setItem("kestrel-advice", v ? "1" : "0"); } catch {} render(); }
-async function act(id, slot) {
+// sizes beyond the model's: the server's presets and an amount of the person's own, clamped to the legal range there
+const customTo = new Map();
+const bbFmt = x => (Math.round(x * 10) / 10).toString();
+function sizesRow(t, q) {
+  const r = q.raise;
+  if (!r || !Array.isArray(r.sizes) || !r.sizes.length) return "";
+  const word = r.bet ? "Bet" : "Raise to";
+  const key = `${t.id}:${q.hand}:${q.street}:${(q.log || []).length}`;
+  const v = customTo.get(t.id)?.key === key ? customTo.get(t.id).v : bbFmt(r.sizes[0].to_bb);
+  return `<div class="sizes"><div class="movehead">Other sizes (${r.bet ? "bet" : "raise to"}, bb)</div>
+    <div class="moves">${r.sizes.map(z => `<button class="btn" onclick="actTo(${t.id}, ${+z.to_bb})">${esc(z.label)} <span class="mono">${bbFmt(z.to_bb)}</span></button>`).join("")}</div>
+    <div class="custom"><input class="mono" type="number" id="to-${t.id}" min="${+r.min_bb}" max="${+r.max_bb}" step="0.5" value="${esc(String(v))}"
+      oninput="customTo.set(${t.id}, {key: '${key}', v: this.value})" onkeydown="if (event.key === 'Enter') actTo(${t.id}, +this.value)">
+      <span class="why">${bbFmt(r.min_bb)}–${bbFmt(r.max_bb)} bb</span>
+      <button class="btn primary" onclick="actTo(${t.id}, +document.getElementById('to-${t.id}').value)">${word}</button></div></div>`;
+}
+async function actTo(id, toBb) {
+  if (!Number.isFinite(toBb)) { toast("Enter an amount in big blinds"); return; }
+  customTo.delete(id);
+  return act(id, null, toBb);
+}
+async function act(id, slot, toBb) {
   const t = tables.get(id); if (t) t.yourTurn = null;
-  const r = await api(`/v1/practice/${id}/act`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ slot }) });
+  const r = await api(`/v1/practice/${id}/act`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(toBb != null ? { to_bb: toBb } : { slot }) });
   if (r.error) {
     // the move was refused, so the turn is still the player's: bring the buttons back
     if (t && !t.yourTurn && t.state?.type === "practice_your_turn") t.yourTurn = t.state;

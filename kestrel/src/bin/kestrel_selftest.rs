@@ -16,7 +16,7 @@ use kestrel::core::net::{features, start_equity, strength, Net, TourneyCtx};
 use kestrel::core::ninemax_search::SearchConfig;
 use kestrel::core::ninemax_spot::{ninemax_decide, NMAction, NMAdvice, NMPlayer, NMSpot};
 use kestrel::core::play_rules::{apply_mined_rules, apply_play_rules, parse_mined_rules};
-use kestrel::core::practice::{PracticeConfig, PracticeSeat, PracticeTournament};
+use kestrel::core::practice::{Answer, PracticeConfig, PracticeSeat, PracticeTournament};
 use kestrel::core::random::{discrete, Mt32, Mt64};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -724,7 +724,7 @@ fn run() -> Result<i32, String> {
             let mut pt = PracticeTournament::lineup(&l, &pc)?;
             let (mut asked, mut wrong) = (0, 0);
             while !pt.over() && pt.hands() < 2000 {
-                let mut ask = |q: &Value| -> i32 {
+                let mut slot_of = |q: &Value| -> i32 {
                     asked += 1;
                     let mut mine = false;
                     for st in q["seats"].as_array().into_iter().flatten() {
@@ -734,6 +734,10 @@ fn run() -> Result<i32, String> {
                     }
                     wrong += i32::from(!mine);
                     q["choices"][0]["slot"].as_i64().unwrap_or(0) as i32 // the user always takes the first choice
+                };
+                let mut ask = |q: &Value| match slot_of(q) {
+                    x if x < 0 => Answer::Stop,
+                    x => Answer::Slot(x as usize),
                 };
                 pt.play_hand(&mut |_| {}, Some(&mut ask))?;
             }

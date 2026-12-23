@@ -50,6 +50,76 @@ pub fn bb_str(chips: f64) -> String {
     }
 }
 
+/// a person's answer at their turn: a slot of the question's `choices`, a bet or raise to a total of their own
+/// (chips, in the units of the question's `raise` range), or Stop (the session is stopping)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Answer {
+    Stop,
+    Slot(usize),
+    To(i64),
+}
+
+/// the sizes a person is offered beside the model's own, as (label, to) in chips: pot fractions for a first bet,
+/// multiples of the bet faced and a pot raise otherwise, and all-in; clamped to [min_to, max_to] and deduplicated.
+/// `open` is the street's starting total (0 on a heads-up street), `bet` the total to match, `pot` everything in
+pub fn raise_sizes(
+    open: i64,
+    bet: i64,
+    min_to: i64,
+    max_to: i64,
+    pot: i64,
+    to_call: i64,
+) -> Vec<(String, i64)> {
+    if max_to <= bet || min_to > max_to {
+        return vec![];
+    }
+    let mut want: Vec<(String, i64)> = vec![];
+    if bet == open {
+        let fr: [(&str, i64, i64); 7] = [
+            ("⅓ pot", 1, 3),
+            ("½ pot", 1, 2),
+            ("⅔ pot", 2, 3),
+            ("¾ pot", 3, 4),
+            ("pot", 1, 1),
+            ("1.5× pot", 3, 2),
+            ("2× pot", 2, 1),
+        ];
+        for (l, a, b) in fr {
+            want.push((l.into(), open + pot * a / b));
+        }
+    } else {
+        let faced = bet - open;
+        want.push(("min".into(), min_to));
+        want.push(("2.5×".into(), open + faced * 5 / 2));
+        want.push(("3×".into(), open + faced * 3));
+        want.push(("pot".into(), bet + pot + to_call));
+    }
+    let mut out: Vec<(String, i64)> = vec![];
+    for (l, to) in want {
+        let to = to.clamp(min_to, max_to);
+        if to < max_to && !out.iter().any(|x| x.1 == to) {
+            out.push((l, to));
+        }
+    }
+    out.sort_by_key(|x| x.1);
+    out.push(("all-in".into(), max_to));
+    out
+}
+
+/// the `raise` part of a person's question: the legal range and the offered sizes, in big blinds
+pub fn raise_json(open: i64, bet: i64, min_to: i64, max_to: i64, pot: i64, to_call: i64) -> Value {
+    let sizes = raise_sizes(open, bet, min_to, max_to, pot, to_call);
+    if sizes.is_empty() {
+        return Value::Null;
+    }
+    let s: Vec<Value> = sizes
+        .iter()
+        .map(|(l, to)| json!({"label": l, "to_bb": *to as f64 / BB as f64}))
+        .collect();
+    json!({"min_bb": min_to as f64 / BB as f64, "max_bb": max_to as f64 / BB as f64,
+           "bet": bet == open, "sizes": s})
+}
+
 /// the heads-up model that takes the model seats when two players are left (its name, for the record)
 #[derive(Clone)]
 pub struct HeadsUp(pub Arc<Mutex<HUBlueprint>>, pub String);
@@ -453,11 +523,11 @@ impl<'a> PracticeTournament<'a> {
     }
 
     /// plays one hand; emit sees {"type": "practice_decision" | "practice_hand", ...}. With a human seat, ask gets
-    /// {"type": "practice_your_turn", ...} and returns the chosen action slot (-1: the session is stopping)
+    /// {"type": "practice_your_turn", ...} and returns the person's Answer
     pub fn play_hand(
         &mut self,
         emit: &mut dyn FnMut(&Value),
-        mut ask: Option<&mut dyn FnMut(&Value) -> i32>,
+        mut ask: Option<&mut dyn FnMut(&Value) -> Answer>,
     ) -> Result<(), String> {
         if self.over() {
             return Ok(());
@@ -652,12 +722,14 @@ impl<'a> PracticeTournament<'a> {
         // the betting in the heads-up model's terms: per street, each move's street total (blinds included)
         let mut hu_streets: Vec<Vec<HUAction>> = vec![vec![]];
         let mut base = [0i64; 9];
+        let mut open = 0i64; // the street's starting total, for a person's pot-sized bets
         while !t.done() {
             let i = t.actor() as usize;
             let st = t.street();
             while hu_streets.len() < st as usize + 1 {
                 hu_streets.push(vec![]);
                 base = [t.contrib[0], t.contrib[1], 0, 0, 0, 0, 0, 0, 0];
+                open = if st == 0 { 0 } else { t.bet };
             }
             let pw = who[i].expect("the actor is seated");
             t.set_menu(&players[pw].menu); // this seat's moves and sizes
@@ -761,6 +833,7 @@ impl<'a> PracticeTournament<'a> {
             }
             let pot = (sum as f64 + t.dead as f64) / BB as f64;
             let human_turn = players[pw].human && ask.is_some();
+            let mut custom: Option<i64> = None; // a person's own size, as a hand total
             let act = if human_turn {
                 let mut choices = vec![];
                 for a in 0..na {
@@ -768,22 +841,38 @@ impl<'a> PracticeTournament<'a> {
                         choices.push(json!({"slot": a, "label": label(a), "advice": p[a]}));
                     }
                 }
+                // any size the model's menu allows, or all-in alone when only that is legal
+                let sized = (2..na - 1).any(|a| legal[a]);
+                let max_to = if legal[na - 1] {
+                    t.avail[i]
+                } else {
+                    t.avail[i] - 1
+                };
+                let min_to = if sized {
+                    (t.bet + t.last_raise).min(max_to)
+                } else {
+                    max_to
+                };
+                let raise = if sized || legal[na - 1] {
+                    raise_json(open, t.bet, min_to, max_to, sum + t.dead, to_call)
+                } else {
+                    Value::Null
+                };
                 let q = json!({"type": "practice_your_turn", "hand": self.hands, "level": self.level, "street": st,
-                    "actor": i, "pos": pos[i], "choices": choices, "seats": seats_json(&t, &ctx),
+                    "actor": i, "pos": pos[i], "choices": choices, "raise": raise, "seats": seats_json(&t, &ctx),
                     "board": board_json(st), "pot_bb": pot, "log": log, "players_left": n});
                 let got = (ask.as_mut().expect("human_turn"))(&q);
-                if got < 0 {
-                    return Ok(()); // stopping
-                }
-                let got = got as usize;
-                if got >= na || !legal[got] {
-                    if legal[1] {
-                        1
-                    } else {
-                        0
+                let fallback = if legal[1] { 1 } else { 0 };
+                match got {
+                    Answer::Stop => return Ok(()), // stopping
+                    Answer::Slot(a) if a < na && legal[a] => a,
+                    Answer::Slot(_) => fallback,
+                    Answer::To(_) if raise.is_null() => fallback,
+                    Answer::To(x) if x.clamp(min_to, max_to) >= t.avail[i] => na - 1,
+                    Answer::To(x) => {
+                        custom = Some(x.clamp(min_to, max_to));
+                        2
                     }
-                } else {
-                    got
                 }
             } else if let Some(h) = &hu_pick {
                 h.act
@@ -808,6 +897,10 @@ impl<'a> PracticeTournament<'a> {
                     json!(p[a])
                 };
                 opts.push(json!({"label": label(a), "prob": prob, "chosen": a == act}));
+            }
+            if let Some(x) = custom {
+                said = format!("raise to {}", bb_str(x as f64));
+                opts = vec![json!({"label": said, "prob": Value::Null, "chosen": true})];
             }
             if let Some(h) = &hu_pick {
                 said = h.label.clone();
@@ -841,6 +934,11 @@ impl<'a> PracticeTournament<'a> {
                         all.push(json!({"label": label(a), "prob": p[a]}));
                     }
                 }
+                if let Some(x) = custom {
+                    all = vec![
+                        json!({"label": format!("raise to {}", bb_str(x as f64)), "prob": Value::Null}),
+                    ];
+                }
                 if let Some(h) = &hu_pick {
                     all = h
                         .options
@@ -849,7 +947,7 @@ impl<'a> PracticeTournament<'a> {
                         .collect();
                 }
                 plog.push(json!({"street": st, "pos": pos[i], "name": players[pw].name, "model": players[pw].model,
-                    "human": players[pw].human, "action": hu_pick.as_ref().map_or_else(|| label(act), |h| h.label.clone()),
+                    "human": players[pw].human, "action": hu_pick.as_ref().map_or_else(|| if custom.is_some() { said.clone() } else { label(act) }, |h| h.label.clone()),
                     "options": all, "value_bb": v, "pot_bb": pot,
                     "heads_up": hu_pick.as_ref().and(self.cfg.heads_up.as_ref()).map(|h| h.1.clone())}));
             }
@@ -866,7 +964,8 @@ impl<'a> PracticeTournament<'a> {
                 open_bets[i] += (act >= 2) as i64;
             }
             let (c0, bet0) = (t.contrib[i], t.bet);
-            match hu_pick.as_ref().and_then(|h| h.total) {
+            // a person's own size is played as a platform's is: the exact amount, which the networks read as it is
+            match hu_pick.as_ref().and_then(|h| h.total).or(custom) {
                 Some(total) => t.step_to(total)?,
                 None => t.step(act)?,
             }
@@ -1025,5 +1124,29 @@ impl<'a> PracticeTournament<'a> {
             self.players[k].place = left;
             left -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::raise_sizes;
+
+    #[test]
+    fn sizes_for_a_bet_a_raise_and_a_short_stack() {
+        // a first bet into 10bb on a street that opened at 5bb: pot fractions, all-in last
+        let b = raise_sizes(500, 500, 600, 5000, 1000, 0);
+        let to: Vec<i64> = b.iter().map(|x| x.1).collect();
+        assert_eq!(to, vec![833, 1000, 1166, 1250, 1500, 2000, 2500, 5000]);
+        assert_eq!(b[1].0, "½ pot");
+        assert_eq!(b.last().unwrap().0, "all-in");
+        // facing the big blind before the flop (1.5bb in): min-raise, 2.5x, 3x, pot (call 1bb, then 2.5bb more)
+        let r = raise_sizes(0, 100, 200, 10000, 150, 100);
+        let to: Vec<i64> = r.iter().map(|x| x.1).collect();
+        assert_eq!(to, vec![200, 250, 300, 350, 10000]);
+        // a short stack: every size clamps to all-in, which is offered once
+        let s = raise_sizes(0, 100, 200, 220, 150, 100);
+        assert_eq!(s.iter().map(|x| x.1).collect::<Vec<_>>(), vec![200, 220]);
+        // nothing to raise with
+        assert!(raise_sizes(0, 100, 200, 100, 150, 100).is_empty());
     }
 }
