@@ -125,6 +125,24 @@ impl DigitReader {
         if templates.is_empty() {
             return Err(format!("no digit templates in {}", dir.display()));
         }
+        // Money-safety (COMPLETENESS, layer 1): a missing digit classifies as its nearest
+        // neighbour with a confident margin (the module note measures the wrong read winning by
+        // ~0.09), so `margin` cannot substitute for a full 0-9 set. A production reader built from
+        // an incomplete directory would emit confident-WRONG stack/pot/bet values with no
+        // verify-after-act backstop — refuse to build one.
+        let present: std::collections::BTreeSet<char> = templates
+            .iter()
+            .map(|t| t.0)
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        let missing: String = ('0'..='9').filter(|d| !present.contains(d)).collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "incomplete digit template set in {}: missing {}",
+                dir.display(),
+                missing
+            ));
+        }
         Ok(DigitReader { templates, cfg })
     }
 
@@ -513,6 +531,50 @@ mod tests {
         let out = reader.read(&r);
         assert!(!out.reliable);
         assert_eq!(out.value, None);
+    }
+
+    #[test]
+    fn load_rejects_incomplete_digit_set() {
+        // Money-safety (COMPLETENESS, layer 1): a production reader built via `load` from a digit
+        // dir missing a glyph must be REFUSED — a missing digit otherwise classifies as its nearest
+        // neighbour with a confident margin (a wrong money read). The round-trip tests build
+        // incomplete sets via `from_templates` on purpose; `load` is the production path and must
+        // carry a full 0-9 set.
+        use std::fs;
+        // 64x64 glyph: white background with a dark block (passes load_digit_dir's fg!=0/all gate).
+        let mut glyph = GrayImage::from_pixel(64, 64, Luma([255]));
+        for y in 20..40 {
+            for x in 20..40 {
+                glyph.put_pixel(x, y, Luma([0]));
+            }
+        }
+        let base = std::env::temp_dir().join(format!("kestrel-digit-cov-{}", std::process::id()));
+        let incomplete = base.join("incomplete");
+        let complete = base.join("complete");
+        fs::create_dir_all(&incomplete).unwrap();
+        fs::create_dir_all(&complete).unwrap();
+        for d in '0'..='9' {
+            glyph.save(complete.join(format!("{d}.png"))).unwrap();
+            if d != '7' {
+                glyph.save(incomplete.join(format!("{d}.png"))).unwrap();
+            }
+        }
+
+        let got = DigitReader::load(&incomplete, DigitConfig::default());
+        let err = got.err().expect("load must refuse an incomplete 0-9 set");
+        assert!(
+            err.contains('7'),
+            "the error should name the missing digit: {err}"
+        );
+
+        let ok = DigitReader::load(&complete, DigitConfig::default());
+        assert!(
+            ok.is_ok(),
+            "load must accept a complete 0-9 set: {:?}",
+            ok.err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     // ---- white-italic (ACR spin pot) path -------------------------------
