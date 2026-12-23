@@ -75,6 +75,13 @@ transport:
     # the faint anti-aliased bridge that makes adjacent italic digits touch, so each digit segments
     # cleanly. Calibrated against the spin-pot capture set (zero-wrong gate).
     italic_digits_dir: connectors/acr-desktop/templates/pot_digits
+    # The per-seat bet pills are WHITE UPRIGHT on a dark chip (see the p*_bet slots below): the same
+    # colour-frame white-isolation as the pot (the segmenter is slant-agnostic), but a SEPARATE
+    # UPRIGHT template set. The italic pot templates reject these upright glyphs, and the bright
+    # grayscale-Otsu path cannot cleanly threshold white-on-chip, so the bets get their own style.
+    upright_white_digits_dir: connectors/acr-desktop/templates/bet_digits
+    upright_threshold: 0.85
+    upright_margin: 0.08
     italic_white_min: 240
     italic_spread_max: 45
     # Acceptance tuned for the MISSING-DIGIT (6/7/9) safe-reject, which is the money-safety crux here.
@@ -92,10 +99,15 @@ transport:
       p1_stack: [640, 655, 52, 24]   # hero "205"  (measured 643-688, 657-677)
       p2_stack: [262, 241, 48, 24]   # top-left "270" (266-305, 243-262)
       p3_stack: [974, 241, 50, 24]   # top-right "294" (978-1018, 243-263)
-      # per-seat current bets (white-on-chip). CALIBRATED against the preflop my-turn capture.
-      p1_bet: [602, 491, 38, 19]     # hero "15"   (606-632, 492-508)
-      p2_bet: [395, 269, 36, 19]     # top-left "30" (398-425, 270-285)
-      p3_bet: [843, 269, 38, 19]     # top-right "86" (845-878, 270-286)
+      # per-seat current bets (WHITE UPRIGHT on a dark chip): white_upright style = colour-frame
+      # white-isolation + the upright bet template set (upright_white_digits_dir above). CALIBRATED
+      # against the preflop my-turn capture (zero-wrong read gate). COVERAGE GAP (money-safety): the
+      # one frame with visible bets (15/30/86) exposes bet digits {0,1,3,5,6,8}; 2,4,7,9 have NO
+      # upright template yet (need fresh captures with those bet values). A bet containing a missing
+      # digit SAFE-REJECTS (reads null) rather than reading a wrong amount. Add 2/4/7/9 when captured.
+      p1_bet: { rect: [602, 491, 38, 19], style: white_upright }   # hero "15"     (606-632, 492-508)
+      p2_bet: { rect: [395, 269, 36, 19], style: white_upright }   # top-left "30" (398-425, 270-285)
+      p3_bet: { rect: [843, 269, 38, 19], style: white_upright }   # top-right "86" (845-878, 270-286)
       # pot "Total : <n>": read only the number after the "Total :" prefix. White italic on a dark
       # pill, so it uses the `white_italic` style (italic templates + colour white-isolation above).
       # The slot starts at x=658 (just RIGHT of the colon, whose right dot ends ~657) and is wide

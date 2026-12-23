@@ -1,0 +1,251 @@
+# ACR play-money SPIN 3-max — desktop read + OPERATE spec (Phase 1b-ii, Milestone 1)
+#
+# READING is offline-gated (cards/numbers/players, below). OPERATE (the `control` section) is the
+# write half: the `act` op turns a move into clicks/typing and re-reads to confirm it landed.
+#
+# Recognition geometry CALIBRATED: rects ported from glance's live-validated acr-spinz-3max-vm
+# mapping (maximized 1280x800; cards read at conf 1.0, rank deck 13/13). Blinds/ante are the only
+# uncalibrated slots (HUD-only — see below). Validate / re-tune against real captures with the gate
+# until it reports zero wrong:
+#   1. on the VM: cargo run -p kestrel-poker --example read_capture -- connectors/acr-desktop/spin3max.yaml <out>
+#      (writes frame_NNN.png/.raw.json/.label.json; hand-correct the .label.json files)
+#   2. on the lab: cargo run -p kestrel-poker --example read_eval -- connectors/acr-desktop/spin3max.yaml <fixtures>
+#      iterate the rects/thresholds below until "GATE PASSED (zero wrong)".
+# Frames/fixtures hold other players' data — keep them under .secrets, never commit them.
+# Candidate starting rects from the prior glance spinz3max work (maximized 1280x800), in the
+# glance [x0,y0,x1,y1] convention, are noted beside each slot; convert to [x,y,w,h] when filling.
+#
+# Seat labels use the F-seat convention "1".."3" (hero = "1"), shared by button / me / players.
+
+name: acr-spin3max-vnc
+codec: structured
+game: {variant: nlhe, players: 3, format: tournament}
+# Fail-closed: pinned to reads only. DesktopTransport::build forces Observe when observe_only is set,
+# regardless of --observe, so the act path below cannot commit until its TOCTOU binding (below) lands.
+observe_only: true
+
+# SECURITY (VNC): host is a PRIVATE, isolated container address, so build_vnc_backend permits
+# cleartext (host_is_trusted_local returns true for RFC-1918 / loopback). For ANY non-lab or routable
+# deployment, require VNC auth on the server and set transport.password from a KESTREL_* secret, or
+# tunnel over SSH/WireGuard — never cleartext VNC to a routable host.
+transport:
+  type: vnc
+  host: 172.17.0.5
+  port: 5900
+  poll_ms: 250
+
+  # --- card recognition (committed Rust-normalized VM-skin templates) ---
+  cards:
+    ranks_dir: connectors/acr-desktop/templates/ranks
+    suits_dir: connectors/acr-desktop/templates/suits
+    # HERO hole cards read their suit from a SEPARATE template set + crop (see hero_slots below).
+    hero_suits_dir: connectors/acr-desktop/templates/suits_hero
+    # ACR spin/VM skin: crop the suit pip straight off the card (glance's "simulator" profile).
+    # The generic corner walk clips the pip on these tight card rects and misreads the suit.
+    profile: simulator
+    # Suits separate first by COLOUR, then by shape. The reader classifies each suit crop red vs
+    # black (hue/value, ignoring the white card and green felt) off the colour frame and restricts
+    # the shape match to that colour class, so a suit can NEVER read the wrong colour (a black spade
+    # can never come out a red heart). Within a colour class the shape (d<->h, c<->s) must still
+    # clear the threshold + margin below.
+    # Money-safe acceptance, tuned against the capture set (zero-wrong gate):
+    #  - suit_threshold 0.92: the board suit templates were harvested from full BOARD (centre) pips,
+    #    so a correctly-read board suit scores ~1.0 and reads. The HERO hole cards are clipped at the
+    #    player name banner, so their big centre pip is a fragment — but the small TOP-CORNER pip
+    #    (just under the rank glyph) is clean and fully visible. The hero slots therefore read with a
+    #    separate top-corner crop (SuitProfile::SimulatorHero) against hero-specific templates
+    #    (suits_hero/), harvested from that same pip, so a correct hero suit scores ~1.0 too.
+    #    Money-safety: the hero set has NO spade template yet, so a hero spade (classified black by
+    #    the colour gate) has only the club template of its colour and, failing 0.92, REJECTS rather
+    #    than ever reading a club. Close the spade case later by adding a hero spade template.
+    #  - rank_threshold/rank_floor 0.85: bare felt / watermark produced stray rank matches up to 0.847
+    #    (board slots on a preflop table); 0.85 rejects those while every real rank here reads >= 0.86.
+    rank_threshold: 0.85
+    rank_floor: 0.85
+    suit_threshold: 0.92
+    # HERO hole slots: suit read from the clean top-corner pip (suits_hero/ templates). Ranks are
+    # read the same as any slot.
+    hero_slots: [hole1, hole2]
+    slots:
+      # hero hole cards (ported from glance my1 [594,550,660,620], my2 [656,548,728,620])
+      hole1: [594, 550, 66, 70]
+      hole2: [656, 548, 72, 72]
+      # community cards, left to right (ported from glance board1..5 [x0,y0,x1,y1])
+      board1: [432, 320, 76, 110]
+      board2: [516, 320, 76, 110]
+      board3: [600, 320, 76, 110]
+      board4: [684, 320, 76, 110]
+      board5: [768, 320, 76, 110]
+
+  # --- number recognition (committed digit templates; money-safe: a bad read is null) ---
+  numbers:
+    digits_dir: connectors/acr-desktop/templates/digits
+    # The pot is WHITE ITALIC on a dark pill (see the `pot` slot below): a separate italic template
+    # set + the colour-frame white-isolation preprocessing. white_min/spread_max isolate the white
+    # glyphs (dropping the orange drop-shadow and the felt) AND, via the high brightness floor, break
+    # the faint anti-aliased bridge that makes adjacent italic digits touch, so each digit segments
+    # cleanly. Calibrated against the spin-pot capture set (zero-wrong gate).
+    italic_digits_dir: connectors/acr-desktop/templates/pot_digits
+    # The per-seat bet pills are WHITE UPRIGHT on a dark chip (see the p*_bet slots below): the same
+    # colour-frame white-isolation as the pot (the segmenter is slant-agnostic), but a SEPARATE
+    # UPRIGHT template set. The italic pot templates reject these upright glyphs, and the bright
+    # grayscale-Otsu path cannot cleanly threshold white-on-chip, so the bets get their own style.
+    upright_white_digits_dir: connectors/acr-desktop/templates/bet_digits
+    upright_threshold: 0.85
+    upright_margin: 0.08
+    italic_white_min: 240
+    italic_spread_max: 45
+    # Acceptance tuned for the MISSING-DIGIT (6/7/9) safe-reject, which is the money-safety crux here.
+    # Measured on the capture set: a genuine pot digit (its own template present) scores Dice ~1.00,
+    # while a glyph whose digit has NO template (proxied by withholding each of the 7 present digits in
+    # turn) matches its nearest impostor at most ~0.77. italic_threshold 0.85 sits in that gap, so a
+    # pot containing a 6/7/9 (no template yet) SAFE-REJECTS (reads null) instead of inventing a present
+    # digit — e.g. a '5' with its template withheld matched '8' at 0.75 (read "48") at the default 0.70
+    # floor; 0.85 rejects it. A margin of 0.08 still rejects a genuinely confusable pair.
+    italic_threshold: 0.85
+    italic_margin: 0.08
+    slots:
+      # per-seat stacks (hero = seat 1). CALIBRATED against the maximized 1280x800 spin captures
+      # (zero-wrong read gate): hero bottom, seat 2 top-left, seat 3 top-right.
+      p1_stack: [640, 655, 52, 24]   # hero "205"  (measured 643-688, 657-677)
+      p2_stack: [262, 241, 48, 24]   # top-left "270" (266-305, 243-262)
+      p3_stack: [974, 241, 50, 24]   # top-right "294" (978-1018, 243-263)
+      # per-seat current bets (WHITE UPRIGHT on a dark chip): white_upright style = colour-frame
+      # white-isolation + the upright bet template set (upright_white_digits_dir above). CALIBRATED
+      # against the preflop my-turn capture (zero-wrong read gate). COVERAGE GAP (money-safety): the
+      # one frame with visible bets (15/30/86) exposes bet digits {0,1,3,5,6,8}; 2,4,7,9 have NO
+      # upright template yet (need fresh captures with those bet values). A bet containing a missing
+      # digit SAFE-REJECTS (reads null) rather than reading a wrong amount. Add 2/4/7/9 when captured.
+      p1_bet: { rect: [602, 491, 38, 19], style: white_upright }   # hero "15"     (606-632, 492-508)
+      p2_bet: { rect: [395, 269, 36, 19], style: white_upright }   # top-left "30" (398-425, 270-285)
+      p3_bet: { rect: [843, 269, 38, 19], style: white_upright }   # top-right "86" (845-878, 270-286)
+      # pot "Total : <n>": read only the number after the "Total :" prefix. White italic on a dark
+      # pill, so it uses the `white_italic` style (italic templates + colour white-isolation above).
+      # The slot starts at x=658 (just RIGHT of the colon, whose right dot ends ~657) and is wide
+      # enough for 1-3 digits (digits measured at x659..680, y293..307 across the capture set).
+      # COVERAGE GAP (money-safety): the capture set only exposes pot digits {0,1,2,3,4,5,8}; 6,7,9
+      # have NO italic template yet (need fresh captures with those pot values). A pot containing a
+      # missing digit SAFE-REJECTS (reads null) rather than matching a present digit — never a wrong
+      # pot. Add 6/7/9 templates when captured, exactly like the incremental card-deck harvests.
+      pot:
+        rect: [658, 290, 32, 19]     # "131" fits x659..680; starts after the colon (~657)
+        style: white_italic
+      # Spin blinds/ante live in the HUD, not at a fixed felt slot glance read. Calibrate against a
+      # frame that shows the blind HUD, then uncomment these and the sb/bb/ante fields below.
+      # sb: [0, 0, 10, 10]        # TODO(calibrate from HUD)
+      # bb: [0, 0, 10, 10]        # TODO(calibrate from HUD)
+      # ante: [0, 0, 10, 10]      # TODO(calibrate from HUD)
+
+  # --- semantic shaping (assembled by the state op; consumed by fields: below) ---
+  seats:
+    - { id: "1", stack: p1_stack, bet: p1_bet }   # hero
+    - { id: "2", stack: p2_stack, bet: p2_bet }
+    - { id: "3", stack: p3_stack, bet: p3_bet }
+  hole: [hole1, hole2]
+  board: [board1, board2, board3, board4, board5]
+
+  # --- OPERATE (the write half): geometry-only click targets for the `act` op. Ported from
+  #     glance's proven maximized-1280x800 action geometry (glance [x0,y0,x1,y1] -> [x,y,w,h]); the
+  #     CENTRE of each rect is clicked. A raise = click bet_field -> type the size (every char
+  #     validated first, never half-typed) -> click raise. fold/check/call are a single click.
+  #     These targets are LIVE-SMOKE ONLY (dispatched against the live screen, not a saved frame, so
+  #     the offline read gate does not cover them); verified against the VM in Milestone 1's live
+  #     smoke. The `act` op re-reads after every move and confirms the table advanced — a move it
+  #     cannot confirm is an error, never a silent success (money-safety).
+  control:
+    hero: "1"          # hero seat id (matches fields.me below; also the verify-after-act subject)
+    verify_tol: 0.5    # chip tolerance when confirming a raise landed on the read bet
+    targets:
+      fold:      [718, 699, 187, 45]   # glance [718, 699, 905, 744]
+      check:     [910, 699, 178, 45]   # glance [910, 699, 1088, 744]
+      call:      [908, 699, 180, 45]   # glance [908, 699, 1088, 744]
+      raise:     [1096, 699, 180, 45]  # glance [1096, 699, 1276, 744]
+      bet_field: [1176, 666, 90, 28]   # glance [1176, 666, 1266, 694]
+
+  # --- UI state (button / to_act / finished), now OFFLINE-GRADEABLE. These three fields are matched
+  #     by normalized cross-correlation of a small template at a FIXED, calibrated slot on the SAME
+  #     saved frame the cards/numbers are read from (connectors/ui_vision.rs), so the offline accuracy
+  #     gate grades them under the zero-wrong contract — a slot it cannot see, or no clear puck, reads
+  #     null (a safe reject), never a fabricated value. The template images are NOT yet captured;
+  #     capture them, drop them in templates/ui/, then uncomment this block and the fields below and
+  #     calibrate the slots with the read gate until it reports zero wrong.
+  #     (The transport also supports a LIVE rustautogui full-screen search for the button via
+  #      `button_puck` / `seat_anchors`; that path is live-only, so the offline gate cannot cover it —
+  #      prefer the `ui:` slots below for anything the regression gate must grade.)
+  ui:
+    dir: connectors/acr-desktop/templates/ui   # grayscale UI templates (label = filename up to '_')
+    threshold: 0.6          # NCC acceptance (calibrated against the gate, below)
+    button_margin: 0.05     # how far the best seat must beat the runner-up to be unambiguous
+    # to_act: the amount-independent preset bar ("Min 1/2 3/4 Pot All-In") is present ONLY on hero's
+    #   turn; its region is empty felt in every other state, so it reads false off-turn (NCC ~0).
+    to_act:   { template: actionbar, slot: [905, 636, 366, 28] }
+    # finished: the showdown hand-rank text box (bottom-right) is shown only at a concluded showdown.
+    #   The region is empty felt between hands / on hero's turn, so it reads false there.
+    finished: { template: finished,  slot: [1192, 594, 84, 28] }
+    # button: the dealer puck ("D") is matched at each seat's fixed puck slot; the clear winner is the
+    #   button seat, else null (ambiguous/absent puck -> safe reject).
+    # The puck is a small disk: NCC is very alignment-sensitive, so each seat slot is centred on the
+    # puck exactly where it sits when that seat has the button (measured per capture). A ~4px miss
+    # drops the score from ~0.93 to ~0.35, so these are tight. An off-seat slot sees felt (score ~0),
+    # so the clear winner is unambiguous; no clear winner -> null (safe reject).
+    button:
+      template: dealer
+      seats:
+        "1": [704, 522, 42, 24]   # hero puck slot (bottom rail)   -> 0.69 when hero has it
+        "2": [352, 240, 42, 24]   # top-left puck slot             -> 0.94 when top-left has it
+        "3": [910, 270, 42, 24]   # top-right puck slot            -> 0.93 when top-right has it
+
+  # --- action-log synthesizer (M2): the pure HandTracker consumes the shaped frame and emits the
+  #     structured codec's hand id + action log + pre-blind stacks.
+  # derive_blinds_from_bets: the spin client never shows the current blinds at a fixed felt slot (see
+  #   the numbers.pot note above), so at a clean PRE-ACTION deal the tracker DERIVES sb/bb from the two
+  #   blind-position bets (SB at button+1, BB at button+2 / the button heads-up), validated by the
+  #   independently-read pot (pot == sb+bb) and an sb<=bb structural guard. This only makes the tracker
+  #   START a hand on a spin; it does NOT make the act path live (Finding 1 fold-corroboration remains
+  #   a pre-live blocker). Off would leave the tracker idle on every spin frame (blinds never read).
+  tracker:
+    derive_blinds_from_bets: true
+
+# Live-play wiring (kestreld play). The desktop transport exposes two ops: {op: state} reads the
+# table off the screen (regions + templates + tracker-synthesized action log) into the doc the
+# fields below map; {op: act} translates Kestrel's move into clicks/typing (control.targets above)
+# and re-reads to confirm it landed. The table is opened/registered by hand, so flow.start just
+# reads the first state rather than creating a table.
+#
+# SECURITY (act path). This spec is observe_only (enforced in code — forced to Observe), so the act
+# route below is suppressed and cannot commit. It also does not yet bind a decision to the hand id /
+# action count it was computed from, so a stale decision could otherwise click against a changed table
+# (TOCTOU). To enable live acting: thread hand/seq through the act op, make do_act refuse on a mismatch
+# with a fresh pre-click read (plus fold corroboration), THEN drop observe_only — and only with
+# explicit per-run user consent (real money).
+routes:
+  state: { op: state }
+  act:   { op: act, move: "${action}", size: "${num:amount}" }
+
+flow:
+  start: state
+  state: state
+  act:   act
+
+# Field mapping Kestrel reads. me/players/hole/board are offline-gated (recognition);
+# button/to_act/finished are frame-matched by the `ui:` block above (also offline-gradeable once its
+# templates are captured and slots calibrated).
+fields:
+  me: { value: "1" }
+  hand: /hand          # tracker-synthesized hand id (new hand => new betting tree)
+  # PRE-BLIND stacks (start_stack), the hand-start stacks the structured codec reconstructs from.
+  players: { at: /players, items: { id: /id, stack: /start_stack } }
+  hole: /hole
+  board: /board
+  # sb/bb/ante are NOT mapped: the spin client never shows the blinds, so the tracker derives them
+  # (derive_blinds_from_bets) and bakes the blind posts into the action log below.
+  button: /button      # seat id of the dealer button (from ui.button)
+  to_act: /to_act      # true when the action bar shows it is hero's turn (from ui.to_act)
+  finished: /finished  # true when the hand-finished banner shows (from ui.finished)
+  actions: { at: /actions, items: { player: /player, street: /street, kind: /kind, to: /to } }
+
+# How Kestrel's chosen move maps to the act op (op: act, move/size): fold/check/call/raise are the
+# control.targets above; a raise carries its street-total size.
+answer:
+  actions: { fold: fold, check: check, call: call, raise: raise }
+  amount: to
