@@ -1,0 +1,150 @@
+# ACR 6-max TOURNAMENT / MTT — VNC read/operate spec   ***SCAFFOLD — GEOMETRY NOT CALIBRATED***
+#
+# VNC live-READ variant of connectors/acr-desktop/tourney6max.yaml. Mirrors spin3max-vnc.yaml's PLAY
+# shape (structured codec, observe_only, state/act, UI templates, tracker) so Kestrel can read — and,
+# once observe_only is lifted, act on — a live 6-max MTT table over the lab-side VNC framebuffer (no
+# in-guest process; see docs/kestrel-rust/2026-12-23-acr-anti-automation-and-live-play-path.md).
+#
+# An MTT is a FORMAT, not a distinct layout: it plays on a 6-max (this spec) or 9-max (tourney9max-vnc)
+# table PLUS the tournament field state (players_left / average_stack / payouts) that engages Kestrel's
+# field-ICM. There is nothing MTT-specific to READ beyond that field state. Read geometry shares the
+# 6-max layout with sng6max-vnc.
+#
+# ***CALIBRATION PENDING (issue #113).*** Read geometry is PORTED from the uncalibrated 6-max desktop
+# draft (glance 6max_vm.json, maximized 1280x800) — a different layout from spin's 3-max, so re-verify
+# every slot live with the read gate:
+#   1. on the VM:  cargo run -p kestrel-poker --example read_capture -- connectors/acr-desktop/tourney6max-vnc.yaml <out>
+#   2. on the lab: cargo run -p kestrel-poker --example read_eval    -- connectors/acr-desktop/tourney6max-vnc.yaml <fixtures>
+# Frames/fixtures hold other players' data — keep them under .secrets, NEVER commit them.
+#
+# Seat labels F-convention "1".."6" (hero = "1"). id<->physical-position PROVISIONAL (confirm live).
+
+name: acr-tourney-6max-vnc
+codec: structured
+game: {variant: nlhe, players: 6, format: tournament}
+observe_only: true
+
+# SECURITY (VNC): private isolated container address → cleartext permitted (host_is_trusted_local).
+# For any routable deployment require VNC auth + a KESTREL_* secret password or an SSH/WireGuard tunnel.
+transport:
+  type: vnc
+  host: 172.17.0.5
+  port: 5900
+  poll_ms: 250
+
+  cards:
+    ranks_dir: connectors/acr-desktop/templates/ranks
+    suits_dir: connectors/acr-desktop/templates/suits
+    profile: simulator
+    rank_threshold: 0.85
+    rank_floor: 0.85
+    suit_threshold: 0.92
+    slots:
+      # TODO(calibrate on a live 6-max tournament frame) — ported 6-max rects.
+      hole1: [594, 550, 66, 70]
+      hole2: [656, 548, 72, 72]
+      board1: [428, 314, 86, 116]
+      board2: [518, 314, 88, 116]
+      board3: [610, 314, 90, 116]
+      board4: [683, 314, 84, 116]
+      board5: [768, 314, 84, 116]
+
+  numbers:
+    digits_dir: connectors/acr-desktop/templates/digits
+    slots:
+      # per-seat stacks (hero = seat "1" = bottom-centre). TODO(calibrate) — ported 6-max rects.
+      p1_stack: [642, 653, 72, 23]
+      p2_stack: [869, 594, 90, 22]
+      p3_stack: [963, 242, 90, 22]
+      p4_stack: [596, 181, 90, 22]
+      p5_stack: [224, 242, 90, 22]
+      p6_stack: [321, 594, 90, 22]
+      # pot. TODO(calibrate) — ported 6-max rect.
+      pot: [600, 431, 88, 18]
+      # TODO(calibrate from a live frame) — per-seat current bets (the action log needs these):
+      # p1_bet: [0,0,10,10]  p2_bet: [0,0,10,10]  p3_bet: [0,0,10,10]
+      # p4_bet: [0,0,10,10]  p5_bet: [0,0,10,10]  p6_bet: [0,0,10,10]
+      # TODO(calibrate) — tournament HUD (field-ICM inputs; names match connectors/testplatform-mtt.yaml).
+      # These live in the HUD, not at a felt slot; if per-digit slots prove unreliable, the whole-HUD-
+      # text parser (cf. C++ core/tournament_hud) is the fallback.
+      # sb:            [0,0,10,10]
+      # bb:            [0,0,10,10]
+      # ante:          [0,0,10,10]
+      # players_left:  [0,0,10,10]   # players remaining in the whole field (the MTT signal)
+      # average_stack: [0,0,10,10]   # field average (field_icm needs players_left + this)
+      # place:         [0,0,10,10]   # our current finishing position
+      # prize ladder (payouts): a LIST, usually behind a payouts popup — advanced; tournament phase.
+
+  seats:
+    - { id: "1", stack: p1_stack }   # hero  (+ bet: p1_bet once the bet slots are calibrated)
+    - { id: "2", stack: p2_stack }
+    - { id: "3", stack: p3_stack }
+    - { id: "4", stack: p4_stack }
+    - { id: "5", stack: p5_stack }
+    - { id: "6", stack: p6_stack }
+  hole: [hole1, hole2]
+  board: [board1, board2, board3, board4, board5]
+
+  control:
+    hero: "1"
+    verify_tol: 0.5
+    targets:
+      fold:      [718, 699, 187, 45]   # TODO(confirm on a 6-max tournament table)
+      check:     [910, 699, 178, 45]
+      call:      [908, 699, 180, 45]
+      raise:     [1096, 699, 180, 45]
+      bet_field: [1176, 666, 90, 28]
+
+  ui:
+    dir: connectors/acr-desktop/templates/ui
+    threshold: 0.6
+    button_margin: 0.05
+    to_act:   { template: actionbar, slot: [905, 636, 366, 28] }   # TODO(calibrate 6-max)
+    finished: { template: finished,  slot: [1192, 594, 84, 28] }   # TODO(calibrate 6-max)
+    button:
+      template: dealer
+      seats:
+        "1": [0, 0, 10, 10]   # TODO(calibrate) — hero puck slot
+        "2": [0, 0, 10, 10]   # TODO(calibrate)
+        "3": [0, 0, 10, 10]   # TODO(calibrate)
+        "4": [0, 0, 10, 10]   # TODO(calibrate)
+        "5": [0, 0, 10, 10]   # TODO(calibrate)
+        "6": [0, 0, 10, 10]   # TODO(calibrate)
+
+  # Tournaments show blinds in the HUD (not derivable from bets), so derive_blinds_from_bets is OFF:
+  # hand/action-log tracking engages once sb/bb(/ante) are calibrated and uncommented below.
+  tracker:
+    derive_blinds_from_bets: false
+
+routes:
+  state: { op: state }
+  act:   { op: act, move: "${action}", size: "${num:amount}" }
+
+flow:
+  start: state
+  state: state
+  act:   act
+
+fields:
+  me: { value: "1" }
+  hand: /hand
+  players: { at: /players, items: { id: /id, stack: /start_stack } }
+  hole: /hole
+  board: /board
+  actions: { at: /actions, items: { player: /player, street: /street, kind: /kind, to: /to } }
+  # --- tournament / MTT field state (uncomment as each HUD slot above is calibrated) ---
+  # sb: /numbers/sb/value
+  # bb: /numbers/bb/value
+  # ante: /numbers/ante/value
+  # players_left: /numbers/players_left/value
+  # average_stack: /numbers/average_stack/value
+  # place: /numbers/place/value
+  # payouts: ...   # prize ladder (list) — advanced
+  # --- UI-template-derived (uncomment once the ui slots above are calibrated) ---
+  # button: /button
+  # to_act: /to_act
+  # finished: /finished
+
+answer:
+  actions: { fold: fold, check: check, call: call, raise: raise }
+  amount: to
