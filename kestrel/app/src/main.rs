@@ -3,13 +3,14 @@
 //! `kestrel-app --tab NAME` opens on a tab.
 
 mod client;
+mod results;
 mod study;
 mod table_view;
 mod theme;
 mod util;
 mod widgets;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use eframe::egui::{self, Color32, Key, RichText, Vec2};
 use egui_extras::{Column, TableBuilder};
@@ -19,6 +20,7 @@ use client::{
     connectors_dir, models_dir, read_settings, settings_path, write_settings, Client, Msg, Reply,
     Run, Tag,
 };
+use results::ResultsPage;
 use study::{hand_log, OpponentsPage, ReviewPage, SpotPage, TrainerPage};
 use table_view::table_view;
 use theme::{palette, Palette};
@@ -30,6 +32,7 @@ const LOGO: &[u8] = include_bytes!("../assets/logo-mark-256.png");
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Tables,
+    Results,
     Review,
     Spot,
     Trainer,
@@ -40,8 +43,9 @@ enum Tab {
     Log,
 }
 
-const TABS: [(Tab, &str); 9] = [
+const TABS: [(Tab, &str); 10] = [
     (Tab::Tables, "Tables"),
+    (Tab::Results, "Results"),
     (Tab::Review, "Review"),
     (Tab::Spot, "Spot study"),
     (Tab::Trainer, "Trainer"),
@@ -139,6 +143,7 @@ struct App {
     spot: SpotPage,
     trainer: TrainerPage,
     opponents: OpponentsPage,
+    results: ResultsPage,
 }
 
 fn names(a: &[Value], keep: impl Fn(&Value) -> bool) -> Vec<String> {
@@ -270,6 +275,7 @@ impl App {
             spot: SpotPage::new(),
             trainer: TrainerPage::new(),
             opponents: OpponentsPage::new(),
+            results: ResultsPage::new(),
         };
         if let Some(t) = tab {
             if let Some((k, _)) = TABS.iter().find(|(_, n)| n.eq_ignore_ascii_case(&t)) {
@@ -317,6 +323,7 @@ impl App {
             self.refresh_connectors();
             self.load_settings();
             self.opponents.reload(&self.client);
+            self.results.reload(&self.client);
         }
     }
 
@@ -350,6 +357,14 @@ impl App {
                 if !r.err.is_empty() {
                     return;
                 }
+                // the server's list is the whole truth: a table it no longer reports has ended
+                let live: HashSet<i64> = arr(&r.body, "sessions")
+                    .iter()
+                    .map(|t| int(t, "id", 0))
+                    .collect();
+                self.tables.retain(|id, _| live.contains(id));
+                self.state.retain(|id, _| live.contains(id));
+                self.score.retain(|id, _| live.contains(id));
                 for t in arr(&r.body, "sessions") {
                     let id = int(t, "id", 0);
                     self.tables.insert(id, t.clone());
@@ -414,8 +429,14 @@ impl App {
                 }
                 self.refresh_tables();
             }
-            Tag::Act => {
+            Tag::Act(id) => {
                 if !r.err.is_empty() {
+                    // the move was refused, so the turn is still the player's: bring the buttons back
+                    if let Some(Value::Object(s)) = self.state.get_mut(&id) {
+                        if s.get("type").and_then(Value::as_str) == Some("practice_waiting") {
+                            s.insert("type".into(), json!("practice_your_turn"));
+                        }
+                    }
                     self.warn(r.err.clone());
                 }
             }
@@ -427,6 +448,7 @@ impl App {
             Tag::Opponents | Tag::OpponentsPlatform(_) | Tag::OpponentsLike { .. } => {
                 self.opponents.on_reply(&r, &self.client)
             }
+            Tag::Results(_) => self.results.on_reply(&r),
             Tag::SpotDecide(_) | Tag::Icm { trainer: false, .. } => self.spot.on_reply(&r),
             Tag::TrainerDecide(_) | Tag::Icm { trainer: true, .. } => self.trainer.on_reply(&r),
         }
@@ -622,6 +644,9 @@ impl App {
                     );
                 }
                 if r.clicked() {
+                    if t == Tab::Results && self.tab != t {
+                        self.results.reload(&self.client);
+                    }
                     self.tab = t;
                 }
             }
@@ -828,7 +853,7 @@ impl App {
                 self.client.post(
                     format!("/v1/practice/{id}/act"),
                     json!({"slot": slot}),
-                    Tag::Act,
+                    Tag::Act(id),
                 );
             }
         }
@@ -904,7 +929,13 @@ impl App {
         }
         let hidden = boolean(e, "hidden", false);
         if !arr(e, "options").is_empty() && !hidden {
-            let who = string_or(e, "name", &string(e, "pos"));
+            // a heads-up decision's pos is the ACPC seat: 0 the big blind, 1 the small blind (the button)
+            let seat = match e.get("pos").and_then(Value::as_i64) {
+                Some(0) => "big blind".to_string(),
+                Some(1) => "small blind".to_string(),
+                _ => string(e, "pos"),
+            };
+            let who = string_or(e, "name", &seat);
             let pos = if e.get("pos").is_some_and(Value::is_string) && e.get("name").is_some() {
                 format!(" · {}", string(e, "pos"))
             } else {
@@ -1527,16 +1558,19 @@ impl App {
             Key::Num8,
             Key::Num9,
         ];
+        // these change the Tables page, so they show it rather than act on it unseen
         for (k, key) in NUMS.iter().enumerate() {
             if pressed(*key) {
                 if let Some(id) = self.tables.keys().nth(k) {
                     self.selected = Some(*id);
                     self.grid = false;
+                    self.tab = Tab::Tables;
                 }
             }
         }
         if pressed(Key::G) {
             self.grid = !self.grid;
+            self.tab = Tab::Tables;
         }
         if pressed(Key::N) {
             self.open_new_table();
@@ -1703,6 +1737,7 @@ impl eframe::App for App {
                 Tab::Spot => self.spot.ui(ui, &self.client, &p, self.dark),
                 Tab::Trainer => self.trainer.ui(ui, &self.client, &p, self.dark),
                 Tab::Opponents => self.opponents.ui(ui, &self.client, &p),
+                Tab::Results => self.results.ui(ui, &self.client, &p),
                 Tab::Models => self.models_page(ui),
                 Tab::Connectors => self.connectors_page(ui),
                 Tab::Settings => self.settings_page(ui),

@@ -613,31 +613,40 @@ pub fn run_session(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .decide(&spot, false, 0); // shared: one decision at a time
-            let opts: Vec<Value> = ans
-                .options
-                .iter()
-                .map(|o| {
-                    let kind = match o.kind {
-                        b'f' => "fold",
-                        b'k' if spot.facing => "call",
-                        b'k' => "check",
-                        _ => "raise",
-                    };
-                    json!({"kind": kind, "to": o.to, "prob": o.prob, "label": o.label})
-                })
-                .collect();
             let mut pick = HUOption {
                 kind: b'k',
                 to: 0,
                 prob: 1.0,
                 label: "fallback".into(),
             };
+            let mut picked = None;
             if !ans.on_tree {
                 sum.off_tree += 1;
             } else {
                 let w: Vec<f64> = ans.options.iter().map(|o| o.prob).collect();
-                pick = ans.options[discrete(&w, &mut rng)].clone();
+                let i = discrete(&w, &mut rng);
+                pick = ans.options[i].clone();
+                picked = Some(i);
             }
+            // the played option is marked here: "chose" is the wire action, whose raise size may be clamped
+            let opts: Vec<Value> = ans
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| {
+                    let kind = match o.kind {
+                        b'f' => "fold",
+                        b'k' if spot.facing => "call",
+                        b'k' => "check",
+                        _ => "raise",
+                    };
+                    let mut j = json!({"kind": kind, "to": o.to, "prob": o.prob, "label": o.label});
+                    if picked == Some(i) {
+                        j["chosen"] = json!(true);
+                    }
+                    j
+                })
+                .collect();
             let chose = codec_acpc::encode(&pick, &spot);
             vars.insert("action".into(), chose.clone());
             emit(

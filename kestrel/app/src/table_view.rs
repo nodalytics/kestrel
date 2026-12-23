@@ -181,7 +181,12 @@ pub fn table_view(
 
     // the label: street, hand, level
     {
-        let st = num(e, "street", 0.0).clamp(0.0, 3.0) as usize;
+        // a heads-up decision has no street, only the ACPC action, whose streets are split by '/'
+        let st = if e.get("street").is_some() {
+            num(e, "street", 0.0).clamp(0.0, 3.0) as usize
+        } else {
+            string(e, "action").matches('/').count().min(3)
+        };
         let mut label = if done {
             if e["showdown"].as_bool().unwrap_or(false) {
                 "SHOWDOWN".to_string()
