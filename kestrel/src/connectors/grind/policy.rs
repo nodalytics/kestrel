@@ -16,6 +16,9 @@
 //! - session aggregates across cycles live here (`GrindRiskPolicy`: stop-loss,
 //!   take-profit, entry cap).
 
+use crate::connectors::grind::cli::GrindArgs;
+use crate::core::game_select::bankroll::BankrollPolicy;
+
 /// The smallest SPINZ buy-in tier (account currency). The live loop is scoped to
 /// this single tier by default (one table, lowest stakes).
 pub const DEFAULT_BUYIN_TIER: f64 = 0.25;
@@ -123,6 +126,72 @@ impl GrindRiskPolicy {
     }
 }
 
+/// Read a `KESTREL_*` override as f64; `None` if unset or unparseable (keep the default).
+fn env_f64(var: &str) -> Option<f64> {
+    std::env::var(var)
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+}
+
+/// Read a `KESTREL_*` override as u32; `None` if unset or unparseable.
+fn env_u32(var: &str) -> Option<u32> {
+    std::env::var(var)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+/// Build the conservative live-grind policies, letting `KESTREL_*` environment variables override
+/// the pinned defaults where no CLI flag was given. Precedence per field is **CLI flag > KESTREL_*
+/// env > pinned default**: an explicit flag always wins, an env var configures an ambient default,
+/// and the conservative constant is the floor. Used by `kestreld grind --live`.
+///
+/// Env: `KESTREL_BANKROLL_FLOOR`, `KESTREL_MAX_BUYIN`, `KESTREL_MAX_BUYIN_FRAC`, `KESTREL_KELLY`
+/// (bankroll sizing); `KESTREL_STOP_LOSS`, `KESTREL_TAKE_PROFIT`, `KESTREL_MAX_ENTRIES` (session
+/// risk). An unparseable value is ignored (the default is kept).
+pub fn resolve_live_policies(ga: &GrindArgs) -> (BankrollPolicy, GrindRiskPolicy) {
+    use crate::core::game_select::bankroll::MAX_BUYIN_FRAC;
+    use crate::core::game_select::score::KELLY_FRACTION;
+
+    // `floor` is a non-Option CLI field (0.0 ⇒ unset), so its precedence uses the >0 sentinel.
+    let floor = if ga.floor > 0.0 {
+        ga.floor
+    } else {
+        env_f64("KESTREL_BANKROLL_FLOOR").unwrap_or(DEFAULT_BANKROLL_FLOOR)
+    };
+    let policy = BankrollPolicy {
+        floor,
+        max_buyin_abs: ga
+            .max_buyin
+            .or_else(|| env_f64("KESTREL_MAX_BUYIN"))
+            .unwrap_or(DEFAULT_MAX_BUYIN),
+        max_buyin_frac: env_f64("KESTREL_MAX_BUYIN_FRAC").unwrap_or(MAX_BUYIN_FRAC),
+        kelly_fraction: env_f64("KESTREL_KELLY").unwrap_or(KELLY_FRACTION),
+    };
+
+    let mut risk = GrindRiskPolicy::conservative();
+    risk.stop_loss = ga
+        .stop_loss
+        .or_else(|| env_f64("KESTREL_STOP_LOSS"))
+        .unwrap_or(risk.stop_loss);
+    if let Some(v) = ga.take_profit.or_else(|| env_f64("KESTREL_TAKE_PROFIT")) {
+        risk.take_profit = Some(v);
+    }
+    risk.max_entries = ga
+        .max_entries
+        .or_else(|| env_u32("KESTREL_MAX_ENTRIES"))
+        .unwrap_or(risk.max_entries);
+    (policy, risk)
+}
+
+/// The edge-prior pseudo-count for the live loop, from `KESTREL_PRIOR_N` if set to a positive
+/// value, else the pinned `prior::PRIOR_N`. A non-positive or unparseable value is rejected: a
+/// zero count would make the shrink-to-prior posterior divide by zero on an empty result history.
+pub fn resolve_prior_n() -> f64 {
+    env_f64("KESTREL_PRIOR_N")
+        .filter(|v| *v > 0.0)
+        .unwrap_or(crate::core::game_select::prior::PRIOR_N)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +243,138 @@ mod tests {
         };
         assert_eq!(p.trip(4.99, 0), None);
         assert!(p.trip(5.0, 0).unwrap().contains("take-profit"));
+    }
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+    use crate::connectors::grind::cli::GrindArgs;
+    use crate::core::game_select::bankroll::MAX_BUYIN_FRAC;
+    use crate::core::game_select::score::KELLY_FRACTION;
+
+    // resolve_live_policies reads process-global KESTREL_* env vars; serialize the tests that
+    // touch them so parallel runs don't race on the shared environment.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const VARS: &[&str] = &[
+        "KESTREL_BANKROLL_FLOOR",
+        "KESTREL_MAX_BUYIN",
+        "KESTREL_MAX_BUYIN_FRAC",
+        "KESTREL_KELLY",
+        "KESTREL_STOP_LOSS",
+        "KESTREL_TAKE_PROFIT",
+        "KESTREL_MAX_ENTRIES",
+    ];
+
+    fn clear() {
+        for v in VARS {
+            std::env::remove_var(v);
+        }
+    }
+
+    fn live_args() -> GrindArgs {
+        GrindArgs {
+            connector: "c.yaml".into(),
+            dry_run: false,
+            live: true,
+            arm: false,
+            db: None,
+            max_cycles: 1,
+            floor: 0.0,
+            stop_loss: None,
+            take_profit: None,
+            max_entries: None,
+            max_buyin: None,
+            model: None,
+            pack: None,
+        }
+    }
+
+    #[test]
+    fn defaults_when_no_cli_no_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        let (p, r) = resolve_live_policies(&live_args());
+        clear();
+        assert_eq!(p.floor, DEFAULT_BANKROLL_FLOOR);
+        assert_eq!(p.max_buyin_abs, DEFAULT_MAX_BUYIN);
+        assert_eq!(p.kelly_fraction, KELLY_FRACTION);
+        assert_eq!(p.max_buyin_frac, MAX_BUYIN_FRAC);
+        assert!((r.stop_loss - 2.50).abs() < 1e-9);
+        assert_eq!(r.max_entries, DEFAULT_SESSION_CAP_ENTRIES);
+        assert_eq!(r.take_profit, None);
+    }
+
+    #[test]
+    fn env_overrides_defaults() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        std::env::set_var("KESTREL_BANKROLL_FLOOR", "10");
+        std::env::set_var("KESTREL_MAX_BUYIN", "1.0");
+        std::env::set_var("KESTREL_MAX_BUYIN_FRAC", "0.05");
+        std::env::set_var("KESTREL_KELLY", "0.5");
+        std::env::set_var("KESTREL_STOP_LOSS", "4.0");
+        std::env::set_var("KESTREL_TAKE_PROFIT", "8.0");
+        std::env::set_var("KESTREL_MAX_ENTRIES", "30");
+        let (p, r) = resolve_live_policies(&live_args());
+        clear();
+        assert_eq!(p.floor, 10.0);
+        assert_eq!(p.max_buyin_abs, 1.0);
+        assert_eq!(p.max_buyin_frac, 0.05);
+        assert_eq!(p.kelly_fraction, 0.5);
+        assert_eq!(r.stop_loss, 4.0);
+        assert_eq!(r.take_profit, Some(8.0));
+        assert_eq!(r.max_entries, 30);
+    }
+
+    #[test]
+    fn cli_beats_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        std::env::set_var("KESTREL_BANKROLL_FLOOR", "10");
+        std::env::set_var("KESTREL_MAX_BUYIN", "1.0");
+        std::env::set_var("KESTREL_STOP_LOSS", "4.0");
+        std::env::set_var("KESTREL_MAX_ENTRIES", "30");
+        let mut ga = live_args();
+        ga.floor = 7.0;
+        ga.max_buyin = Some(0.5);
+        ga.stop_loss = Some(3.0);
+        ga.max_entries = Some(12);
+        let (p, r) = resolve_live_policies(&ga);
+        clear();
+        assert_eq!(p.floor, 7.0);
+        assert_eq!(p.max_buyin_abs, 0.5);
+        assert_eq!(r.stop_loss, 3.0);
+        assert_eq!(r.max_entries, 12);
+    }
+
+    #[test]
+    fn garbage_env_falls_back_to_default() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear();
+        std::env::set_var("KESTREL_STOP_LOSS", "not-a-number");
+        let (_p, r) = resolve_live_policies(&live_args());
+        clear();
+        assert!((r.stop_loss - 2.50).abs() < 1e-9); // unparseable env ignored → default
+    }
+
+    #[test]
+    fn prior_n_env_override_and_guard() {
+        use crate::core::game_select::prior::PRIOR_N;
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("KESTREL_PRIOR_N");
+        let default_n = resolve_prior_n();
+        std::env::set_var("KESTREL_PRIOR_N", "5");
+        let five = resolve_prior_n();
+        std::env::set_var("KESTREL_PRIOR_N", "0"); // must be rejected: 0 ⇒ NaN posterior
+        let zero = resolve_prior_n();
+        std::env::set_var("KESTREL_PRIOR_N", "garbage");
+        let garbage = resolve_prior_n();
+        std::env::remove_var("KESTREL_PRIOR_N");
+        assert_eq!(default_n, PRIOR_N);
+        assert_eq!(five, 5.0);
+        assert_eq!(zero, PRIOR_N); // non-positive rejected → default
+        assert_eq!(garbage, PRIOR_N);
     }
 }

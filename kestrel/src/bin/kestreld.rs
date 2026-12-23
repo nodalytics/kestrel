@@ -893,7 +893,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             use kestrel::connectors::grind::ledger::GameLedger;
             use kestrel::connectors::grind::play::{resolve_seat_routes, seat_play_leave};
             use kestrel::connectors::grind::policy::{
-                GrindRiskPolicy, DEFAULT_BANKROLL_FLOOR, DEFAULT_MAX_BUYIN,
+                resolve_live_policies, resolve_prior_n, GrindRiskPolicy,
             };
             use kestrel::connectors::grind::scan::LobbyCfg;
             use kestrel::core::game_select::bankroll::{Balance, BankrollPolicy};
@@ -945,29 +945,10 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             let ledger = GameLedger { store: &store };
 
             // Bankroll gate + session risk: conservative real-money defaults for live
-            // (overridable by flag), permissive for the no-money dry-run.
+            // (overridable by --flag or KESTREL_* env; see resolve_live_policies), permissive
+            // for the no-money dry-run.
             let (policy, risk) = if ga.live {
-                let floor = if ga.floor > 0.0 {
-                    ga.floor
-                } else {
-                    DEFAULT_BANKROLL_FLOOR
-                };
-                let policy = BankrollPolicy {
-                    floor,
-                    max_buyin_abs: ga.max_buyin.unwrap_or(DEFAULT_MAX_BUYIN),
-                    ..Default::default()
-                };
-                let mut risk = GrindRiskPolicy::conservative();
-                if let Some(v) = ga.stop_loss {
-                    risk.stop_loss = v;
-                }
-                if let Some(v) = ga.take_profit {
-                    risk.take_profit = Some(v);
-                }
-                if let Some(v) = ga.max_entries {
-                    risk.max_entries = v;
-                }
-                (policy, risk)
+                resolve_live_policies(&ga)
             } else {
                 (
                     BankrollPolicy {
@@ -993,6 +974,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 },
                 edges,
                 risk,
+                prior_n: resolve_prior_n(),
             };
             let start = std::time::Instant::now();
             let clock = move || start.elapsed().as_secs();

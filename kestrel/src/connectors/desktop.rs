@@ -326,13 +326,41 @@ fn build_vnc_backend(
     tr: &serde_json::Map<String, Value>,
     name: &str,
 ) -> Result<Box<dyn GuiBackend>, String> {
+    let (host, port, password) = vnc_fields(tr, name)?;
+    Ok(Box::new(
+        super::vnc::VncBackend::connect(&host, port, password.as_deref())
+            .map_err(|e| format!("{name}: {e}"))?,
+    ))
+}
+
+/// Resolve the VNC transport's connection fields, first rendering any `${env:KESTREL_*}`
+/// placeholders in the block from the environment (via the connector's `render`), so
+/// host/port/password/insecure can be supplied from the environment rather than written into the
+/// committed connector YAML — the weak, cleartext VNC password in particular is then kept out of
+/// the repo. Pure (opens no socket) so the field resolution AND the cleartext gate are unit-tested
+/// without a live server. A literal (placeholder-free) transport is unchanged; a non-`KESTREL_*`
+/// env reference is rejected by `render`; and an unset placeholder renders empty, which `render`
+/// drops from the object — so an unset `password` placeholder means no-auth, exactly as if
+/// `password` had been omitted.
+#[cfg(feature = "vnc")]
+fn vnc_fields(
+    tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<(String, u16, Option<String>), String> {
+    let rendered = render(&Value::Object(tr.clone()), &Vars::new())?;
+    let tr = rendered
+        .as_object()
+        .expect("an object renders to an object");
+
     let host = tr
         .get("host")
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("{name}: vnc transport needs a host"))?;
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("{name}: vnc transport needs a host"))?
+        .to_string();
     let port = tr
         .get("port")
-        .and_then(Value::as_i64)
+        .and_then(vnc_port)
         .ok_or_else(|| format!("{name}: vnc transport needs a port"))?;
     if !(1..=65535).contains(&port) {
         return Err(format!("{name}: vnc port {port} out of range"));
@@ -341,19 +369,39 @@ fn build_vnc_backend(
     // default — only a loopback / private-range link is safe — unless `insecure: true` opts in
     // (e.g. behind an SSH/WireGuard tunnel). The lab's VNC is on 127.0.0.1 / a private 172.x bridge,
     // so real use passes; a public host is rejected rather than silently sent in the clear.
-    let insecure = tr.get("insecure").and_then(Value::as_bool).unwrap_or(false);
-    if !insecure && !host_is_trusted_local(host) {
+    let insecure = tr.get("insecure").and_then(vnc_bool).unwrap_or(false);
+    if !insecure && !host_is_trusted_local(&host) {
         return Err(format!(
             "{name}: refusing a cleartext VNC connection to non-local host {host:?} — the RFB link \
              is unencrypted. Use a loopback/private-range host, tunnel it (SSH/WireGuard), or set \
              `insecure: true` to override."
         ));
     }
-    let password = tr.get("password").and_then(Value::as_str);
-    Ok(Box::new(
-        super::vnc::VncBackend::connect(host, port as u16, password)
-            .map_err(|e| format!("{name}: {e}"))?,
-    ))
+    let password = tr
+        .get("password")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok((host, port as u16, password))
+}
+
+/// A VNC port from the transport block: a JSON number, or a numeric string (e.g. a rendered
+/// `${env:KESTREL_VNC_PORT}`).
+#[cfg(feature = "vnc")]
+fn vnc_port(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+/// A VNC boolean flag from the transport block: a JSON bool, or the string `"true"`/`"false"`
+/// (e.g. a rendered `${env:KESTREL_VNC_INSECURE}`).
+#[cfg(feature = "vnc")]
+fn vnc_bool(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| match v.as_str()?.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    })
 }
 
 /// Whether a VNC host is a trusted-local address, safe for a cleartext RFB link: loopback, a
@@ -3554,5 +3602,77 @@ impl DesktopTransport {
             verify_tol,
             tracker,
         }
+    }
+}
+
+#[cfg(all(test, feature = "vnc"))]
+mod vnc_env_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fields(tr: serde_json::Value, name: &str) -> Result<(String, u16, Option<String>), String> {
+        vnc_fields(tr.as_object().unwrap(), name)
+    }
+
+    #[test]
+    fn resolves_host_and_password_from_env() {
+        std::env::set_var("KESTREL_VNCENVTEST_HOST_A", "172.17.0.5");
+        std::env::set_var("KESTREL_VNCENVTEST_PW_A", "s3cret");
+        let (h, p, pw) = fields(
+            json!({"host": "${env:KESTREL_VNCENVTEST_HOST_A}", "port": 5900,
+                   "password": "${env:KESTREL_VNCENVTEST_PW_A}"}),
+            "t",
+        )
+        .unwrap();
+        assert_eq!(h, "172.17.0.5");
+        assert_eq!(p, 5900);
+        assert_eq!(pw.as_deref(), Some("s3cret"));
+    }
+
+    #[test]
+    fn literal_transport_unchanged() {
+        let (h, p, pw) = fields(json!({"host": "127.0.0.1", "port": 5900}), "t").unwrap();
+        assert_eq!(h, "127.0.0.1");
+        assert_eq!(p, 5900);
+        assert!(pw.is_none());
+    }
+
+    #[test]
+    fn port_from_env_string() {
+        std::env::set_var("KESTREL_VNCENVTEST_PORT_B", "5901");
+        let (_, p, _) = fields(
+            json!({"host": "10.0.0.2", "port": "${env:KESTREL_VNCENVTEST_PORT_B}"}),
+            "t",
+        )
+        .unwrap();
+        assert_eq!(p, 5901);
+    }
+
+    #[test]
+    fn non_kestrel_env_rejected() {
+        let err = fields(json!({"host": "${env:SECRET_HOST}", "port": 5900}), "t").unwrap_err();
+        assert!(err.contains("KESTREL_"), "got: {err}");
+    }
+
+    #[test]
+    fn unset_password_placeholder_is_none() {
+        let (_, _, pw) = fields(
+            json!({"host": "127.0.0.1", "port": 5900,
+                   "password": "${env:KESTREL_VNCENVTEST_UNSET_C}"}),
+            "t",
+        )
+        .unwrap();
+        assert!(pw.is_none());
+    }
+
+    #[test]
+    fn env_host_still_gated_for_cleartext_nonlocal() {
+        std::env::set_var("KESTREL_VNCENVTEST_HOST_D", "203.0.113.5");
+        let err = fields(
+            json!({"host": "${env:KESTREL_VNCENVTEST_HOST_D}", "port": 5900}),
+            "t",
+        )
+        .unwrap_err();
+        assert!(err.contains("cleartext"), "got: {err}");
     }
 }

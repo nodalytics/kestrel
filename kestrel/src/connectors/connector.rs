@@ -55,6 +55,28 @@ fn read_raw(path: &str) -> Result<Value, String> {
     from_yaml(&String::from_utf8_lossy(&text))
 }
 
+/// Disclosure suffix for the raw (unrendered) `insecure` flag on a vnc transport. Kept in step with
+/// the consumer `desktop::vnc_fields`, which treats a bool `true` or the trimmed string "true" as
+/// insecure and renders `${env:...}` before the check. An env placeholder cannot be resolved here
+/// (its variable may be set only at run time), so it is disclosed as conditionally insecure rather
+/// than silently omitted — `kestreld check` must never report a cleartext link as secure.
+fn vnc_insecure_disclosure(tr: &Value) -> &'static str {
+    match tr.get("insecure") {
+        Some(Value::Bool(true)) => " (insecure: no TLS)",
+        Some(Value::String(s)) => {
+            let s = s.trim();
+            if s == "true" {
+                " (insecure: no TLS)"
+            } else if s.contains("${") {
+                " (insecure: no TLS if its env var is set)"
+            } else {
+                ""
+            }
+        }
+        _ => "",
+    }
+}
+
 pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
     let mut c = ConnectorSpec {
         path: path.to_string(),
@@ -200,11 +222,10 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
         let host = value_str(tr, "host", "")?;
         c.hosts
             .push(if transport_type == "vnc" && !host.is_empty() {
-                let insecure = tr.get("insecure").and_then(Value::as_bool).unwrap_or(false);
                 format!(
                     "vnc://{host}:{}{}",
                     value_i64(tr, "port", 5900)?,
-                    if insecure { " (insecure: no TLS)" } else { "" }
+                    vnc_insecure_disclosure(tr)
                 )
             } else {
                 "desktop: this computer's screen, mouse and keyboard".to_string()
@@ -348,7 +369,8 @@ pub fn remove_connector(name: &str, dir: &str) -> bool {
     gone
 }
 
-/// a route's template with ${name} filled from vars and ${env:KESTREL_*} from the environment; "${num:name}" alone is
+/// a route or transport template with ${name} filled from vars and ${env:KESTREL_*} from the environment (the desktop
+/// vnc transport renders its host/port/password/insecure through this); "${num:name}" alone is
 /// sent as a number; in an object, a key whose value is a lone placeholder with no value is left out
 pub fn render(t: &Value, vars: &Vars) -> Result<Value, String> {
     match t {
@@ -1325,6 +1347,54 @@ fields:
         assert!(
             load_yaml(&yaml).is_ok(),
             "observe_only: true should load on desktop"
+        );
+    }
+
+    /// The `kestreld check` control-surface disclosure must flag a cleartext VNC link for EVERY
+    /// `insecure` form the consumer (`desktop::vnc_fields`) honours — a bool `true`, the string
+    /// "true" (how an env-rendered value arrives), and an unresolved `${env:...}` placeholder that
+    /// may resolve to true at run time — so a reviewer is never told a connector is secure when it
+    /// will actually connect without TLS.
+    #[test]
+    fn vnc_insecure_is_disclosed_for_every_consumer_form() {
+        let vnc_yaml = |ins: &str| {
+            format!(
+                r#"
+name: test-vnc
+codec: structured
+game: {{variant: nlhe, players: 3}}
+transport:
+  type: vnc
+  host: 203.0.113.9
+  port: 5900
+  insecure: {ins}
+routes:
+  state: {{ op: state }}
+  act: {{ op: act }}
+flow:
+  start: state
+  act: act
+fields:
+  me: {{ value: "1" }}
+"#
+            )
+        };
+        let disclosure = |ins: &str| load_yaml(&vnc_yaml(ins)).unwrap().hosts.join(" ");
+        // disclosed as insecure (the consumer would connect over cleartext):
+        assert!(disclosure("true").contains("insecure"), "bool true");
+        assert!(
+            disclosure(r#""true""#).contains("insecure"),
+            "string \"true\""
+        );
+        assert!(
+            disclosure(r#""${env:KESTREL_VNC_INSECURE}""#).contains("insecure"),
+            "env placeholder"
+        );
+        // secure default — NOT flagged:
+        assert!(!disclosure("false").contains("insecure"), "bool false");
+        assert!(
+            !disclosure(r#""false""#).contains("insecure"),
+            "string false"
         );
     }
 
