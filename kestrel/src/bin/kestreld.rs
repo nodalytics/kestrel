@@ -56,11 +56,14 @@ fn usage() -> i32 {
                      [--solver none|search|search-robust|search-exploit] [--search-samples 1024]
                      [--db FILE|off]   (every hand also goes into kestrel.db)
                      [--observe on|off]   (paper-trading: advise moves + log them, never execute; no desktop input)
+                     [--collude none|concede]   (co-seat collusion: concede = a hand strictly behind a
+                     co-seated Kestrel's pinned hand commits no more chips, check if free; docs/gossip.md)
        kestreld                         (no arguments: start the app and open it, as a double-click does)
        kestreld start                   the same without opening the browser (the desktop app runs it)
        kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...
                       [--web DIR] [--assets DIR] [--default-model nm51]
                       [--out DIR] [--resolve-iters N] [--resolve-floor on|off] [--search-samples N]
+                      [--collude none|concede]   (co-seat collusion model; docs/gossip.md)
                       [--db FILE|off] [--salt S]
                       [--texassolver BIN --texassolver-resources DIR]
                       [--public-host NAME]... (served under that domain: token only) [--config DIR]
@@ -446,6 +449,10 @@ fn defaults() -> Result<ServeOptions, String> {
         num("texassolver_threads", &mut o.ts_threads);
         o.search_samples = o.search_samples.clamp(1024, 4096); // fewer deals lose to the plain network
         str_("default_model", &mut o.nine_max_default);
+        str_("collude", &mut o.collude);
+        if o.collude != "none" && o.collude != "concede" {
+            return Err("collude: none or concede".to_string());
+        }
         str_("texassolver_bin", &mut o.ts_bin);
         str_("texassolver_resources", &mut o.ts_resources);
         str_("sessions_dir", &mut o.out);
@@ -650,6 +657,12 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
             "--resolve-iters" => o.resolve_iters = stoi(&v)?,
             "--resolve-floor" => o.resolve_floor = on,
             "--search-samples" => o.search_samples = stoi(&v)?.clamp(1024, 4096),
+            "--collude" => {
+                if v != "none" && v != "concede" {
+                    return Ok(usage());
+                }
+                o.collude = v;
+            }
             "--texassolver" => o.ts_bin = v,
             "--texassolver-resources" => o.ts_resources = v,
             "--lan" => o.lan = on,
@@ -1121,6 +1134,12 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 }
                 "--observe" => plan.observe = v == "on" || v == "1" || v == "true",
                 "--search-samples" => samples = stoi(&v)?.clamp(1024, 4096),
+                "--collude" => {
+                    if v != "none" && v != "concede" {
+                        return Ok(usage());
+                    }
+                    plan.collude_concede = v == "concede";
+                }
                 "--db" => db_path = if v == "off" { String::new() } else { v },
                 "--texassolver" => ts.bin = v,
                 "--texassolver-resources" => ts.resources = v,

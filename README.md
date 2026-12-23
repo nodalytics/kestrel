@@ -5,8 +5,6 @@
 Kestrel is a poker advisor and self-playing bot for 9-max tournaments, with heads-up as a second mode. It plays on
 platforms that offer a bot API, through connectors described in a file, and comes with a web page and a desktop app.
 
-Kestrel's advice is for study and its own bot tables, not for real-money sites or real-time assistance there.
-
 ## Start it
 
 Double-click `kestreld` (`kestreld.exe` on Windows) in the release's `bin/` folder, or run it with no arguments: it
