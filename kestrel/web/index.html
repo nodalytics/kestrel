@@ -575,7 +575,7 @@ function resultsView() {
   return `${head}<div class="panel" style="margin-bottom:18px"><h3>${esc(g.model || "—")} · ${esc(g.connector)} · cumulative big blinds</h3>${resChart(g)}</div>
     <div class="panel"><h3>Every model and connector</h3><div class="reswrap"><table class="res">
       <tr><th>Model · connector</th><th>Sessions</th><th>Hands</th><th>Won (bb)</th><th>bb/100 [95%]</th><th>Luck-adjusted bb/100 [95%]</th><th>Last</th></tr>${rows}</table></div>
-    <div class="reach">The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose cards were shown) and is the one to judge a model by. A row is one model on one connector, counting hands with a result in big blinds (practice tournaments are scored by place, so they are left out); a model name that was later given to a newer pack (hu-blueprint) keeps its older hands in the same row.</div></div>`;
+    <div class="reach">The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose cards were shown) and is the one to judge a model by. A row is one model on one connector, counting hands with a result in big blinds (practice tournaments are scored by place, so they are left out); a session on the default heads-up model is stored under its pack (hu-blueprint-run10); the hu-blueprint row holds older sessions, from whichever pack was the default then.</div></div>`;
 }
 function bindResults() {
   document.querySelectorAll("#resKind button").forEach(b => b.onclick = () => { resKind = b.dataset.k; resPick = ""; results = null; render(); loadResults(); });
