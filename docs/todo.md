@@ -14,6 +14,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits. Item 
 | 6 | Full AIVAT for every gate | waits |
 | 7 | Speed: the 9-max search, the river buckets, the network's multiply | 1–3 done 2026-12-20 (a search 4.6× faster, the same bits); 4–7 to do |
 | 8 | Closing table screens and sessions from the web app | to do (requested 2026-12-20) |
+| 9 | What a connector file can and cannot describe (limits, 2026-12-23) | known limits, no work started |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
 ## 1. Re-solving before the river
@@ -260,3 +261,19 @@ only grows.
 
 **Test:** start a practice table and a connector table; close one while playing (it finishes its hand and goes),
 one after it finished; a second browser sees both go; the session folders and database rows are still there.
+
+## 9. What a connector file can and cannot describe (2026-12-23)
+
+Adding a bot platform is meant to be a YAML file in `connectors/`, with no code. Two limits decide when it is not:
+
+1. **Texas hold'em only.** `connectors/connector.rs` refuses any `variant` other than `nlhe` when the file is loaded.
+   Omaha (PLO) or another game is an engine change (cards, equity, buckets, models), not a connector file.
+2. **The field spec is declarative.** A field is a JSON pointer (`/seat`) with optional `map: {...}`, `items: {...}`,
+   `at:` and `scale` (`connectors/session.rs`, both reading the platform's state and writing the answer). It cannot
+   compute. A platform that spreads its state over several pages or sends only changes (deltas) needs a small codec
+   or transport extension in code, then a YAML file. This is a judgement from the features, not a list of every
+   case.
+
+**Test, when a platform needs either:** its connector file plus the extension plays a full test-platform session
+with no fallbacks or errors, and the existing connectors' tests still pass.
+
