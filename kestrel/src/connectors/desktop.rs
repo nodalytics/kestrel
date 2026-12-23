@@ -106,6 +106,13 @@ pub(crate) enum NumStyle {
     /// white italic font with an orange drop-shadow on a dark pill (the ACR spin "Total : N" pot):
     /// isolated from the COLOUR crop by the per-pixel white test (see [`DigitReader::read_white_italic`]).
     WhiteItalic,
+    /// white UPRIGHT font on a dark chip/pill (the ACR spin per-seat bet pills): isolated from the
+    /// COLOUR crop by the SAME per-pixel white test as [`WhiteItalic`](Self::WhiteItalic) — the
+    /// white-isolation segmenter (`segment_white_italic`) is slant-agnostic — but classified against a
+    /// SEPARATE UPRIGHT template set (`numbers.upright_white_digits_dir`). The italic pot templates
+    /// reject these upright glyphs, and the `Bright` grayscale-Otsu path cannot cleanly threshold
+    /// white-on-chip, so the bet pills need their own style. Shares `italic_prep` with `WhiteItalic`.
+    WhiteUpright,
 }
 
 /// one configured lobby row for the `list` op: a static game label plus optional
@@ -436,7 +443,11 @@ pub struct StateReader {
     /// reader for `WhiteItalic` number slots (italic pot digits). `None` ⇒ no `italic_digits_dir`
     /// configured, so any `WhiteItalic` slot reads null (a safe reject).
     italic_number_reader: Option<DigitReader>,
-    /// white-isolation preprocessing for the `WhiteItalic` path.
+    /// reader for `WhiteUpright` number slots (upright white bet pills). Differs from
+    /// `italic_number_reader` only in its (upright) template set; it shares `italic_prep` for the
+    /// white-isolation. `None` ⇒ no `upright_white_digits_dir`, so any `WhiteUpright` slot reads null.
+    upright_number_reader: Option<DigitReader>,
+    /// white-isolation preprocessing shared by the `WhiteItalic` and `WhiteUpright` paths.
     italic_prep: ItalicPrep,
     /// per-seat number slots assembled into the `players` array (empty ⇒ no `players` key)
     seats: Vec<SeatCfg>,
@@ -1202,6 +1213,7 @@ impl StateReader {
         let mut number_reader = None;
         let mut number_slots: Vec<(String, RegionInfo, NumStyle)> = Vec::new();
         let mut italic_number_reader = None;
+        let mut upright_number_reader = None;
         let mut italic_prep = ItalicPrep::default();
         if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
             let digits_dir = nums
@@ -1234,6 +1246,22 @@ impl StateReader {
                         .map_err(|e| format!("{name}: {e}"))?,
                 );
             }
+
+            // optional white-UPRIGHT (bet-pill) reader: its own upright template set + acceptance,
+            // reusing the SAME colour-frame white-isolation params as the italic path below.
+            if let Some(udir) = nums.get("upright_white_digits_dir").and_then(Value::as_str) {
+                let mut ucfg = DigitConfig::default();
+                if let Some(v) = nums.get("upright_threshold").and_then(Value::as_f64) {
+                    ucfg.threshold = v;
+                }
+                if let Some(v) = nums.get("upright_margin").and_then(Value::as_f64) {
+                    ucfg.margin = v;
+                }
+                upright_number_reader = Some(
+                    DigitReader::load(std::path::Path::new(udir), ucfg)
+                        .map_err(|e| format!("{name}: {e}"))?,
+                );
+            }
             if let Some(v) = nums.get("italic_white_min").and_then(Value::as_u64) {
                 italic_prep.white_min = v.min(255) as u8;
             }
@@ -1249,6 +1277,7 @@ impl StateReader {
                             let style = match o.get("style").and_then(Value::as_str) {
                                 None | Some("bright") => NumStyle::Bright,
                                 Some("white_italic") => NumStyle::WhiteItalic,
+                                Some("white_upright") => NumStyle::WhiteUpright,
                                 Some(other) => {
                                     return Err(format!(
                                         "{name}: number slot {sname} unknown style {other:?}"
@@ -1288,6 +1317,15 @@ impl StateReader {
             {
                 return Err(format!(
                     "{name}: a white_italic number slot needs numbers.italic_digits_dir"
+                ));
+            }
+            // a white_upright slot needs the upright template set — fail fast rather than read a
+            // permanent null.
+            if number_slots.iter().any(|s| s.2 == NumStyle::WhiteUpright)
+                && upright_number_reader.is_none()
+            {
+                return Err(format!(
+                    "{name}: a white_upright number slot needs numbers.upright_white_digits_dir"
                 ));
             }
         }
@@ -1357,6 +1395,7 @@ impl StateReader {
             number_reader,
             number_slots,
             italic_number_reader,
+            upright_number_reader,
             italic_prep,
             seats,
             hole_slots,
@@ -1451,6 +1490,15 @@ impl StateReader {
                 NumStyle::WhiteItalic => match (self.italic_number_reader.as_ref(), color) {
                     (Some(rd), Some(c)) => {
                         let crop = imageops::crop_imm(c, slot.x, slot.y, slot.w, slot.h).to_image();
+                        Some(rd.read_white_italic(&crop, self.italic_prep))
+                    }
+                    _ => None,
+                },
+                NumStyle::WhiteUpright => match (self.upright_number_reader.as_ref(), color) {
+                    (Some(rd), Some(c)) => {
+                        let crop = imageops::crop_imm(c, slot.x, slot.y, slot.w, slot.h).to_image();
+                        // the white-isolation segmenter is slant-agnostic; the upright reader's own
+                        // (upright) template set is what differs from the WhiteItalic path.
                         Some(rd.read_white_italic(&crop, self.italic_prep))
                     }
                     _ => None,
@@ -2420,6 +2468,7 @@ mod shape_tests {
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
+            upright_number_reader: None,
             italic_prep: ItalicPrep::default(),
             seats: vec![
                 SeatCfg {
@@ -2462,6 +2511,7 @@ mod shape_tests {
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
+            upright_number_reader: None,
             italic_prep: ItalicPrep::default(),
             seats: vec![
                 SeatCfg {
@@ -2566,6 +2616,7 @@ mod ui_tests {
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
+            upright_number_reader: None,
             italic_prep: ItalicPrep::default(),
             seats: vec![],
             hole_slots: vec![],
@@ -2656,6 +2707,7 @@ mod ui_tests {
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
+            upright_number_reader: None,
             italic_prep: ItalicPrep::default(),
             seats: vec![],
             hole_slots: vec![],
@@ -2667,6 +2719,80 @@ mod ui_tests {
         assert!(doc.get("to_act").is_none());
         assert!(doc.get("finished").is_none());
         assert!(doc.get("button").is_none());
+    }
+
+    /// `WhiteUpright` number slot: the white-isolation segmenter is slant-agnostic, so an upright
+    /// white-on-dark number reads through a SEPARATE upright template set. Proves the dispatch plumbs
+    /// `WhiteUpright` -> `upright_number_reader` (not the italic reader), and that a slot with no
+    /// upright reader safe-rejects to null — never a fabricated value.
+    #[test]
+    fn white_upright_slot_reads_via_upright_reader() {
+        use crate::connectors::digit_vision::harvest_number_white_italic;
+        use image::{Rgb, RgbImage};
+        // two distinct UPRIGHT white glyphs on dark felt, labelled "12": harvest and read use the same
+        // templates, so this isolates the WIRING (glyph accuracy is the read_eval gate's job).
+        let white = Rgb([252, 252, 252]);
+        let mut c = RgbImage::from_pixel(60, 30, Rgb([8, 40, 30]));
+        for y in 4..26 {
+            for x in 8..11 {
+                c.put_pixel(x, y, white); // thin bar -> '1'
+            }
+            for x in 34..50 {
+                c.put_pixel(x, y, white); // wide block -> '2'
+            }
+        }
+        let prep = ItalicPrep::default();
+        let mut tmpl = Vec::new();
+        harvest_number_white_italic(&c, "12", prep, &mut tmpl);
+        assert!(!tmpl.is_empty(), "harvested upright glyphs");
+
+        let slot = ("bet".to_string(), r(0, 0, 60, 30), NumStyle::WhiteUpright);
+        let reader = StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![slot.clone()],
+            italic_number_reader: None,
+            upright_number_reader: Some(DigitReader::from_templates(tmpl, DigitConfig::default())),
+            italic_prep: prep,
+            seats: vec![],
+            hole_slots: vec![],
+            board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
+            ui: None,
+        };
+        let doc = reader.read_from_rgb(&c);
+        assert_eq!(
+            doc["numbers"]["bet"]["value"],
+            json!(12.0),
+            "upright bet reads"
+        );
+        assert_eq!(doc["numbers"]["bet"]["reliable"], json!(true));
+
+        // no upright reader configured => the SAME slot reads null (safe reject), not a wrong value.
+        let no_reader = StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            number_reader: None,
+            number_slots: vec![slot],
+            italic_number_reader: None,
+            upright_number_reader: None,
+            italic_prep: prep,
+            seats: vec![],
+            hole_slots: vec![],
+            board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
+            ui: None,
+        };
+        let doc = no_reader.read_from_rgb(&c);
+        assert_eq!(
+            doc["numbers"]["bet"]["value"],
+            Value::Null,
+            "no upright reader => null"
+        );
+        assert_eq!(doc["numbers"]["bet"]["reliable"], json!(false));
     }
 }
 
@@ -3037,6 +3163,7 @@ mod operate_tests {
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
+            upright_number_reader: None,
             italic_prep: ItalicPrep::default(),
             seats: vec![SeatCfg {
                 id: "1".into(),
