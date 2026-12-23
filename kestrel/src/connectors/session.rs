@@ -29,7 +29,7 @@ use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
 use crate::core::ninemax_spot::{
-    ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta,
+    concede_action, ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta,
 };
 use crate::core::play_rules::{open_bet_rate, postflop_aggression, shove_rate};
 use crate::core::random::{discrete, Mt64};
@@ -54,6 +54,9 @@ pub struct SessionPlan<'a> {
     pub search_samples: i32,
     pub search_robust: bool,
     pub search_exploit: bool,
+    /// the simple co-seat collusion model (the alternative to routing pins to the search): a hand
+    /// strictly behind a pinned co-seat's commits no more chips (check if free, fold otherwise)
+    pub collude_concede: bool,
     /// observe-only / paper-trading: advise moves and log them to observe.jsonl, never execute them
     /// (the desktop transport performs no mutating op; structured/live-table connectors only).
     pub observe: bool,
@@ -79,6 +82,7 @@ impl Default for SessionPlan<'_> {
             search_samples: 0,
             search_robust: false,
             search_exploit: false,
+            collude_concede: false,
             observe: false,
             gossip: None,
             label: String::new(),
@@ -1690,26 +1694,44 @@ pub fn run_ninemax_session(
                     // same (table, hand) keying as the publish guard: a table move must not
                     // suppress the announcement on a colliding hand number
                     if !sp.known.is_empty() && format!("{table}/{hand}") != inplay_announced {
+                        let model = if plan.collude_concede {
+                            " (the concede model: a hand behind a pinned one commits no more chips)"
+                        } else if plan.search_samples == 0 {
+                            " (the decision routes to the search)"
+                        } else {
+                            ""
+                        };
                         if inplay_cards {
                             let known = sp.known.clone();
-                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}");
+                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand}: {known:?}{model}");
                         } else {
-                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand} ({} player(s))", sp.known.len());
+                            eprintln!("kestrel: in play: the fleet's hands are known exactly at table {table}, hand {hand} ({} player(s)){model}", sp.known.len());
                         }
                         inplay_announced = format!("{table}/{hand}");
                     }
                 }
             }
         }
-        let adv = ninemax_decide(
-            net,
-            &sp,
-            if plan.search_samples > 0 {
-                Some(&sc)
-            } else {
-                None
-            },
-        )?;
+        // a co-seated Kestrel's hand is pinned above. Two collusion models (docs/gossip.md): by default the
+        // pin routes the decision to the search — the only solver that plays the full-information game (the net
+        // was trained against ranges, and a one-hand "range" is out of distribution for it) — with the search's
+        // own defaults when the operator configured no search. --collude concede is the simple alternative: the
+        // configured solver plays, and a hand strictly behind a pinned co-seat's commits no more chips (check if
+        // free, fold otherwise), overriding whatever the solver picked
+        let pinned = !sp.known.is_empty();
+        let search_on = plan.search_samples > 0 || (pinned && !plan.collude_concede);
+        if search_on && sc.samples <= 0 {
+            sc.samples = SearchConfig::default().samples;
+        }
+        let mut adv = ninemax_decide(net, &sp, if search_on { Some(&sc) } else { None })?;
+        if plan.collude_concede && pinned {
+            if let Some(action) = concede_action(net, &sp, &adv.options) {
+                if let Some(o) = adv.options.iter().find(|o| o.action == action) {
+                    adv.options = vec![o.clone()];
+                    adv.conceded = true;
+                }
+            }
+        }
         let check = || NMOption {
             action: "check".into(),
             to: 0.0,
@@ -1828,6 +1850,9 @@ pub fn run_ninemax_session(
                            "act_ms": (act_ms * 10.0).round() / 10.0});
         if adv.field_players > 0 {
             d["field_players"] = json!(adv.field_players); // ICM over the field
+        }
+        if adv.conceded {
+            d["conceded"] = json!(true); // the concede model forced this move (docs/gossip.md)
         }
         if !st.cur_line["decisions"].is_array() {
             st.cur_line["decisions"] = json!([]);

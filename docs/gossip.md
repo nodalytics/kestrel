@@ -137,6 +137,22 @@ highest number it holds.
   a co-seated Kestrel pins those exact two cards in its search for that one hand — never a range, and nothing
   leaks into another hand. The in-play log lines never print cards unless `KESTREL_INPLAY_CARDS` is set.
 
+## Co-seat collusion models
+
+A pin is exact information, and the operator chooses what a co-seat does with it (`--collude none|concede` on
+`kestrld serve` and `kestrld play`, or `collude` in the config file):
+
+- **none (the default):** a pinned hand routes the decision to the search, whatever solver the session was
+  configured with — the search is the only solver that plays the full-information game (the network was trained
+  against ranges, and a one-hand "range" is out of distribution for it), and with the pin it deals the partner's
+  exact cards in every deal. Where the search cannot cover the decision it falls back to the network, as usual.
+- **concede (the simple model):** the configured solver plays, and a hand strictly behind a pinned co-seat's
+  commits no more chips — the free check is taken, a bet is folded to. Postflop "behind" is the exact seven-card
+  rank (a draw does not save the comparison); preflop it is the network's own preflop strength. Forced moves are
+  tagged `"conceded"` in the hand's decision log.
+
+Both models share the same pinning, and a hand never concedes to a player it has not pinned.
+
 Everything gossip does goes into the Kestrel's own event stream (`GET /v1/events`, the WebSocket's `subscribe`) as
 `{"type": "gossip", "event": ...}`: `record` (kind, key, origin), `peer` (up or down) and `live` (topic, data).
 
