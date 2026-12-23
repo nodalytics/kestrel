@@ -632,18 +632,19 @@ impl Store {
             .prepare(
                 "SELECT s.kind, s.connector, COALESCE(s.model, ''), COUNT(DISTINCT s.id), COUNT(h.result_bb), \
                  COALESCE(SUM(h.result_bb), 0), COALESCE(SUM(h.result_bb * h.result_bb), 0), MIN(s.started), \
-                 MAX(COALESCE(h.recorded, s.started)) FROM sessions s LEFT JOIN hands h ON h.session_id = s.id \
-                 WHERE (?1 = '' OR s.kind = ?1) GROUP BY 1, 2, 3 HAVING COUNT(h.result_bb) > 0 ORDER BY MAX(COALESCE(h.recorded, s.started)) DESC",
+                 MAX(COALESCE(h.recorded, s.started)), COALESCE(NULLIF(h.solver, ''), NULLIF(s.solver, ''), 'none') FROM sessions s LEFT JOIN hands h ON h.session_id = s.id \
+                 WHERE (?1 = '' OR s.kind = ?1) GROUP BY 1, 2, 3, 10 HAVING COUNT(h.result_bb) > 0 ORDER BY MAX(COALESCE(h.recorded, s.started)) DESC",
             )
             .map_err(db)?;
         let mut rows = s.query([kind]).map_err(db)?;
         let mut groups: Vec<Value> = vec![];
         let mut index = std::collections::HashMap::new();
         while let Some(r) = rows.next().map_err(db)? {
-            let key: (String, String, String) = (
+            let key: (String, String, String, String) = (
                 r.get(0).map_err(db)?,
                 r.get(1).map_err(db)?,
                 r.get(2).map_err(db)?,
+                r.get(9).map_err(db)?,
             );
             let n: i64 = r.get(4).map_err(db)?;
             let (sum, sq): (f64, f64) = (r.get(5).map_err(db)?, r.get(6).map_err(db)?);
@@ -663,7 +664,7 @@ impl Store {
                 (Value::Null, Value::Null)
             };
             index.insert(key.clone(), (groups.len(), n, 0i64, 0.0f64));
-            groups.push(json!({"kind": key.0, "connector": key.1, "model": key.2,
+            groups.push(json!({"kind": key.0, "connector": key.1, "model": key.2, "solver": key.3,
                                "sessions": r.get::<_, i64>(3).map_err(db)?, "hands": n, "won_bb": sum,
                                "bb100": bb100, "ci95": ci, "first": col(r.get_ref(7).map_err(db)?),
                                "last": col(r.get_ref(8).map_err(db)?), "luck": Value::Null, "series": [[0, 0.0]]}));
@@ -673,7 +674,7 @@ impl Store {
         let mut s = c
             .prepare(
                 "SELECT s.kind, s.connector, COALESCE(s.model, ''), h.result_bb, h.id, \
-                 instr(?2, ',' || s.connector || ',') > 0 FROM hands h \
+                 instr(?2, ',' || s.connector || ',') > 0, COALESCE(NULLIF(h.solver, ''), NULLIF(s.solver, ''), 'none') FROM hands h \
                  JOIN sessions s ON s.id = h.session_id WHERE h.result_bb IS NOT NULL AND (?1 = '' OR s.kind = ?1) \
                  ORDER BY h.id",
             )
@@ -683,10 +684,11 @@ impl Store {
         let points = points.max(2) as i64;
         let mut hu_ids: Vec<(usize, i64)> = vec![];
         while let Some(r) = rows.next().map_err(db)? {
-            let key: (String, String, String) = (
+            let key: (String, String, String, String) = (
                 r.get(0).map_err(db)?,
                 r.get(1).map_err(db)?,
                 r.get(2).map_err(db)?,
+                r.get(6).map_err(db)?,
             );
             let Some(g) = index.get_mut(&key) else {
                 continue;
@@ -1076,10 +1078,25 @@ mod results_tests {
             .begin_session("practice", "practice", "nm30", "none", "/r/4")
             .unwrap();
         st.add_hand(z, &json!({"connector": "practice"})).unwrap();
+        // a hand's own solver wins over its session's: the re-solve rows must not pool with blueprint-only ones
+        let c = st
+            .begin_session("session", "slumbot", "hu-blueprint", "none", "/r/5")
+            .unwrap();
+        let mut rs = hand(-2.0, ["5h", "6h"]);
+        rs["solver"] = json!("kestrel-river");
+        st.add_hand(c, &rs).unwrap();
         let all = st.results("", 1000, &hu).unwrap();
         let all = all.as_array().unwrap();
-        assert_eq!(all.len(), 2, "a group with no hand results (z) is left out");
-        let g = all.iter().find(|g| g["model"] == "hu-blueprint").unwrap();
+        assert_eq!(all.len(), 3, "a group with no hand results (z) is left out");
+        let r = all.iter().find(|g| g["solver"] == "kestrel-river").unwrap();
+        assert_eq!(
+            (r["model"].as_str(), r["hands"].as_i64()),
+            (Some("hu-blueprint"), Some(1))
+        );
+        let g = all
+            .iter()
+            .find(|g| g["model"] == "hu-blueprint" && g["solver"] == "none")
+            .unwrap();
         assert_eq!(g["sessions"], 2);
         assert_eq!(g["hands"], 4);
         assert_eq!(g["won_bb"], 3.0);
@@ -1102,7 +1119,9 @@ mod results_tests {
             1
         );
         let few = st.results("session", 2, &hu).unwrap();
-        assert_eq!(few[0]["series"], json!([[0, 0.0], [2, 0.5], [4, 3.0]]));
+        let few = few.as_array().unwrap();
+        let few = few.iter().find(|g| g["solver"] == "none").unwrap();
+        assert_eq!(few["series"], json!([[0, 0.0], [2, 0.5], [4, 3.0]]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -568,10 +568,11 @@ function leaderboard(m) {
     <div class="standings">${rows}</div></div>`;
 }
 
-// totals across every recorded session, from the database: per kind, connector and model
+// totals across every recorded session, from the database: per kind, connector, model and solver
 // the pick is a row's key, not its index: rows re-sort by recency on every reload
 let results = null, resKind = "", resPick = "";
-const resKey = r => `${r.kind}|${r.connector}|${r.model}`;
+const resKey = r => `${r.kind}|${r.connector}|${r.model}|${r.solver}`;
+const resName = r => `${r.model || "—"}${r.solver && r.solver !== "none" ? ` + ${r.solver}` : ""}`;
 async function loadResults() {
   const kind = resKind;  // a reply for a filter since changed is dropped
   let got;
@@ -601,16 +602,16 @@ function resultsView() {
   const g = results.find(r => resKey(r) === resPick) || results[0];
   const ci = v => v ? `<span style="color:var(--muted)">[${sign(v[0])}, ${sign(v[1])}]</span>` : "";
   const rows = results.map((r, i) => `<tr class="pick ${r === g ? "on" : ""}" data-i="${i}">
-      <td>${esc(r.model || "—")} <span style="color:var(--muted)">· ${esc(r.connector)}${r.kind === "practice" ? " (practice)" : ""}</span></td>
+      <td>${esc(resName(r))} <span style="color:var(--muted)">· ${esc(r.connector)}${r.kind === "practice" ? " (practice)" : ""}</span></td>
       <td class="mono">${r.sessions}</td><td class="mono">${r.hands.toLocaleString()}</td>
       <td class="mono ${r.won_bb >= 0 ? "win" : "loss"}">${sign(r.won_bb)}</td>
       <td class="mono">${r.bb100 == null ? "—" : sign(r.bb100)} ${ci(r.ci95)}</td>
       <td class="mono">${r.luck ? `${sign(r.luck.adjusted_bb100)} ${ci(r.luck.adjusted_ci95)}` : "—"}</td>
       <td class="mono" style="color:var(--muted)">${esc(String(r.last || "").slice(0, 10))}</td></tr>`).join("");
-  return `${head}<div class="panel" style="margin-bottom:18px"><h3>${esc(g.model || "—")} · ${esc(g.connector)} · cumulative big blinds</h3>${resChart(g)}</div>
+  return `${head}<div class="panel" style="margin-bottom:18px"><h3>${esc(resName(g))} · ${esc(g.connector)} · cumulative big blinds</h3>${resChart(g)}</div>
     <div class="panel"><h3>Every model and connector</h3><div class="reswrap"><table class="res">
       <tr><th>Model · connector</th><th>Sessions</th><th>Hands</th><th>Won (bb)</th><th>bb/100 [95%]</th><th>Luck-adjusted bb/100 [95%]</th><th>Last</th></tr>${rows}</table></div>
-    <div class="reach">The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose cards were shown) and is the one to judge a model by. A row is one model on one connector, counting hands with a result in big blinds (practice tournaments are scored by place, so they are left out); a session on the default heads-up model is stored under its pack (hu-blueprint-run10); the hu-blueprint row holds older sessions, from whichever pack was the default then.</div></div>`;
+    <div class="reach">The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose cards were shown) and is the one to judge a model by. A row is one model on one connector with one solver (a model played with the river re-solve, + kestrel-river, is its own row), counting hands with a result in big blinds (practice tournaments are scored by place, so they are left out); a session on the default heads-up model is stored under its pack (hu-blueprint-run10); the hu-blueprint row holds older sessions, from whichever pack was the default then.</div></div>`;
 }
 function bindResults() {
   document.querySelectorAll("#resKind button").forEach(b => b.onclick = () => { resKind = b.dataset.k; resPick = ""; results = null; render(); loadResults(); });

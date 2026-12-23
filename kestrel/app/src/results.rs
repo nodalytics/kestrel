@@ -19,7 +19,7 @@ const KINDS: [(&str, &str); 3] = [
 pub struct ResultsPage {
     kind: &'static str,
     groups: Vec<Value>,
-    /// the picked row's kind|connector|model, not its index: rows re-sort by recency on every reload
+    /// the picked row's kind|connector|model|solver, not its index: rows re-sort by recency on every reload
     pick: String,
     error: String,
     loaded: bool,
@@ -27,11 +27,22 @@ pub struct ResultsPage {
 
 fn key(g: &Value) -> String {
     format!(
-        "{}|{}|{}",
+        "{}|{}|{}|{}",
         string(g, "kind"),
         string(g, "connector"),
-        string(g, "model")
+        string(g, "model"),
+        string(g, "solver")
     )
+}
+
+/// the model, and the solver when it is not the blueprint alone: the river re-solve's hands are their own row
+fn name(g: &Value) -> String {
+    let s = string(g, "solver");
+    if s.is_empty() || s == "none" {
+        dash(string(g, "model"))
+    } else {
+        format!("{} + {s}", dash(string(g, "model")))
+    }
 }
 
 fn dash(s: String) -> String {
@@ -182,7 +193,7 @@ impl ResultsPage {
         let g = &self.groups[at];
         let title = format!(
             "{} · {} · cumulative big blinds",
-            dash(string(g, "model")),
+            name(g),
             string(g, "connector")
         );
         card_sized(ui, pal, &title, Vec2::new(w, 260.0), |ui| chart(ui, pal, g));
@@ -222,11 +233,7 @@ impl ResultsPage {
                         } else {
                             ""
                         };
-                        let name = format!(
-                            "{} · {}{practice}",
-                            dash(string(r, "model")),
-                            string(r, "connector")
-                        );
+                        let name = format!("{} · {}{practice}", name(r), string(r, "connector"));
                         let won = num(r, "won_bb", 0.0);
                         let last: String = string(r, "last").chars().take(10).collect();
                         row.col(|ui| {
@@ -266,7 +273,8 @@ impl ResultsPage {
                 pal,
                 "The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose \
                  cards were shown) and is the one to judge a model by. Practice tournaments are scored by \
-                 place, so they are left out. A session on the default heads-up model is stored under its pack \
+                 place, so they are left out. A model played with the river re-solve (+ kestrel-river) is its \
+                 own row. A session on the default heads-up model is stored under its pack \
                  (hu-blueprint-run10); the hu-blueprint row holds older sessions, from whichever pack was the \
                  default then.",
             ));
