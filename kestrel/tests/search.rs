@@ -8,7 +8,9 @@ use kestrel::core::buckets::{bucket_of, buckets_init, river_board, river_bucket}
 use kestrel::core::icm::{end_stacks, icm};
 use kestrel::core::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
 use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
-use kestrel::core::ninemax_spot::{ninemax_decide, NMAction, NMPlayer, NMSpot};
+use kestrel::core::ninemax_spot::{
+    concede_action, ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot,
+};
 use kestrel::core::random::{discrete, Mt64};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -520,4 +522,207 @@ fn a_known_hand_that_is_not_seated_is_refused() {
         "the spot was not refused: {:?}",
         adv.error
     );
+}
+
+/// the simple co-seat model: a hand strictly behind a pinned co-seat's commits no more chips —
+/// check if free, fold facing a bet; a hand ahead (or tied, or unpinned) is left to the menu.
+/// Preflop the comparison is the network's own preflop strength.
+fn part_concede(c: &mut Checks, data: &str) -> Result<(), String> {
+    println!("concede");
+    let net = Net::load(&format!("{data}/models/ninemax/nm25"))?;
+    let opt = |action: &str| NMOption {
+        action: action.into(),
+        to: 0.0,
+        add: 0.0,
+        prob: 1.0,
+        slot: 0,
+        label: action.into(),
+        q: f64::NAN,
+    };
+    // heads-up: A on the button (the big blind) checks, B (the hero) faces 25; the pinned co-seat
+    // is always A
+    let spot = |hole: [&str; 2], board: &[&str], peer: Option<[&str; 2]>| -> NMSpot {
+        let mut known = std::collections::BTreeMap::new();
+        if let Some(p) = peer {
+            known.insert("A".to_string(), [p[0].to_string(), p[1].to_string()]);
+        }
+        NMSpot {
+            players: vec![
+                NMPlayer {
+                    id: "A".into(),
+                    stack: 3000.0,
+                    bounty: 0.0,
+                },
+                NMPlayer {
+                    id: "B".into(),
+                    stack: 3000.0,
+                    bounty: 0.0,
+                },
+            ],
+            button: "A".into(),
+            me: "B".into(),
+            sb: 25.0,
+            bb: 50.0,
+            hole: [hole[0].to_string(), hole[1].to_string()],
+            board: board.iter().map(|s| s.to_string()).collect(),
+            actions: vec![NMAction {
+                player: "A".into(),
+                street: 0,
+                kind: "check".into(),
+                to: 0.0,
+                add: -1.0,
+                left: -1.0,
+            }],
+            known,
+            ..Default::default()
+        }
+    };
+    // postflop, behind (K high vs pocket aces): the free check is taken, a bet is folded to
+    let sp = spot(["8s", "Ks"], &["Tc", "Jd", "Qh"], Some(["Ac", "Ad"]));
+    c.check(
+        concede_action(&net, &sp, &[opt("check"), opt("call"), opt("raise")])
+            == Some("check".into()),
+        "behind postflop with a free check: it is taken",
+    );
+    c.check(
+        concede_action(&net, &sp, &[opt("fold"), opt("call")]) == Some("fold".into()),
+        "behind postflop facing a bet: it is folded",
+    );
+    // ahead (A K high vs 8 7 high): the menu decides
+    let sp = spot(["Ac", "Kc"], &["2d", "3h", "9s"], Some(["8c", "7d"]));
+    c.check(
+        concede_action(&net, &sp, &[opt("check"), opt("bet")]).is_none(),
+        "ahead postflop: no forced action",
+    );
+    // tied (both just the board, on the river): no forced action
+    let sp = spot(
+        ["2s", "3h"],
+        &["Ac", "Kd", "Qh", "Js", "Ts"],
+        Some(["4c", "5d"]),
+    );
+    c.check(
+        concede_action(&net, &sp, &[opt("check"), opt("bet")]).is_none(),
+        "tied on the board: no forced action",
+    );
+    // preflop, behind (32o vs AA, by the network's own strength): check, never put in chips
+    let sp = spot(["3d", "2h"], &[], Some(["Ac", "Ad"]));
+    c.check(
+        concede_action(&net, &sp, &[opt("check"), opt("call"), opt("raise")])
+            == Some("check".into()),
+        "preflop 32o behind AA: the free check is taken",
+    );
+    // preflop, ahead (AKs vs 32o): the menu decides
+    let sp = spot(["As", "Ks"], &[], Some(["3d", "2h"]));
+    c.check(
+        concede_action(&net, &sp, &[opt("bet"), opt("raise")]).is_none(),
+        "preflop ahead: no forced action",
+    );
+    // no pinned hand: nothing to concede to
+    let sp = spot(["8s", "Ks"], &["Tc", "Jd", "Qh"], None);
+    c.check(
+        concede_action(&net, &sp, &[opt("check"), opt("call")]).is_none(),
+        "no pinned hand: no forced action",
+    );
+    // neither check nor fold is legal: the menu decides
+    let sp = spot(["8s", "Ks"], &["Tc", "Jd", "Qh"], Some(["Ac", "Ad"]));
+    c.check(
+        concede_action(&net, &sp, &[opt("call")]).is_none(),
+        "neither check nor fold legal: the menu decides",
+    );
+    Ok(())
+}
+
+#[test]
+fn search_concede() {
+    let data = setup();
+    let mut c = Checks::new();
+    part_concede(&mut c, &data).expect("concede");
+    c.finish();
+}
+
+/// what session.rs does with a pinned hand by default (unless --collude concede is set): the
+/// decision goes through the search, which deals the pinned hand to its seat in every deal — the
+/// pinned seat is not read (ess is the full samples), and the per-action values move with the
+/// pinned cards
+fn part_pinned_routes_to_search(c: &mut Checks, data: &str) -> Result<(), String> {
+    println!("pinned routes to search");
+    let net = Net::load(&format!("{data}/models/ninemax/nm25"))?;
+    // heads-up: A on the button (the big blind) checks, B (the hero) faces 25; A is the only
+    // opponent, so pinning A pins every unknown card at the table
+    let spot = |peer: [&str; 2]| NMSpot {
+        players: vec![
+            NMPlayer {
+                id: "A".into(),
+                stack: 3000.0,
+                bounty: 0.0,
+            },
+            NMPlayer {
+                id: "B".into(),
+                stack: 3000.0,
+                bounty: 0.0,
+            },
+        ],
+        button: "A".into(),
+        me: "B".into(),
+        sb: 25.0,
+        bb: 50.0,
+        hole: ["8s".into(), "Ks".into()],
+        actions: vec![NMAction {
+            player: "A".into(),
+            street: 0,
+            kind: "check".into(),
+            to: 0.0,
+            add: -1.0,
+            left: -1.0,
+        }],
+        known: {
+            let mut m = std::collections::BTreeMap::new();
+            m.insert("A".to_string(), [peer[0].to_string(), peer[1].to_string()]);
+            m
+        },
+        ..Default::default()
+    };
+    let cfg = SearchConfig {
+        samples: 256,
+        min_ess: 0.0,
+        ..Default::default()
+    };
+    for (peer, why) in [(["Ah", "Ad"] as [&str; 2], "AA"), (["7s", "2h"], "72o")] {
+        let adv = ninemax_decide(&net, &spot(peer), Some(&cfg))?;
+        c.check(
+            adv.error.is_empty(),
+            &format!("pinned {why}: the spot decided, not refused: {}", adv.error),
+        );
+        c.check(
+            adv.searched,
+            &format!("pinned {why}: the decision was searched"),
+        );
+        c.check(
+            adv.ess == 256.0,
+            &format!(
+                "pinned {why}: the pinned seat is not read (ess {}/256)",
+                adv.ess
+            ),
+        );
+    }
+    let aa = ninemax_decide(&net, &spot(["Ah", "Ad"]), Some(&cfg))?;
+    let low = ninemax_decide(&net, &spot(["7s", "2h"]), Some(&cfg))?;
+    let moved = aa
+        .options
+        .iter()
+        .zip(low.options.iter())
+        .any(|(x, y)| x.q.is_finite() && y.q.is_finite() && (x.q - y.q).abs() > 1e-3);
+    c.check(
+        moved,
+        "pinning AA vs 72o moves the searched per-action values",
+    );
+    Ok(())
+}
+
+#[test]
+fn pinned_routes_to_search() {
+    let data = setup();
+    let mut c = Checks::new();
+    part_pinned_routes_to_search(&mut c, &data).expect("pinned routes to search");
+    c.finish();
 }

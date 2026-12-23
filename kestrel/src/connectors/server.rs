@@ -57,6 +57,8 @@ pub struct ServeOptions {
     pub resolve_floor: bool,
     /// 9-max search: deals of the unknown cards a decision
     pub search_samples: i32,
+    /// the co-seat collusion model a session starts with (none or concede; docs/gossip.md)
+    pub collude: String,
     pub ts_bin: String,
     pub ts_resources: String,
     pub ts_threads: i32,
@@ -104,6 +106,7 @@ impl Default for ServeOptions {
             resolve_iters: 500,
             resolve_floor: true,
             search_samples: 1024,
+            collude: "none".into(),
             ts_bin: String::new(),
             ts_resources: String::new(),
             ts_threads: 8,
@@ -1708,6 +1711,7 @@ fn table_thread(
         plan.search_robust = t.solver == "search-robust";
         plan.search_exploit = t.solver == "search-exploit";
     }
+    plan.collude_concede = c.o.collude == "concede";
     plan.observe = t.observe;
     if plan.observe {
         lock(&t.st).scorer = Some(PaperTrade::new());

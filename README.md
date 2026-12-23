@@ -8,8 +8,6 @@ platforms that offer a bot API, through connectors described in a file, and come
 For now Kestrel plays no-limit Texas hold'em (NLHE) only: a connector for any other game (Omaha, limit, short deck) is
 refused when it loads, and supporting one would take new models, not a new connector file.
 
-Kestrel's advice is for study and its own bot tables, not for real-money sites or real-time assistance there.
-
 ## Start it
 
 Double-click `kestreld` (`kestreld.exe` on Windows) in the release's `bin/` folder, or run it with no arguments: it

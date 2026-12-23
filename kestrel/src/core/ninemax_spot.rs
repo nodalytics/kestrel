@@ -21,6 +21,7 @@ use super::play_rules::{
 };
 use super::practice::{bb_str, position_names};
 use super::table::{Menu, Table, BB};
+use crate::cards::eval::evaluate;
 
 #[derive(Clone, Debug, Default)]
 pub struct NMPlayer {
@@ -107,6 +108,8 @@ pub struct NMAdvice {
     pub mined_rules: usize,
     pub shove_read: bool,
     pub searched: bool,
+    /// the concede model forced this move (the hand is behind a pinned co-seat's)
+    pub conceded: bool,
     /// how re-solving changed the decision vs the blueprint policy (Some only on re-solved spots)
     pub resolve_delta: Option<ResolveDelta>,
     pub samples: i32,
@@ -288,6 +291,9 @@ impl NMAdvice {
         }
         if self.shove_read {
             j["shove_read"] = json!(true);
+        }
+        if self.conceded {
+            j["conceded"] = json!(true);
         }
         if self.mined_rules > 0 {
             j["mined_rules"] = json!(self.mined_rules);
@@ -811,6 +817,61 @@ pub fn ninemax_decide(
         });
     }
     Ok(adv)
+}
+
+/// the simple co-seat collusion model: our hand is strictly behind a pinned co-seat's on the cards
+/// dealt so far, so we commit no more chips to this pot — check if it is free, fold otherwise.
+/// Postflop that is the exact seven-card rank (made hands only: a draw does not save the
+/// comparison, so a hand behind now concedes even with an outside draw). Preflop there is no
+/// board to compare; "behind" is then the network's own preflop strength, both hands through
+/// the same bucket. Returns the action to force, from `options`, or None when we are not behind
+/// any pinned peer — or when neither check nor fold is legal, and the menu decides.
+pub fn concede_action(net: &Net, sp: &NMSpot, options: &[NMOption]) -> Option<String> {
+    let hole: [i32; 2] = match (card_from(&sp.hole[0]), card_from(&sp.hole[1])) {
+        (Ok(a), Ok(b)) => [a, b],
+        _ => return None,
+    };
+    let behind = if sp.board.is_empty() {
+        let info = net.info();
+        let ours = strength(info, 0, bucket_of(&hole));
+        sp.known.values().any(|peer| {
+            let (Ok(a), Ok(b)) = (card_from(&peer[0]), card_from(&peer[1])) else {
+                return false;
+            };
+            strength(info, 0, bucket_of(&[a, b])) > ours
+        })
+    } else {
+        let board: Vec<u8> = match sp
+            .board
+            .iter()
+            .map(|c| card_from(c))
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(b) => b.iter().map(|&c| c as u8).collect(),
+            Err(_) => return None,
+        };
+        let mut ours = vec![hole[0] as u8, hole[1] as u8];
+        ours.extend_from_slice(&board);
+        let our_rank = evaluate(&ours);
+        sp.known.values().any(|peer| {
+            let (Ok(a), Ok(b)) = (card_from(&peer[0]), card_from(&peer[1])) else {
+                return false;
+            };
+            let mut theirs = vec![a as u8, b as u8];
+            theirs.extend_from_slice(&board);
+            our_rank > evaluate(&theirs)
+        })
+    };
+    if !behind {
+        return None;
+    }
+    if options.iter().any(|o| o.action == "check") {
+        Some("check".into())
+    } else if options.iter().any(|o| o.action == "fold") {
+        Some("fold".into())
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
