@@ -35,6 +35,9 @@ pub struct DirectorCfg<'a> {
     pub breaker: Breaker,
     pub edges: EdgeBook<'a>,
     pub risk: GrindRiskPolicy,
+    /// edge-prior pseudo-count passed to `GameLedger::prior_edge` (how fast realized
+    /// results override the 0-centred prior); `prior::PRIOR_N` unless `KESTREL_PRIOR_N`.
+    pub prior_n: f64,
 }
 
 /// What one cycle decided.
@@ -138,7 +141,7 @@ fn pick_entry<'c>(
             Some(m) => m,
             None => continue,
         };
-        let prior = ledger.prior_edge(c.format);
+        let prior = ledger.prior_edge(c.format, cfg.prior_n);
         let eval = model.evaluate(c, prior);
         // gate each candidate with ITS format's bankroll policy (a tighter cap
         // for a high-variance format), falling back to the default policy.
@@ -285,6 +288,7 @@ mod tests {
     use crate::connectors::store::Store;
     use crate::core::game_select::candidate::Format;
     use crate::core::game_select::edge::{EdgeBook, SpinEv, TournamentEv};
+    use crate::core::game_select::prior::PRIOR_N;
     use serde_json::{json, Value};
 
     /// a fake lobby transport: `list` returns canned rows; `scroll` is a no-op;
@@ -349,6 +353,7 @@ mod tests {
             },
             edges: EdgeBook::new().with(Format::Spin, edge),
             risk: GrindRiskPolicy::default(),
+            prior_n: PRIOR_N,
         }
     }
 
@@ -461,6 +466,7 @@ mod tests {
             },
             edges: EdgeBook::new().with(Format::Spin, &edge),
             risk: GrindRiskPolicy::default(),
+            prior_n: PRIOR_N,
         };
         let out = run_dry(
             &mut t,
@@ -583,7 +589,7 @@ mod tests {
         let clock = || 0u64;
         let out = run_live(&mut t, &cfg(&edge, 2), &ledger, play, read, &clock).unwrap();
         assert_eq!(out.len(), 2);
-        assert!(ledger.prior_edge(Format::Spin) > 0.0); // a win moved the prior up
+        assert!(ledger.prior_edge(Format::Spin, PRIOR_N) > 0.0); // a win moved the prior up
         let edges = st.game_result_edges("spin").unwrap();
         assert_eq!(edges.len(), 2);
         assert!((edges[0] - edges[1]).abs() < 1e-9, "edges={edges:?}");
@@ -853,6 +859,7 @@ mod tests {
             },
             edges,
             risk: GrindRiskPolicy::default(),
+            prior_n: PRIOR_N,
         };
         let clock = || 0u64;
         let out = run_dry(
@@ -912,6 +919,7 @@ mod tests {
             },
             edges,
             risk: GrindRiskPolicy::default(),
+            prior_n: PRIOR_N,
         };
         let clock = || 0u64;
         let out = run_dry(

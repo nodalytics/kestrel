@@ -348,7 +348,8 @@ pub fn remove_connector(name: &str, dir: &str) -> bool {
     gone
 }
 
-/// a route's template with ${name} filled from vars and ${env:KESTREL_*} from the environment; "${num:name}" alone is
+/// a route or transport template with ${name} filled from vars and ${env:KESTREL_*} from the environment (the desktop
+/// vnc transport renders its host/port/password/insecure through this); "${num:name}" alone is
 /// sent as a number; in an object, a key whose value is a lone placeholder with no value is left out
 pub fn render(t: &Value, vars: &Vars) -> Result<Value, String> {
     match t {

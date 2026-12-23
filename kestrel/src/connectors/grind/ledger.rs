@@ -48,13 +48,16 @@ impl GameLedger<'_> {
             .add_game_result(format.tag(), name, buyin, net, edge, ts)
     }
 
-    /// the learned edge prior for a format (0.0 when no results yet).
-    pub fn prior_edge(&self, format: Format) -> f64 {
+    /// the learned edge prior for a format (0.0 when no results yet). `prior_n`
+    /// is the shrink-to-prior pseudo-count — how fast realized results override the
+    /// 0-centred prior; `prior::PRIOR_N` by default, or a `KESTREL_PRIOR_N` override
+    /// threaded in via `DirectorCfg::prior_n`.
+    pub fn prior_edge(&self, format: Format, prior_n: f64) -> f64 {
         let results = self
             .store
             .game_result_edges(format.tag())
             .unwrap_or_default();
-        prior::prior_edge(&results)
+        prior::posterior_edge(0.0, prior_n, &results)
     }
 }
 
@@ -70,7 +73,7 @@ mod tests {
         let l = GameLedger { store: &st };
         l.record_intent(Format::Spin, "spin-5", 5.0, 0.01, 1)
             .unwrap();
-        assert_eq!(l.prior_edge(Format::Spin), 0.0); // intents don't move the prior; results would
+        assert_eq!(l.prior_edge(Format::Spin, prior::PRIOR_N), 0.0); // intents don't move the prior; results would
     }
 
     #[test]
@@ -82,7 +85,7 @@ mod tests {
         // a win: net = +5 on a 5.0 buy-in, base_ev = -0.05 ⇒ edge = 1.0 - (-0.05) = 1.05
         l.record_result(Format::Spin, "spin-5", 5.0, 5.0, -0.05, 1)
             .unwrap();
-        let after_win = l.prior_edge(Format::Spin);
+        let after_win = l.prior_edge(Format::Spin, prior::PRIOR_N);
         assert!(
             (after_win - prior::posterior_edge(0.0, 20.0, &[1.05])).abs() < 1e-9,
             "after_win={after_win}"
@@ -90,7 +93,7 @@ mod tests {
         // a loss: edge = -1.0 + 0.05 = -0.95 ⇒ prior drops below the win-only value
         l.record_result(Format::Spin, "spin-5", 5.0, -5.0, -0.05, 2)
             .unwrap();
-        assert!(l.prior_edge(Format::Spin) < after_win);
+        assert!(l.prior_edge(Format::Spin, prior::PRIOR_N) < after_win);
     }
 
     #[test]
@@ -105,6 +108,29 @@ mod tests {
             .record_result(Format::Spin, "free", 0.0, 1.0, -0.05, 1)
             .is_err());
         assert!(st.game_result_edges("spin").unwrap().is_empty());
-        assert_eq!(l.prior_edge(Format::Spin), 0.0); // prior untouched
+        assert_eq!(l.prior_edge(Format::Spin, prior::PRIOR_N), 0.0); // prior untouched
+    }
+
+    #[test]
+    fn prior_edge_respects_prior_n() {
+        let dir = std::env::temp_dir().join(format!("kgl-priorn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        let l = GameLedger { store: &st };
+        // a weaker prior (smaller pseudo-count) lets the single result pull the
+        // posterior further from the 0-centred prior toward the realized edge.
+        l.record_result(Format::Spin, "spin-5", 5.0, 5.0, -0.05, 1)
+            .unwrap(); // edge = +1.05
+        let weak = l.prior_edge(Format::Spin, 1.0);
+        let strong = l.prior_edge(Format::Spin, 20.0);
+        assert!(
+            (weak - prior::posterior_edge(0.0, 1.0, &[1.05])).abs() < 1e-9,
+            "weak={weak}"
+        );
+        assert!(
+            (strong - prior::posterior_edge(0.0, 20.0, &[1.05])).abs() < 1e-9,
+            "strong={strong}"
+        );
+        assert!(weak > strong);
     }
 }
