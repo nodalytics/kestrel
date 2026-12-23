@@ -82,6 +82,11 @@ transport:
     upright_white_digits_dir: connectors/acr-desktop/templates/bet_digits
     upright_threshold: 0.85
     upright_margin: 0.08
+    # The bet set is INCOMPLETE on purpose (2/4/7/9 unharvested); upright_threshold 0.85 > the ~0.77
+    # missing-digit impostor makes an absent digit SAFE-REJECT (reads null), so opt out of the
+    # mandatory complete-0-9 load check (see DigitConfig::allow_incomplete). Remove once the set is
+    # completed.
+    upright_allow_incomplete: true
     italic_white_min: 240
     italic_spread_max: 45
     # Acceptance tuned for the MISSING-DIGIT (6/7/9) safe-reject, which is the money-safety crux here.
@@ -93,6 +98,10 @@ transport:
     # floor; 0.85 rejects it. A margin of 0.08 still rejects a genuinely confusable pair.
     italic_threshold: 0.85
     italic_margin: 0.08
+    # The pot set is INCOMPLETE on purpose (6/7/9 unharvested); italic_threshold 0.85 (see above) makes
+    # an absent digit SAFE-REJECT, so opt out of the complete-0-9 load check (see DigitConfig). Remove
+    # once the set is completed.
+    italic_allow_incomplete: true
     slots:
       # per-seat stacks (hero = seat 1). CALIBRATED against the maximized 1280x800 spin captures
       # (zero-wrong read gate): hero bottom, seat 2 top-left, seat 3 top-right.

@@ -73,6 +73,7 @@ fn main() {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(base.margin),
+        ..base
     };
     println!(
         "acceptance: threshold={} margin={}",
