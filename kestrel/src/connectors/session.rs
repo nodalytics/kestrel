@@ -59,6 +59,8 @@ pub struct SessionPlan<'a> {
     pub observe: bool,
     /// the fleet to share in-play hands with (none: no in-play sharing)
     pub gossip: Option<Arc<Gossip>>,
+    /// the name the database stores the session under (empty: the model's); hu-blueprint resolves to its pack
+    pub label: String,
 }
 
 impl Default for SessionPlan<'_> {
@@ -79,6 +81,7 @@ impl Default for SessionPlan<'_> {
             search_exploit: false,
             observe: false,
             gossip: None,
+            label: String::new(),
         }
     }
 }
@@ -146,7 +149,11 @@ impl DbLog {
             warned: false,
         };
         let (model, solver, out) = (
-            model_name(&plan.model),
+            if plan.label.is_empty() {
+                model_name(&plan.model)
+            } else {
+                plan.label.clone()
+            },
             plan.solver.clone(),
             plan.out_dir.clone(),
         );

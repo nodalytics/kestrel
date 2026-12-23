@@ -16,7 +16,7 @@ use kestrel::connectors::connector::{
 };
 use kestrel::connectors::json_util::dump_indent1;
 use kestrel::connectors::opponents::OpponentBook;
-use kestrel::connectors::server::{hu_packs, serve, ServeOptions};
+use kestrel::connectors::server::{hu_packs, pack_label, serve, ServeOptions};
 use kestrel::connectors::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use kestrel::connectors::store::Store;
 use kestrel::core::buckets::buckets_init;
@@ -1222,6 +1222,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
         else {
             return Err(format!("model {} cannot play this connector", plan.model));
         };
+        plan.label = pack_label(&plan.model, &pack).unwrap_or_default();
         if plan.solver == "texassolver" {
             ts.usable()?;
         }

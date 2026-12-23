@@ -30,7 +30,7 @@ use crate::core::headsup::{card_str, HUAction, HUAnswer, HUBlueprint, HUSpot};
 use crate::core::hu_hand::{play_hand, STACK as HU_STACK};
 use crate::core::icm::{icm, icm_mw};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
-use crate::core::models::{default_models_dir, list_models, verify_model};
+use crate::core::models::{default_models_dir, list_models, sha256_file, verify_model};
 use crate::core::net::Net;
 use crate::core::ninemax_search::SearchConfig;
 use crate::core::ninemax_spot::{ninemax_decide, NMSpot};
@@ -266,6 +266,34 @@ pub fn hu_packs(pack: &str) -> Vec<(String, PathBuf, bool)> {
         out.push((format!("hu-blueprint-{name}"), d, same));
     }
     out
+}
+
+// the released packs by their strategy file's SHA-256 (its first 16 digits)
+const KNOWN_PACKS: [(&str, &str); 2] =
+    [("f1d52b3600639514", "run10"), ("6c4b247a52ad33f4", "run2")];
+
+/// The name a session is stored under when it plays the default pack's alias: hu-blueprint-<pack> (run10, run2, else
+/// 12 digits of its hash), so results never pool two packs under one name. None for any other model, or no pack.
+pub fn pack_label(model: &str, pack: &str) -> Option<String> {
+    // keyed by the file's size and time, so a pack swapped under a running server is hashed again
+    static SEEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+    if model != "hu-blueprint" {
+        return None;
+    }
+    let f = Path::new(pack).join("avg.u8");
+    let m = std::fs::metadata(&f).ok()?;
+    let key = format!("{}|{}|{:?}", f.display(), m.len(), m.modified().ok());
+    if let Some(n) = lock(&SEEN).get(&key) {
+        return Some(n.clone());
+    }
+    let sum = sha256_file(&f).ok()?;
+    let id = KNOWN_PACKS
+        .iter()
+        .find(|k| sum.starts_with(k.0))
+        .map_or_else(|| sum[..12].to_string(), |k| k.1.to_string());
+    let name = format!("hu-blueprint-{id}");
+    lock(&SEEN).insert(key, name.clone());
+    Some(name)
 }
 
 fn same_abstraction(a: &Path, b: &Path) -> bool {
@@ -1668,6 +1696,7 @@ fn table_thread(
         out_dir: format!("{}/{}-{}", c.o.out, t.id, t.spec.name),
         seed: (t.id as u64).wrapping_mul(7919),
         gossip: c.gossip.clone(),
+        label: pack_label(&t.model, &c.o.pack).unwrap_or_default(),
         ..Default::default()
     };
     if ["search", "search-robust", "search-exploit"].contains(&t.solver.as_str()) {
@@ -2396,7 +2425,12 @@ fn hu_practice_thread(
         .ok();
     let db = c.db.clone();
     let sid = db.as_ref().map_or(0, |db| {
-        db.begin_session("practice", "practice", model, "none", logdir)
+        // each seat's pack by name, as a session records it
+        let stored: Vec<String> = model
+            .split(" vs ")
+            .map(|n| pack_label(n, &c.o.pack).unwrap_or_else(|| n.to_string()))
+            .collect();
+        db.begin_session("practice", "practice", &stored.join(" vs "), "none", logdir)
             .unwrap_or(0)
     });
     let mut rng = Mt64::new((t.id as u64).wrapping_mul(7919) ^ 0x5EED ^ seed_salt());
@@ -3392,6 +3426,26 @@ mod tests {
                 ("hu-blueprint-run2".to_string(), true)
             ]
         );
+    }
+    /// a session on the default pack is stored under the pack it is, and a changed pack gets a new name
+    #[test]
+    fn the_default_pack_is_stored_under_its_own_name() {
+        let d = std::env::temp_dir().join(format!("kestrel-label-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let pack = d.to_string_lossy().into_owned();
+        assert_eq!(super::pack_label("hu-blueprint", &pack), None); // no strategy file
+        std::fs::write(d.join("avg.u8"), b"abc").unwrap();
+        // the SHA-256 of "abc"
+        assert_eq!(
+            super::pack_label("hu-blueprint", &pack).as_deref(),
+            Some("hu-blueprint-ba7816bf8f01")
+        );
+        assert_eq!(super::pack_label("hu-blueprint-run2", &pack), None);
+        assert_eq!(super::pack_label("nm51", &pack), None);
+        std::fs::write(d.join("avg.u8"), b"abcd").unwrap();
+        let again = super::pack_label("hu-blueprint", &pack);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(again.as_deref(), Some("hu-blueprint-88d4266fd4e6"));
     }
     /// the "On your network" links: IPv4 only, never loopback or link-local, and on a CI runner (which has a network,
     /// on Linux, macOS and Windows alike) at least one

@@ -266,7 +266,9 @@ impl ResultsPage {
                 pal,
                 "The luck-adjusted rate takes the luck of the cards out (on heads-up connectors, over every hand whose \
                  cards were shown) and is the one to judge a model by. Practice tournaments are scored by \
-                 place, so they are left out.",
+                 place, so they are left out. A session on the default heads-up model is stored under its pack \
+                 (hu-blueprint-run10); the hu-blueprint row holds older sessions, from whichever pack was the \
+                 default then.",
             ));
         });
         if let Some(i) = pick {
