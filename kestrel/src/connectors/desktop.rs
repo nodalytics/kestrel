@@ -1024,11 +1024,11 @@ impl DesktopTransport {
         // Inconclusive (felt reads incomplete), Failed (contradicted the felt) or NoHand frame, and
         // never merely because the emitted hand id is non-null. Refuse BEFORE planning any GUI action.
         //
-        // NOT covered here (documented live-loop prerequisite — see the PR body): binding the action
-        // to the hand id + action count the DECISION was made on, so a hand that ADVANCED between
-        // the decision and the click is refused. That TOCTOU binding needs the SESSION to pass the
-        // decided values through the act route; the session side is not built in this read-only
-        // milestone, so the act path is NOT "live-ready" until it lands.
+        // TOCTOU binding: also refuse when the fresh frame is no longer the hand id + action count
+        // the DECISION was computed on (a new hand dealt, or another seat acted in the gap). The
+        // session stamps the decided markers into `vars` at the decision point; here they are
+        // compared against the tracker after the fresh re-read. Inert when the session supplies no
+        // markers (older/other codecs); fails closed when they are present but the hand is unknown.
         if let Some(tracker) = self.tracker.as_ref() {
             let outcome = tracker.last_outcome();
             if !act_outcome_ok(outcome) {
@@ -1036,6 +1036,14 @@ impl DesktopTransport {
                     "refusing to act: this frame is not a positively reconciled hand in play ({outcome:?})"
                 ));
             }
+            act_binding_check(
+                vars.get("decided_hand").map(String::as_str),
+                vars.get("decided_actions").map(String::as_str),
+                vars.get("decided_board").map(String::as_str),
+                tracker.hand_id().as_deref(),
+                tracker.actions().len(),
+                arr_len(&before, "board"),
+            )?;
         }
         can_act_now(&before)?;
 
@@ -2206,6 +2214,45 @@ fn act_outcome_ok(o: FrameOutcome) -> bool {
     matches!(o, FrameOutcome::Reconciled | FrameOutcome::NewHand)
 }
 
+/// Money-safety (TOCTOU): bind the executed action to the hand the DECISION was computed on. The act
+/// path re-reads a FRESH frame before clicking; this refuses the click when that frame is no longer
+/// the same hand id + action count the session decided against (a new hand dealt, or another seat
+/// acted in the gap). `decided_*` are stamped into `vars` by the session at the decision point;
+/// `cur_*` come from the tracker after the fresh re-read. When the session supplies no decided
+/// markers (older/other codecs), the check is inert (back-compat). Fails closed: decided markers
+/// present but the current hand id is unknown ⇒ refuse.
+fn act_binding_check(
+    decided_hand: Option<&str>,
+    decided_actions: Option<&str>,
+    decided_board: Option<&str>,
+    cur_hand: Option<&str>,
+    cur_actions: usize,
+    cur_board: usize,
+) -> Result<(), String> {
+    // Not bound (the session supplied no decided markers — older/other codecs) ⇒ inert.
+    let (dh, da, db) = match (decided_hand, decided_actions, decided_board) {
+        (Some(h), Some(a), Some(b)) => (h, a, b),
+        _ => return Ok(()),
+    };
+    // A decided marker that cannot be parsed is itself a fault ⇒ refuse (fail closed).
+    let da: usize = da
+        .parse()
+        .map_err(|_| format!("refusing to act: unparsable decided action count {da:?}"))?;
+    let db: usize = db
+        .parse()
+        .map_err(|_| format!("refusing to act: unparsable decided board length {db:?}"))?;
+    // Bind the hand id, the action count AND the street (board length): a street that advanced with
+    // a coincidentally-equal action count (the tracker missed the street-closing action) is still
+    // refused.
+    match cur_hand {
+        Some(ch) if ch == dh && cur_actions == da && cur_board == db => Ok(()),
+        _ => Err(format!(
+            "refusing to act: hand state advanced since the decision (decided {dh}/{da}a/{db}b, now {}/{cur_actions}a/{cur_board}b)",
+            cur_hand.unwrap_or("none")
+        )),
+    }
+}
+
 /// format a raise-TO size for typing, money-safely. `current_bet` = chips the hero already has in
 /// front this street; `stack_behind` = the live stack still behind. A raise-TO is a street TOTAL,
 /// capped at the all-in ceiling (`current_bet + stack_behind`) and clamped DOWN to it (never up).
@@ -3371,6 +3418,58 @@ mod operate_tests {
         assert!(!act_outcome_ok(FrameOutcome::Inconclusive));
         assert!(!act_outcome_ok(FrameOutcome::Failed));
         assert!(!act_outcome_ok(FrameOutcome::NoHand));
+    }
+
+    // ---- TOCTOU act-binding (bind the click to the decided hand/action count) ----
+
+    // args: decided_hand, decided_actions, decided_board(len) | cur_hand, cur_actions, cur_board(len)
+    #[test]
+    fn act_binding_refuses_when_the_hand_advanced() {
+        // decided on hand 5 at 3 actions preflop; the fresh frame is a NEW hand ⇒ refuse (no click).
+        assert!(act_binding_check(Some("5"), Some("3"), Some("0"), Some("6"), 3, 0).is_err());
+    }
+
+    #[test]
+    fn act_binding_refuses_when_an_action_intervened() {
+        // same hand/street, but another seat acted in the gap (count 3 → 4) ⇒ refuse.
+        assert!(act_binding_check(Some("5"), Some("3"), Some("0"), Some("5"), 4, 0).is_err());
+    }
+
+    #[test]
+    fn act_binding_refuses_when_the_street_advanced() {
+        // the reviewer's TOCTOU: decided preflop (board 0) at 3 actions; the fresh frame is the
+        // FLOP (board 3) with the SAME hand id AND the SAME action count (a missed street-closing
+        // action) ⇒ the action-count check alone would pass, so the board/street binding must
+        // refuse.
+        assert!(act_binding_check(Some("5"), Some("3"), Some("0"), Some("5"), 3, 3).is_err());
+    }
+
+    #[test]
+    fn act_binding_allows_the_exact_decided_spot() {
+        assert!(act_binding_check(Some("5"), Some("3"), Some("0"), Some("5"), 3, 0).is_ok());
+    }
+
+    #[test]
+    fn act_binding_fails_closed_without_a_clean_start_hand() {
+        // decided markers present but the fresh frame has no reconciled hand id ⇒ refuse.
+        assert!(act_binding_check(Some("5"), Some("3"), Some("0"), None, 0, 0).is_err());
+    }
+
+    #[test]
+    fn act_binding_fails_closed_on_an_unparsable_decided_count() {
+        assert!(act_binding_check(Some("5"), Some("x"), Some("0"), Some("5"), 3, 0).is_err());
+    }
+
+    #[test]
+    fn act_binding_fails_closed_on_an_unparsable_decided_board() {
+        assert!(act_binding_check(Some("5"), Some("3"), Some("x"), Some("5"), 3, 0).is_err());
+    }
+
+    #[test]
+    fn act_binding_is_inert_without_decided_markers() {
+        // older/other codecs don't stamp the markers ⇒ the gate must not change behaviour.
+        assert!(act_binding_check(None, None, None, Some("5"), 3, 0).is_ok());
+        assert!(act_binding_check(None, None, None, None, 0, 0).is_ok());
     }
 
     // ---- M2 action-log synthesis wiring (state op) ----
