@@ -1636,6 +1636,7 @@ pub fn run_ninemax_session(
         // advanced past this before the click lands (see DesktopTransport::do_act).
         let decided_hand = hand.clone();
         let decided_actions = sp.actions.len();
+        let decided_board = sp.board.len();
         let mut sc = SearchConfig {
             samples: plan.search_samples,
             robust: plan.search_robust,
@@ -1766,6 +1767,7 @@ pub fn run_ninemax_session(
             vars.insert("action".into(), amap_word(&o.action));
             vars.insert("decided_hand".into(), decided_hand.clone());
             vars.insert("decided_actions".into(), decided_actions.to_string());
+            vars.insert("decided_board".into(), decided_board.to_string());
             let mut amt = (if send_add { o.add } else { o.to }) * ascale / unit;
             amt = (if o.action == "allin" {
                 (amt + 1e-6).floor()
