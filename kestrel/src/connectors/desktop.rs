@@ -1268,6 +1268,11 @@ impl StateReader {
                 if let Some(v) = nums.get("italic_margin").and_then(Value::as_f64) {
                     icfg.margin = v;
                 }
+                // opt out of the complete-0-9 requirement: the spin pot set is incomplete on purpose
+                // and made safe by the raised italic_threshold (see DigitConfig::allow_incomplete).
+                if let Some(v) = nums.get("italic_allow_incomplete").and_then(Value::as_bool) {
+                    icfg.allow_incomplete = v;
+                }
                 italic_number_reader = Some(
                     DigitReader::load(std::path::Path::new(idir), icfg)
                         .map_err(|e| format!("{name}: {e}"))?,
@@ -1283,6 +1288,14 @@ impl StateReader {
                 }
                 if let Some(v) = nums.get("upright_margin").and_then(Value::as_f64) {
                     ucfg.margin = v;
+                }
+                // opt out of the complete-0-9 requirement: the spin bet set is incomplete on purpose
+                // and made safe by the raised upright_threshold (see DigitConfig::allow_incomplete).
+                if let Some(v) = nums
+                    .get("upright_allow_incomplete")
+                    .and_then(Value::as_bool)
+                {
+                    ucfg.allow_incomplete = v;
                 }
                 upright_number_reader = Some(
                     DigitReader::load(std::path::Path::new(udir), ucfg)
@@ -2389,6 +2402,45 @@ fn verify_advanced(
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+
+    #[test]
+    fn from_transport_honors_the_per_reader_incomplete_opt_in() {
+        // Wiring regression (PR #110): the optional italic/upright readers must pass the connector's
+        // `*_allow_incomplete` flag through to DigitReader::load. The ACR spin pot dir is incomplete,
+        // so from_transport must FAIL to build the italic reader without the opt-in and SUCCEED with
+        // it — proving the YAML flag reaches icfg.allow_incomplete (the live spin connectors depend
+        // on this, and nothing else in the suite loads a reader through from_transport).
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate dir has a parent (the repo root)");
+        let digits = root.join("connectors/acr-desktop/templates/digits");
+        let pot = root.join("connectors/acr-desktop/templates/pot_digits");
+        if !digits.is_dir() || !pot.is_dir() {
+            return; // templates not present in this build tree — don't false-fail
+        }
+        let make = |opt_in: bool| {
+            let m = json!({
+                "numbers": {
+                    "digits_dir": digits.to_str().unwrap(),
+                    "italic_digits_dir": pot.to_str().unwrap(),
+                    "italic_threshold": 0.85,
+                    "italic_allow_incomplete": opt_in,
+                }
+            });
+            StateReader::from_transport(m.as_object().unwrap(), "spin-test")
+        };
+        let without = make(false);
+        assert!(
+            without.is_err(),
+            "the incomplete pot reader must be refused without the opt-in"
+        );
+        let with = make(true);
+        assert!(
+            with.is_ok(),
+            "the opt-in must let the incomplete pot reader build: {:?}",
+            with.err()
+        );
+    }
 
     #[test]
     fn shape_players_maps_seats_and_nulls() {

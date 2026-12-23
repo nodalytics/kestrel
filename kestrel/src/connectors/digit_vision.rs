@@ -39,6 +39,13 @@ pub struct DigitConfig {
     pub threshold: f64,
     /// best-minus-runner-up required; a mild tie-breaker only (see the money-safety note).
     pub margin: f64,
+    /// Opt out of the mandatory complete-`0-9` check in [`DigitReader::load`]. Set this ONLY for a
+    /// reader whose connector has RAISED `threshold` above the measured nearest-impostor score for
+    /// an absent digit, so a missing glyph SAFE-REJECTS (reads `None`) instead of matching a nearest
+    /// neighbour — the ACR spin pot/bet readers do exactly this (threshold `0.85` > impostor `~0.77`,
+    /// proven by the harvest tools' leave-one-digit-out test). Default `false`: an incomplete set is
+    /// refused unless the author has acknowledged the threshold-based safe-reject here.
+    pub allow_incomplete: bool,
 }
 
 impl Default for DigitConfig {
@@ -49,6 +56,7 @@ impl Default for DigitConfig {
         DigitConfig {
             threshold: 0.70,
             margin: 0.08,
+            allow_incomplete: false,
         }
     }
 }
@@ -125,23 +133,27 @@ impl DigitReader {
         if templates.is_empty() {
             return Err(format!("no digit templates in {}", dir.display()));
         }
-        // Money-safety (COMPLETENESS, layer 1): a missing digit classifies as its nearest
-        // neighbour with a confident margin (the module note measures the wrong read winning by
-        // ~0.09), so `margin` cannot substitute for a full 0-9 set. A production reader built from
-        // an incomplete directory would emit confident-WRONG stack/pot/bet values with no
-        // verify-after-act backstop — refuse to build one.
-        let present: std::collections::BTreeSet<char> = templates
-            .iter()
-            .map(|t| t.0)
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        let missing: String = ('0'..='9').filter(|d| !present.contains(d)).collect();
-        if !missing.is_empty() {
-            return Err(format!(
-                "incomplete digit template set in {}: missing {}",
-                dir.display(),
-                missing
-            ));
+        // Money-safety (COMPLETENESS, layer 1): a missing digit classifies as its nearest neighbour
+        // with a confident margin (the module note measures the wrong read winning by ~0.09), so
+        // `margin` cannot substitute for a full 0-9 set — a reader built from an incomplete directory
+        // would emit confident-WRONG stack/pot/bet values. Refuse one UNLESS the caller opts in via
+        // `allow_incomplete`: that opt-in is for a reader whose connector has RAISED `threshold`
+        // above the measured missing-digit impostor so an absent glyph SAFE-REJECTS (reads `None`)
+        // instead (see `DigitConfig::allow_incomplete`).
+        if !cfg.allow_incomplete {
+            let present: std::collections::BTreeSet<char> = templates
+                .iter()
+                .map(|t| t.0)
+                .filter(|c| c.is_ascii_digit())
+                .collect();
+            let missing: String = ('0'..='9').filter(|d| !present.contains(d)).collect();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "incomplete digit template set in {}: missing {}",
+                    dir.display(),
+                    missing
+                ));
+            }
         }
         Ok(DigitReader { templates, cfg })
     }
@@ -574,7 +586,58 @@ mod tests {
             ok.err()
         );
 
+        // ...but the SAME incomplete dir loads when the reader explicitly opts in (a connector that
+        // relies on a raised threshold for the missing-digit safe-reject).
+        let opted_in = DigitReader::load(
+            &incomplete,
+            DigitConfig {
+                allow_incomplete: true,
+                ..DigitConfig::default()
+            },
+        );
+        assert!(
+            opted_in.is_ok(),
+            "allow_incomplete must accept an incomplete set: {:?}",
+            opted_in.err()
+        );
+
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_handles_the_real_incomplete_spin_template_dirs() {
+        // Regression (PR #110): the committed ACR spin pot/bet template dirs are DELIBERATELY
+        // incomplete (pot missing 6/7/9, bet missing 2/4/7/9) and made money-safe by a raised
+        // threshold (0.85 > ~0.77 impostor). `load` must REFUSE them by default (so a careless
+        // reader left at the default threshold can't emit confident-wrong digits) yet ACCEPT them
+        // with the explicit opt-in the spin connectors set — otherwise the live spin connectors
+        // fail to construct, which is the regression this test guards.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate dir has a parent (the repo root)");
+        for sub in ["pot_digits", "bet_digits"] {
+            let dir = root.join("connectors/acr-desktop/templates").join(sub);
+            if !dir.is_dir() {
+                continue; // templates not present in this build tree — don't false-fail
+            }
+            let strict = DigitReader::load(&dir, DigitConfig::default());
+            assert!(
+                strict.is_err(),
+                "{sub} is expected to be an incomplete set refused by default"
+            );
+            let opted_in = DigitReader::load(
+                &dir,
+                DigitConfig {
+                    allow_incomplete: true,
+                    ..DigitConfig::default()
+                },
+            );
+            assert!(
+                opted_in.is_ok(),
+                "{sub} must load with allow_incomplete: {:?}",
+                opted_in.err()
+            );
+        }
     }
 
     // ---- white-italic (ACR spin pot) path -------------------------------
