@@ -68,6 +68,16 @@ impl Default for DigitConfig {
 /// reader that needs a lower threshold must complete its 0-9 set instead of opting out.
 const INCOMPLETE_THRESHOLD_FLOOR: f64 = 0.85;
 
+/// Money-safety (COMPLETENESS, read-level): reject the read when at least this fraction of the
+/// region's foreground pixels land in components the segmenter DROPS — i.e. neither a tall glyph
+/// nor a baseline decimal dot. A dropped glyph-sized chunk of ink means a digit was silently lost
+/// and the surviving digits would read confident-WRONG (e.g. a slanted italic "1" fragments into a
+/// dropped piece, leaving a lone "0" that reads as 0). Calibrated on the ACR spin bet set: clean
+/// active-bet reads leave 0.000 unaccounted, while the fragmenting italic "1" leaves 0.188 — 0.10
+/// sits in that gap with wide margin on both sides (tolerates anti-aliasing speckle, catches a lost
+/// glyph). Complements, not replaces, the per-glyph threshold/margin and COMPLETENESS guards above.
+const DROPPED_FG_FLOOR: f64 = 0.10;
+
 /// Preprocessing for the WHITE-ITALIC pot font (ACR spin "Total : N": white italic digits with an
 /// orange drop-shadow, on a dark pill). Isolates the glyphs by a per-pixel "white" test — bright
 /// AND achromatic — which drops the orange shadow (big channel spread), the dark/green/blue felt
@@ -196,7 +206,8 @@ impl DigitReader {
     /// read one number region (grayscale, tightly cropped around the amount text, upright white-on-
     /// dark font).
     pub fn read(&self, region: &GrayImage) -> NumberReading {
-        self.assemble(segment(region))
+        let (comps, dropped_frac) = segment(region);
+        self.assemble(comps, dropped_frac)
     }
 
     /// read one WHITE-ITALIC number region (ACR spin "Total : N", cropped to just the digits, after
@@ -205,7 +216,8 @@ impl DigitReader {
     /// a glyph that cannot be confidently called a digit (e.g. an absent 6/7/9 template) rejects the
     /// whole read (`value: None`) rather than matching the nearest present digit.
     pub fn read_white_italic(&self, color: &RgbImage, prep: ItalicPrep) -> NumberReading {
-        self.assemble(segment_white_italic(color, prep))
+        let (comps, dropped_frac) = segment_white_italic(color, prep);
+        self.assemble(comps, dropped_frac)
     }
 
     /// Per-glyph diagnostic for the white-italic path: for each tall glyph (left→right), the best
@@ -217,7 +229,7 @@ impl DigitReader {
         color: &RgbImage,
         prep: ItalicPrep,
     ) -> Vec<(char, f64, f64)> {
-        let mut comps = segment_white_italic(color, prep);
+        let mut comps = segment_white_italic(color, prep).0;
         comps.retain(|c| c.is_tall);
         comps
             .iter()
@@ -228,7 +240,7 @@ impl DigitReader {
     /// classify the segmented glyphs and assemble them into a number, with the money-safe decimal
     /// and completeness rules. Shared by [`read`](Self::read) and
     /// [`read_white_italic`](Self::read_white_italic) so both paths apply the identical acceptance.
-    fn assemble(&self, comps: Vec<Comp>) -> NumberReading {
+    fn assemble(&self, comps: Vec<Comp>, dropped_frac: f64) -> NumberReading {
         let mut hits: Vec<(i64, char)> = Vec::new();
         let mut reliable = true;
         for c in comps.iter().filter(|c| c.is_tall) {
@@ -295,6 +307,12 @@ impl DigitReader {
                 chars.clone()
             }
         };
+        // Read-level COMPLETENESS: if the segmenter dropped a glyph-sized chunk of foreground
+        // (neither a tall glyph nor a baseline dot), a digit was silently lost and the surviving
+        // digits would read confident-WRONG — reject. See `DROPPED_FG_FLOOR`.
+        if dropped_frac >= DROPPED_FG_FLOOR {
+            reliable = false;
+        }
         let value = if reliable { text.parse().ok() } else { None };
         NumberReading {
             value,
@@ -326,7 +344,7 @@ fn otsu_bright(img: &GrayImage) -> GrayImage {
 
 /// segment an upright white-on-dark number region: 4× CatmullRom upscale, bright-Otsu threshold,
 /// then connected components.
-fn segment(region: &GrayImage) -> Vec<Comp> {
+fn segment(region: &GrayImage) -> (Vec<Comp>, f64) {
     let big = resize_scale(region, 4.0, 4.0, FilterType::CatmullRom);
     components(&otsu_bright(&big))
 }
@@ -336,7 +354,7 @@ fn segment(region: &GrayImage) -> Vec<Comp> {
 /// interpolation; the 4× upscale then uses Nearest (CatmullRom would re-interpolate a bridge across
 /// the gap). The 4× factor matches [`segment`] so [`components`]' area/height thresholds apply
 /// unchanged, and templates harvested through this same path match what the reader produces.
-fn segment_white_italic(color: &RgbImage, prep: ItalicPrep) -> Vec<Comp> {
+fn segment_white_italic(color: &RgbImage, prep: ItalicPrep) -> (Vec<Comp>, f64) {
     let mask = white_mask(color, prep);
     let big = resize_scale(&mask, 4.0, 4.0, FilterType::Nearest);
     components(&big)
@@ -345,7 +363,7 @@ fn segment_white_italic(color: &RgbImage, prep: ItalicPrep) -> Vec<Comp> {
 /// connected-component extraction shared by both segmenters: labels the bright pixels of an already-
 /// binarized, 4×-upscaled region and returns the tall glyph / decimal-dot components, each normalized
 /// to a 64×64 canvas.
-fn components(binary: &GrayImage) -> Vec<Comp> {
+fn components(binary: &GrayImage) -> (Vec<Comp>, f64) {
     let labels = connected_components(binary, Connectivity::Eight, Luma([0u8]));
     let h = binary.height() as i64;
 
@@ -367,6 +385,10 @@ fn components(binary: &GrayImage) -> Vec<Comp> {
         }
     }
 
+    // Track total vs KEPT foreground so the reader can reject a read that silently dropped a
+    // glyph-sized chunk of ink (see `DROPPED_FG_FLOOR`).
+    let total_fg: i64 = acc.values().map(|v| v.4).sum();
+    let mut kept_fg = 0i64;
     let mut comps = Vec::new();
     for (label, (minx, miny, maxx, maxy, area)) in acc {
         let (cw, ch) = (maxx - minx + 1, maxy - miny + 1);
@@ -382,8 +404,9 @@ fn components(binary: &GrayImage) -> Vec<Comp> {
             && (cw as f64) < 0.5 * h as f64
             && center_y > 0.45 * h as f64;
         if !is_tall && !is_dot {
-            continue; // noise
+            continue; // noise — its pixels count as DROPPED foreground (see DROPPED_FG_FLOOR)
         }
+        kept_fg += area;
         let mut mask = GrayImage::new(cw as u32, ch as u32);
         for y in miny..=maxy {
             for x in minx..=maxx {
@@ -400,7 +423,12 @@ fn components(binary: &GrayImage) -> Vec<Comp> {
         });
     }
     comps.sort_by_key(|c| c.xc);
-    comps
+    let dropped_frac = if total_fg > 0 {
+        (total_fg - kept_fg) as f64 / total_fg as f64
+    } else {
+        0.0
+    };
+    (comps, dropped_frac)
 }
 
 /// best char + its score + the runner-up char's best score (best Dice per char).
@@ -431,7 +459,7 @@ fn classify(glyph: &GrayImage, templates: &[(char, GrayImage)]) -> (char, f64, f
 /// dark number region whose value string is known. Appends to `into` (multiple samples per digit are
 /// fine).
 pub fn harvest_number(region: &GrayImage, value: &str, into: &mut Vec<(char, GrayImage)>) {
-    harvest_comps(segment(region), value, into)
+    harvest_comps(segment(region).0, value, into)
 }
 
 /// Harvest white-italic glyphs (ACR spin pot) from a labelled COLOUR number crop, through the SAME
@@ -443,7 +471,7 @@ pub fn harvest_number_white_italic(
     prep: ItalicPrep,
     into: &mut Vec<(char, GrayImage)>,
 ) {
-    harvest_comps(segment_white_italic(color, prep), value, into)
+    harvest_comps(segment_white_italic(color, prep).0, value, into)
 }
 
 /// shared glyph harvester: align the tall components to the known digit string (accounting for a
@@ -535,7 +563,7 @@ mod tests {
         bar(&mut r, 6, 4, 6, 22); // tall
         bar(&mut r, 40, 4, 6, 22); // tall
         bar(&mut r, 26, 22, 3, 3); // low dot
-        let comps = segment(&r);
+        let (comps, _) = segment(&r);
         let tall = comps.iter().filter(|c| c.is_tall).count();
         assert_eq!(tall, 2, "expected 2 tall glyphs, got {tall}");
     }
@@ -554,6 +582,35 @@ mod tests {
         assert!(out.reliable, "round-trip read should be reliable");
         assert_eq!(out.text, "12");
         assert_eq!(out.value, Some(12.0));
+    }
+
+    #[test]
+    fn dropped_foreground_fragment_rejects_read() {
+        // A clean tall block harvested as the '2' template, so it matches itself confidently.
+        let mut clean = GrayImage::from_pixel(60, 30, Luma([0]));
+        bar(&mut clean, 34, 4, 16, 22); // wide tall block -> '2'
+        let mut tmpl = Vec::new();
+        harvest_number(&clean, "2", &mut tmpl);
+        let reader = DigitReader::from_templates(tmpl, DigitConfig::default());
+
+        // Baseline: the clean region reads '2' reliably (no unaccounted foreground).
+        let clean_out = reader.read(&clean);
+        assert_eq!(clean_out.value, Some(2.0), "clean baseline read");
+        assert!(clean_out.reliable);
+
+        // Add a glyph-sized chunk that segments as NEITHER a tall glyph nor a baseline dot
+        // (upper-left, short) -> dropped as unaccounted foreground. This is what a slanted
+        // italic '1' fragments into (proven on the ACR d12 "10" frame: the dropped top piece
+        // was 18.8% of the ink); the old reader silently returned the confident '2'/'0'.
+        let mut frag = clean.clone();
+        bar(&mut frag, 4, 2, 10, 10); // short + high -> not tall, not dot -> dropped
+        let out = reader.read(&frag);
+        assert_eq!(
+            out.value, None,
+            "a glyph-sized chunk of unaccounted foreground must reject (money-safe), got {:?}",
+            out.value
+        );
+        assert!(!out.reliable);
     }
 
     #[test]
