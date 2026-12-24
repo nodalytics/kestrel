@@ -48,12 +48,19 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 imageproc = { version = "0.27.0", default-features = false }
 # private, owner-only temp dir for screen captures (avoids predictable /tmp paths)
 tempfile = "3"
+# ONNX Runtime bindings for the neural card reader (behind `neural-reader`, off by default).
+# Pinned exactly: the 2.0 release candidates change the API between rcs. `load-dynamic` downloads and
+# links nothing at build time; the onnxruntime shared library (proven with 1.22.0) is loaded at run
+# time, located by ORT_DYLIB_PATH.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"], optional = true }
 
 [features]
 # the VNC/RFB desktop backend is on by default; `--no-default-features` drops the `vnc` crate and
 # the `type: vnc` transport (the in-guest rustautogui backend is unaffected).
 default = ["vnc"]
 vnc = ["dep:vnc"]
+# the neural card reader (ONNX Runtime); additive, so the default build does not carry `ort`
+neural-reader = ["dep:ort"]
 
 # Windows: the access token's file and folder get an owner-only access list (no mode bits there)
 [target.'cfg(windows)'.dependencies]
