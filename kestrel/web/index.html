@@ -553,7 +553,7 @@ function practiceView(t) {
       ${t.human ? movesPanel(t) : `<div class="panel"><h3>Last move${d ? ` · ${esc(d.pos)} ${esc(d.name)}` : ""}</h3>${bars ? `<div class="bars">${bars}</div><div class="why">${esc(t.model)} · ${STREETS[d.street]} · value ${sign(d.value_bb)} bb</div>` : `<div class="why">Waiting for the first decision…</div>`}</div>`}
       <div class="panel"><h3>${hu ? "Heads-up practice" : `Practice tournament ${t.tournament || 1}`}</h3><div class="engine mono">${(t.model || "").includes(" vs ") ? esc(t.model) : t.human ? `you against ${esc(t.model)}` : hu ? `${esc(t.model)} against itself` : `${esc(t.model)} in every seat`} · ${hu ? "200bb, stacks reset each hand" : `${t.players || 9}-handed start`} · ${t.hands || 0}${t.target ? ` / ${t.target}` : ""} hands${t.huNow ? ` · two left: ${esc(t.huNow)} is playing the model seats` : ""}</div>
         <div class="standings">${rows || `<div class="why">Standings after the first hand</div>`}</div>
-        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div></div>
+        <div class="row-end" style="margin-top:12px"><button class="btn ghost" onclick="resetTable(${t.id})" title="Start this table again with the same settings and fresh stacks (its hands so far are kept)">Reset</button><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div></div>
       ${t.match !== undefined ? leaderboard(t.match) : ""}
     </div></div>`;
 }
@@ -904,6 +904,16 @@ async function stopTable(id) {
   const r = await api(`/v1/sessions/${id}`, { method: "DELETE" });
   if (r.closed != null || (ended && r.error)) closeTab(id);  // gone already (another device closed it): drop it here too
   else toast(r.error || "Stopping after this hand");
+}
+// the same table again, fresh stacks and the first blind level; the server keeps the old table's hands
+async function resetTable(id) {
+  const t = tables.get(id); if (!t) return;
+  if (!confirm(`Reset practice table #${id}? It stops and starts again with the same settings and fresh stacks. Its hands so far stay in Results.`)) return;
+  const r = await api(`/v1/practice/${id}/reset`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  if (!r.id) return toast(r.error || "could not reset");
+  const n = upsert(r.id, "practice");
+  Object.assign(n, { kind: "practice", model: t.model, target: t.target, status: "playing", players: t.players, human: t.human, match: t.match === undefined ? undefined : null });
+  tables.delete(id); current = r.id; setView("screen"); toast(`Reset: table #${r.id}`);
 }
 function closeTab(id) {
   tables.delete(id);

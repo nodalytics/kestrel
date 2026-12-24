@@ -65,6 +65,7 @@ enum Then {
     NewToken,
     SaveAfterLan,
     Restart,
+    ResetTable(i64),
 }
 
 /// message boxes always show plain text: output from kestreld, connector files or the server is never markup
@@ -434,6 +435,16 @@ impl App {
                 }
                 self.refresh_tables();
             }
+            Tag::ResetTable => {
+                if !r.err.is_empty() {
+                    self.warn(r.err.clone());
+                } else {
+                    // the old table has left the server's list: show the new one in its place
+                    self.selected = Some(int(&r.body, "id", 0));
+                    self.grid = false;
+                }
+                self.refresh_tables();
+            }
             Tag::NewPractice { human } => {
                 if !r.err.is_empty() {
                     self.warn(r.err.clone());
@@ -557,6 +568,11 @@ impl App {
             }
             Then::SaveAfterLan => self.save_settings(true),
             Then::Restart => self.client.restart_server(),
+            Then::ResetTable(id) => self.client.post(
+                format!("/v1/practice/{id}/reset"),
+                json!({}),
+                Tag::ResetTable,
+            ),
         }
     }
 
@@ -732,6 +748,21 @@ impl App {
                     if let Some(id) = self.selected {
                         self.client
                             .del(format!("/v1/sessions/{id}"), Tag::StopTable);
+                    }
+                }
+                let practice = self
+                    .selected
+                    .and_then(|id| self.tables.get(&id))
+                    .is_some_and(|t| string(t, "kind") == "practice");
+                let reset = ui
+                    .add_enabled(practice, egui::Button::new("Reset table"))
+                    .on_hover_text("Start this practice table again: same settings, fresh stacks; its hands are kept");
+                if reset.clicked() {
+                    if let Some(id) = self.selected {
+                        self.ask(
+                            format!("Reset practice table #{id}? It stops and starts again with the same settings and fresh stacks. Its hands so far stay in Results."),
+                            Then::ResetTable(id),
+                        );
                     }
                 }
             });
