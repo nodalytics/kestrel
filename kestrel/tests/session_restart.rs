@@ -93,8 +93,11 @@ impl Drop for Server {
 
 impl Server {
     fn start(platform: u16) -> Server {
+        // the tests in a file run at once: a counter keeps their servers apart where the clock may not
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "kestrel-restart-test-{}-{}",
+            "kestrel-restart-test-{}-{n}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
