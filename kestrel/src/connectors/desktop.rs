@@ -34,7 +34,8 @@
 //!       board1: [428, 314, 86, 116]  # [x, y, w, h] of each card on screen
 //!       hole1:  [700, 800, 86, 116]
 //!     engine: template               # or `neural` (needs the `neural-reader` build); default template
-//!     model: "cards.onnx"            # neural only: the YOLOv8 card detector
+//!     model: "cards.onnx"            # neural only: the YOLOv8 card detector, a local path, or
+//!                                    #   {url: "https://...", sha256: "..."}: fetched once, checked
 //!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
 //!   numbers:
@@ -73,6 +74,8 @@
 //! are unchanged.
 
 use std::collections::HashMap;
+#[cfg(any(feature = "neural-reader", test))]
+use std::path::{Path, PathBuf};
 
 use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
@@ -87,7 +90,11 @@ use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
+#[cfg(any(feature = "neural-reader", test))]
+use super::model_fetch::ensure_model;
 use super::ui_vision::UiMatcher;
+#[cfg(feature = "neural-reader")]
+use crate::core::models::default_models_dir;
 
 /// a named template image, loaded from disk and searched for on screen
 struct TemplateInfo {
@@ -549,6 +556,26 @@ fn parse_neural_bands(
     Ok(Some((band("hole_band")?, band("board_band")?)))
 }
 
+/// The file `cards.model` names: a local path as it stands, or `{url, sha256}`, fetched into
+/// `cache_dir` and checked against the hash.
+#[cfg(any(feature = "neural-reader", test))]
+fn card_model_path(
+    cards: &serde_json::Map<String, Value>,
+    cache_dir: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let bad = || format!("{name}: cards.model must be a path or {{url, sha256}}");
+    match cards.get("model") {
+        None => Err(format!("{name}: cards.model missing")),
+        Some(Value::String(path)) => Ok(PathBuf::from(path)),
+        Some(model) => {
+            let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
+            ensure_model(field("url")?, field("sha256")?, cache_dir)
+                .map_err(|e| format!("{name}: {e}"))
+        }
+    }
+}
+
 /// The neural engine for a spec that asks for it, with its model loaded.
 #[cfg(feature = "neural-reader")]
 fn neural_engine(
@@ -563,12 +590,10 @@ fn neural_engine(
             "{name}: the neural card engine needs `hole` and `board` slot lists"
         ));
     }
-    let path = cards
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or_else(|| format!("{name}: cards.model missing"))?;
-    let model = CardDetector::load(std::path::Path::new(path), Device::default())
-        .map_err(|e| format!("{name}: {e}"))?;
+    // beside the installed models, not among them
+    let cache_dir = Path::new(&default_models_dir()).with_file_name("card-models");
+    let path = card_model_path(cards, &cache_dir, name)?;
+    let model = CardDetector::load(&path, Device::default()).map_err(|e| format!("{name}: {e}"))?;
     Ok(CardsEngine::Neural {
         bands: BandCfg {
             hole_band,
@@ -4228,6 +4253,33 @@ mod neural_engine_tests {
         let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
         assert_eq!(r.read_from(&f), reader(CardsEngine::Template).read_from(&f));
         assert!(floors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cards_model_is_a_local_path_or_a_checked_download() {
+        // SHA-256 of `abc`, seeded into the cache so that nothing is downloaded
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let dir = tempfile::tempdir().unwrap();
+        let cached = dir.path().join(format!("{sha}.onnx"));
+        std::fs::write(&cached, b"abc").unwrap();
+        let path = |v: Value| card_model_path(v.as_object().unwrap(), dir.path(), "t");
+
+        assert_eq!(
+            path(json!({"model": "a/cards.onnx"})),
+            Ok("a/cards.onnx".into())
+        );
+        let fetched = json!({"model": {"url": "unused", "sha256": sha}});
+        assert_eq!(path(fetched.clone()), Ok(cached.clone()));
+        for bad in [
+            json!({}),
+            json!({"model": 1}),
+            json!({"model": {"url": "unused"}}),
+            json!({"model": {"sha256": sha}}),
+        ] {
+            assert!(path(bad.clone()).is_err(), "{bad}");
+        }
+        std::fs::write(&cached, b"tampered").unwrap();
+        assert!(path(fetched).unwrap_err().contains("sha256"));
     }
 
     #[test]
