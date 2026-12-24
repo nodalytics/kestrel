@@ -492,6 +492,8 @@ struct TableRun {
     wait: Mutex<Wait>,
     wait_cv: Condvar,
     th: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// a practice table's request body, so a reset starts the same table again (null for platform sessions)
+    config: Mutex<Value>,
 }
 
 impl TableRun {
@@ -529,6 +531,7 @@ impl TableRun {
             }),
             wait_cv: Condvar::new(),
             th: Mutex::new(None),
+            config: Mutex::new(Value::Null),
         }
     }
     fn stopped(&self) -> bool {
@@ -538,6 +541,14 @@ impl TableRun {
         self.stop.store(true, Ordering::Relaxed);
         let _g = lock(&self.wait);
         self.wait_cv.notify_all();
+    }
+    /// a practice table's pace between moves, cut short by a stop: the hand still ends, at once, so a reset that
+    /// waits for it does not wait a slow table's whole hand
+    fn pause(&self, ms: u64) {
+        let g = lock(&self.wait);
+        let _ = self
+            .wait_cv
+            .wait_timeout_while(g, Duration::from_millis(ms), |_| !self.stopped());
     }
 }
 
@@ -1784,6 +1795,12 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
         reply(res, json!({"error": "bad JSON"}), 400);
         return Ok(());
     };
+    practice_from(c, ctx, &body, res)
+}
+
+/// a practice table from its request body: start_practice, and a reset replaying the body it kept
+fn practice_from(c: &Ctx, ctx: &Arc<Ctx>, body: &Value, res: &mut Response) -> Res {
+    let body = body.clone();
     let mut names: Vec<String> = vec![]; // "" is the user's seat
     let by_seat = contains(&body, "seats");
     if by_seat || contains(&body, "models") {
@@ -1976,6 +1993,7 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
             id, "practice", spec, &model, "none", hands, pc.players, pc.human, false,
         )
     });
+    *lock(&t.config) = body.clone();
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
                          "status": "playing", "model": model, "solver": "none", "players": pc.players,
                          "human": pc.human, "heads_up": hu}));
@@ -2090,6 +2108,7 @@ fn start_hu_practice(
     let t = c
         .hub
         .add(|id| TableRun::new(id, "practice", spec, &model, "none", hands, 2, human, false));
+    *lock(&t.config) = body.clone();
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
                          "status": "playing", "model": model, "solver": "none", "players": 2, "human": human,
                          "headsup": true}));
@@ -2295,7 +2314,7 @@ fn practice_thread(
                     }
                 }
                 if pace > 0 && e["type"] == "practice_decision" {
-                    std::thread::sleep(Duration::from_millis(pace));
+                    t.pause(pace);
                 }
             };
             let r = if pc.human {
@@ -2308,7 +2327,7 @@ fn practice_thread(
                 break 'tables;
             }
             if pace > 0 {
-                std::thread::sleep(Duration::from_millis(pace * 2));
+                t.pause(pace * 2);
             }
         }
     }
@@ -2606,7 +2625,7 @@ fn hu_practice_thread(
             lock(&t.st).state = ev.clone();
             c.hub.publish(ev);
             if pace > 0 && !names[p].is_empty() {
-                std::thread::sleep(Duration::from_millis(pace));
+                t.pause(pace);
             }
         };
         let Some(end) = play_hand(&deck, HU_STACK, &mut decide, &mut acted) else {
@@ -2684,7 +2703,7 @@ fn hu_practice_thread(
             }
         }
         if pace > 0 {
-            std::thread::sleep(Duration::from_millis(pace * 2));
+            t.pause(pace * 2);
         }
     }
     let status = if t.stopped() { "stopped" } else { "finished" };
@@ -2998,6 +3017,44 @@ fn stop_session(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) ->
     Ok(())
 }
 
+/// a practice table started again with the same body: the old one stops (its hands stay in the database and its
+/// folder), and a new id means a new seed, so fresh stacks from the first level. The old table leaves the dashboard
+/// only once the new one has started, so a refused restart keeps it there
+fn reset_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let id = table_id(&req.matches[1]);
+    if id < 0 {
+        reply(res, json!({"error": "table id out of range"}), 400);
+        return Ok(());
+    }
+    let Some(t) = lock(&c.hub.m).tables.get(&id).cloned() else {
+        reply(res, json!({"error": "no such table"}), 404);
+        return Ok(());
+    };
+    let cfg = lock(&t.config).clone();
+    if t.kind != "practice" || cfg.is_null() {
+        reply(res, json!({"error": "only practice tables reset"}), 400);
+        return Ok(());
+    }
+    t.set_stop();
+    if let Some(h) = lock(&t.th).take() {
+        let _ = h.join(); // its last hand is written and its database session ended before the new one starts
+    }
+    practice_from(c, ctx, &cfg, res)?;
+    if res.status != 201 {
+        return Ok(());
+    }
+    let new: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+    lock(&c.hub.m).tables.remove(&id);
+    c.hub
+        .publish(json!({"type": "table", "table": id, "status": "closed"}));
+    reply(
+        res,
+        json!({"id": new["id"], "reset": id, "config": cfg}),
+        201,
+    );
+    Ok(())
+}
+
 fn events(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let number = |v: &str| {
         cpp_stol(v, i64::MIN, i64::MAX)
@@ -3296,6 +3353,14 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         (1, usize::MAX),
         "/act",
         route(&ctx, practice_act),
+    );
+    srv.route_capture(
+        "POST",
+        "/v1/practice/",
+        digits,
+        (1, usize::MAX),
+        "/reset",
+        route(&ctx, reset_practice),
     );
     srv.route("POST", "/v1/icm", route(&ctx, icm_route));
     srv.route("POST", "/v1/decide", route(&ctx, decide));

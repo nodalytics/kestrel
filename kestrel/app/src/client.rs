@@ -122,6 +122,7 @@ pub enum Tag {
     Connectors,
     Network,
     StopTable,
+    ResetTable,
     Act(i64),
     NewSession,
     NewPractice {
