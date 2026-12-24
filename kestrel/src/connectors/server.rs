@@ -494,6 +494,8 @@ struct TableRun {
     th: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// a practice table's request body, so a reset starts the same table again (null for platform sessions)
     config: Mutex<Value>,
+    /// claimed by the one reset or restart that replaces this table: a second at the same time gets 409, not a twin
+    replacing: AtomicBool,
 }
 
 impl TableRun {
@@ -532,7 +534,14 @@ impl TableRun {
             wait_cv: Condvar::new(),
             th: Mutex::new(None),
             config: Mutex::new(Value::Null),
+            replacing: AtomicBool::new(false),
         }
+    }
+    /// the first caller wins the right to replace this table; every other caller until it is released loses
+    fn claim_replace(&self) -> bool {
+        self.replacing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
@@ -3035,13 +3044,22 @@ fn reset_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
         reply(res, json!({"error": "only practice tables reset"}), 400);
         return Ok(());
     }
+    if !t.claim_replace() {
+        reply(
+            res,
+            json!({"error": "this table is being reset already"}),
+            409,
+        );
+        return Ok(());
+    }
     t.set_stop();
     if let Some(h) = lock(&t.th).take() {
         let _ = h.join(); // its last hand is written and its database session ended before the new one starts
     }
-    practice_from(c, ctx, &cfg, res)?;
-    if res.status != 201 {
-        return Ok(());
+    let r = practice_from(c, ctx, &cfg, res);
+    if r.is_err() || res.status != 201 {
+        t.replacing.store(false, Ordering::SeqCst); // refused: the stopped table stays, and may be reset again
+        return r;
     }
     let new: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
     lock(&c.hub.m).tables.remove(&id);
