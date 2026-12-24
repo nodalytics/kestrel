@@ -3149,13 +3149,22 @@ fn restart_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Respons
         reply(res, json!({"error": e}), 400);
         return Ok(());
     }
+    if !t.claim_replace() {
+        reply(
+            res,
+            json!({"error": "this session is being restarted already"}),
+            409,
+        );
+        return Ok(());
+    }
     t.set_stop();
     if let Some(h) = lock(&t.th).take() {
         let _ = h.join(); // its last hand is written and its database session ended before the new one starts
     }
-    session_from(c, ctx, &cfg, res)?;
-    if res.status != 201 {
-        return Ok(());
+    let r = session_from(c, ctx, &cfg, res);
+    if r.is_err() || res.status != 201 {
+        t.replacing.store(false, Ordering::SeqCst); // refused: the stopped session stays, and may be restarted again
+        return r;
     }
     let new: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
     lock(&c.hub.m).tables.remove(&id);

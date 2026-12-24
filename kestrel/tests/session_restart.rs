@@ -310,3 +310,45 @@ fn restart_starts_a_platform_session_again_and_keeps_its_hands() {
         let _ = srv.req("DELETE", &format!("/v1/sessions/{id}"), None);
     }
 }
+
+#[test]
+fn two_restarts_at_once_make_one_session() {
+    let _ = pack();
+    let srv = Server::start(fake_platform());
+    let body = json!({"connector": "fakebot", "hands": 100000});
+    let (st, r) = srv.req("POST", "/v1/sessions", Some(&body));
+    assert_eq!(st, 201, "{r}");
+    let old = r["id"].as_i64().expect("an id");
+    srv.wait_hands(old, 3);
+    let go = std::sync::Barrier::new(2);
+    let mut got: Vec<(u16, Value)> = std::thread::scope(|sc| {
+        let a: Vec<_> = (0..2)
+            .map(|_| {
+                sc.spawn(|| {
+                    go.wait();
+                    srv.req(
+                        "POST",
+                        &format!("/v1/sessions/{old}/restart"),
+                        Some(&json!({})),
+                    )
+                })
+            })
+            .collect();
+        a.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    got.sort_by_key(|x| x.0);
+    assert_eq!(
+        got.iter().map(|x| x.0).collect::<Vec<_>>(),
+        [201, 409],
+        "{got:?}"
+    );
+    let (_, list) = srv.req("GET", "/v1/sessions", None);
+    let tables: Vec<i64> = list["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["id"].as_i64())
+        .collect();
+    assert_eq!(tables, [got[0].1["id"].as_i64().unwrap()], "{list}");
+    let _ = srv.req("DELETE", &format!("/v1/sessions/{}", tables[0]), None);
+}
