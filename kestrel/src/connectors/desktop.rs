@@ -35,7 +35,8 @@
 //!       hole1:  [700, 800, 86, 116]
 //!     engine: template               # or `neural` (needs the `neural-reader` build); default template
 //!     model: "cards.onnx"            # neural only: the YOLOv8 card detector, a local path, or
-//!                                    #   {url: "https://...", sha256: "..."}: fetched once, checked
+//!                                    #   {url: "https://...", sha256: "..."}: fetched once, checked;
+//!                                    #   a public address and no redirects
 //!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
 //!   numbers:
@@ -570,7 +571,7 @@ fn card_model_path(
         Some(Value::String(path)) => Ok(PathBuf::from(path)),
         Some(model) => {
             let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
-            ensure_model(field("url")?, field("sha256")?, cache_dir)
+            ensure_model(field("url")?, field("sha256")?, cache_dir, false)
                 .map_err(|e| format!("{name}: {e}"))
         }
     }
@@ -4268,12 +4269,12 @@ mod neural_engine_tests {
             path(json!({"model": "a/cards.onnx"})),
             Ok("a/cards.onnx".into())
         );
-        let fetched = json!({"model": {"url": "unused", "sha256": sha}});
+        let fetched = json!({"model": {"url": "https://models.example/m", "sha256": sha}});
         assert_eq!(path(fetched.clone()), Ok(cached.clone()));
         for bad in [
             json!({}),
             json!({"model": 1}),
-            json!({"model": {"url": "unused"}}),
+            json!({"model": {"url": "https://models.example/m"}}),
             json!({"model": {"sha256": sha}}),
         ] {
             assert!(path(bad.clone()).is_err(), "{bad}");
