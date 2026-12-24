@@ -101,9 +101,24 @@ fn preprocess(frame: &RgbImage, size: u32) -> (Vec<f32>, Letterbox) {
     (data, lb)
 }
 
-/// Reads a YOLOv8 output of shape `[1, 4 + classes, anchors]` (row major: centre x, centre y,
-/// width, height, then one score per class) into the boxes whose best class reaches `conf_floor`.
-/// A tensor that does not have that many rows gives nothing.
+/// Accepts only a YOLOv8 detect output, `[1, 4 + classes, anchors]`. Other heads (segmentation,
+/// oriented boxes) and a transposed layout can have a length that also divides into rows, and read
+/// that way would give confident wrong cards.
+#[cfg(any(feature = "neural-reader", test))]
+fn check_output_shape(shape: &[i64], classes: usize) -> Result<(), String> {
+    let rows = 4 + classes as i64;
+    match *shape {
+        [1, r, anchors] if r == rows && anchors > 0 => Ok(()),
+        _ => Err(format!(
+            "model output has shape {shape:?}, expected [1, {rows}, anchors]"
+        )),
+    }
+}
+
+/// Reads the values of a YOLOv8 detect output (row major: centre x, centre y, width, height, then
+/// one score per class) into the boxes whose best class reaches `conf_floor`. The caller checks the
+/// tensor's shape with [`check_output_shape`]; here only a length that is not a whole number of
+/// rows gives nothing.
 #[cfg(any(feature = "neural-reader", test))]
 fn decode(out: &[f32], names: &[&str], lb: &Letterbox, conf_floor: f32) -> Vec<Detection> {
     let rows = 4 + names.len();
@@ -172,7 +187,10 @@ mod runtime {
     use ort::session::Session;
     use ort::value::TensorRef;
 
-    use super::{decode, names_metadata, nms, preprocess, Detection, Device, RgbImage, CARD_NAMES};
+    use super::{
+        check_output_shape, decode, names_metadata, nms, preprocess, Detection, Device, RgbImage,
+        CARD_NAMES,
+    };
 
     /// The side of the model's square input.
     const INPUT_SIZE: u32 = 1280;
@@ -242,6 +260,10 @@ mod runtime {
 
         /// The cards on a frame with at least `conf_floor` confidence, most confident first. An
         /// inference error is reported on stderr and reads as no cards.
+        ///
+        /// NMS is per class and each anchor takes its best class, so one physical card can come
+        /// back under two labels (e.g. `JH` and `JD`) from neighbouring anchors: the caller must
+        /// treat overlapping boxes with different labels as ambiguous.
         pub fn detect(&self, frame: &RgbImage, conf_floor: f32) -> Vec<Detection> {
             if frame.width() == 0 || frame.height() == 0 {
                 return Vec::new();
@@ -252,13 +274,19 @@ mod runtime {
             })
         }
 
-        fn infer(&self, frame: &RgbImage, conf_floor: f32) -> ort::Result<Vec<Detection>> {
+        fn infer(&self, frame: &RgbImage, conf_floor: f32) -> Result<Vec<Detection>, String> {
             let (data, lb) = preprocess(frame, INPUT_SIZE);
             let side = INPUT_SIZE as usize;
-            let input = TensorRef::from_array_view(([1, 3, side, side], data.as_slice()))?;
+            let input = TensorRef::from_array_view(([1, 3, side, side], data.as_slice()))
+                .map_err(|e| e.to_string())?;
             let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
-            let outputs = session.run(ort::inputs![input])?;
-            let (_, out) = outputs[0].try_extract_tensor::<f32>()?;
+            let outputs = session
+                .run(ort::inputs![input])
+                .map_err(|e| e.to_string())?;
+            let (shape, out) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?;
+            check_output_shape(shape, CARD_NAMES.len())?;
             Ok(nms(decode(out, &CARD_NAMES, &lb, conf_floor), NMS_IOU))
         }
     }
@@ -277,20 +305,40 @@ mod runtime {
             let model = var("KESTREL_CARD_MODEL");
             let frames = var("KESTREL_CARD_FRAMES");
             let detector = CardDetector::load(Path::new(&model), Device::Cpu).unwrap();
-            for (file, expected) in [
-                ("live_3h_Jh7d_herobtn.png", &["7D", "JH"][..]),
-                ("heroturn_3c9c_headsup.png", &["3C", "9C"][..]),
-                ("live_3h_sitout_1530.png", &[][..]),
-            ] {
+            // the boxes are those of the runtime bake-off's model on these frames
+            type Card = (&'static str, [f32; 4]);
+            let gold: [(&str, &[Card]); 3] = [
+                (
+                    "live_3h_Jh7d_herobtn.png",
+                    &[
+                        ("7D", [658.0, 557.5, 679.3, 604.7]),
+                        ("JH", [594.8, 561.7, 616.7, 604.9]),
+                    ],
+                ),
+                (
+                    "heroturn_3c9c_headsup.png",
+                    &[
+                        ("3C", [602.8, 560.4, 625.4, 608.8]),
+                        ("9C", [667.8, 557.1, 689.6, 605.0]),
+                    ],
+                ),
+                ("live_3h_sitout_1530.png", &[]),
+            ];
+            for (file, expected) in gold {
                 let frame = image::open(Path::new(&frames).join(file))
                     .unwrap()
                     .to_rgb8();
                 let start = std::time::Instant::now();
-                let found = detector.detect(&frame, 0.25);
+                let mut found = detector.detect(&frame, 0.25);
                 println!("{file}: {:?} {found:#?}", start.elapsed());
-                let mut labels: Vec<&str> = found.iter().map(|d| d.label.as_str()).collect();
-                labels.sort_unstable();
-                assert_eq!(labels, expected, "{file}");
+                found.sort_by(|a, b| a.label.cmp(&b.label));
+                let labels: Vec<&str> = found.iter().map(|d| d.label.as_str()).collect();
+                let wanted: Vec<&str> = expected.iter().map(|card| card.0).collect();
+                assert_eq!(labels, wanted, "{file}");
+                for (d, (label, bbox)) in found.iter().zip(expected) {
+                    let near = d.bbox.iter().zip(bbox).all(|(a, b)| (a - b).abs() <= 3.0);
+                    assert!(near, "{file} {label}: {:?} != {bbox:?}", d.bbox);
+                }
             }
         }
     }
@@ -347,6 +395,20 @@ mod tests {
     }
 
     #[test]
+    fn preprocess_pads_a_tall_frame_left_and_right() {
+        let frame = RgbImage::from_pixel(2, 4, image::Rgb([255, 0, 51]));
+        let (data, _) = preprocess(&frame, 4);
+        let gray = 114.0 / 255.0;
+        // every row: one padded column, two image columns, one padded column
+        for (channel, value) in [1.0, 0.0, 0.2].into_iter().enumerate() {
+            for row in data[channel * 16..][..16].chunks(4) {
+                assert_eq!([row[0], row[3]], [gray, gray]);
+                assert!(row[1..3].iter().all(|&v| (v - value).abs() < 1e-6));
+            }
+        }
+    }
+
+    #[test]
     fn nms_suppresses_overlap() {
         let kept = nms(
             vec![
@@ -385,7 +447,23 @@ mod tests {
     }
 
     #[test]
-    fn decode_rejects_a_tensor_of_the_wrong_shape() {
+    fn only_the_detect_heads_output_shape_is_accepted() {
+        assert_eq!(check_output_shape(&[1, 56, 33600], 52), Ok(()));
+        for shape in [
+            &[1, 33600, 56][..], // transposed
+            &[1, 88, 33600],     // segmentation: 32 mask coefficients more
+            &[1, 57, 33600],     // oriented boxes: an angle more
+            &[2, 56, 33600],
+            &[56, 33600],
+            &[1, 56, 33600, 1],
+            &[1, 56, 0],
+        ] {
+            assert!(check_output_shape(shape, 52).is_err(), "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn decode_rejects_a_length_that_is_not_whole_rows() {
         let lb = Letterbox::new(1280, 800, 1280);
         assert!(decode(&[0.9; 13], &["AH", "KD"], &lb, 0.25).is_empty());
     }
