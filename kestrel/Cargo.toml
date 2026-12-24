@@ -50,8 +50,9 @@ imageproc = { version = "0.27.0", default-features = false }
 tempfile = "3"
 # ONNX Runtime bindings for the neural card reader (behind `neural-reader`, off by default).
 # Pinned exactly: the 2.0 release candidates change the API between rcs. `load-dynamic` downloads and
-# links nothing at build time; the onnxruntime shared library (proven with 1.22.0) is loaded at run
-# time, located by ORT_DYLIB_PATH.
+# links nothing at build time; the onnxruntime shared library is loaded at run time, located by
+# ORT_DYLIB_PATH (validated in the bake-off spike with onnxruntime 1.22.0; not exercised by the build
+# itself (load-dynamic)). `ort/cuda` only compiles in the CUDA provider's registration.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"], optional = true }
 
 [features]
@@ -60,7 +61,7 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dy
 default = ["vnc"]
 vnc = ["dep:vnc"]
 # the neural card reader (ONNX Runtime); additive, so the default build does not carry `ort`
-neural-reader = ["dep:ort"]
+neural-reader = ["dep:ort", "ort/cuda"]
 
 # Windows: the access token's file and folder get an owner-only access list (no mode bits there)
 [target.'cfg(windows)'.dependencies]
