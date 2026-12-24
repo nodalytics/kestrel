@@ -491,7 +491,8 @@ pub struct DesktopTransport {
 }
 
 /// The neural detector is asked for cards from this confidence up, below the emit threshold, so a
-/// weak sighting still holds its position and vetoes a conflicting read.
+/// weak sighting still holds its position and vetoes a conflicting neural read. The veto is among
+/// neural detections only: a slot left unread for a conflict does not stop the template fallback.
 #[cfg(any(feature = "neural-reader", test))]
 const NEURAL_DETECT_FLOOR: f32 = 0.25;
 /// A neural card read is emitted from this confidence up.

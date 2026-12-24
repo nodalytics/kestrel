@@ -241,6 +241,13 @@ mod tests {
     }
 
     #[test]
+    fn a_card_sits_in_the_column_of_its_centre_not_its_corner() {
+        // left edge 632 is in hole1's column, centre 643 is in hole2's; the columns meet at 640
+        let dets = [det("7D", 0.8, 632.0, HOLE_Y)];
+        assert_eq!(codes(&dets), want(&[("hole2", "7d")]));
+    }
+
+    #[test]
     fn abstains_below_threshold() {
         let dets = [det("JH", 0.3, 595.0, HOLE_Y), det("7D", 0.8, 658.0, HOLE_Y)];
         assert_eq!(codes(&dets), want(&[("hole2", "7d")]));

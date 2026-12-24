@@ -2,8 +2,9 @@
 //!
 //! Reads saved frames with the neural engine and with the template engine, and grades the neural
 //! HERO cards of the frames whose file name states them. Board cards and every other frame have no
-//! ground truth: they are printed as UNGRADED and never counted. Exits 1 on any wrong read, 2 when
-//! the gate cannot run (so a missing graded frame cannot pass it).
+//! ground truth: they are printed as UNGRADED and never counted. Exits 1 on any wrong read or on any
+//! stated hero card left unread, and 2 when the gate cannot run (so a missing graded frame cannot
+//! pass it).
 //!
 //! Run from the repository root (the spec's template paths are relative to it):
 //!   ORT_DYLIB_PATH=.. cargo run --release -p kestrel-poker --features neural-reader \
@@ -233,5 +234,11 @@ fn main() {
         eprintln!("GATE FAILED: {wrong} wrong read(s)");
         exit(1);
     }
-    println!("GATE PASSED (zero wrong)");
+    // abstaining is never wrong, so a detector that reads nothing must fail here
+    let expected = LABELLED.iter().flat_map(|(_, t)| t).flatten().count();
+    if correct < expected {
+        eprintln!("GATE FAILED: only {correct} of {expected} known hero cards read");
+        exit(1);
+    }
+    println!("GATE PASSED (zero wrong, all {expected} known hero cards read)");
 }
