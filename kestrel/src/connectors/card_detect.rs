@@ -146,8 +146,7 @@ fn decode(out: &[f32], names: &[&str], lb: &Letterbox, conf_floor: f32) -> Vec<D
 }
 
 /// Intersection over union of two `x1, y1, x2, y2` boxes.
-#[cfg(any(feature = "neural-reader", test))]
-fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
+pub(super) fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     let area = |r: [f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
     let inter = area([
         a[0].max(b[0]),
