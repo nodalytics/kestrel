@@ -86,6 +86,20 @@ enum ReconcileState {
     Fail,
 }
 
+/// Result of the clean-start reconciliation (see [`HandTracker::clean_start_state`]). Like a verdict,
+/// but a `Fresh` carries the resolved blind level and dealt-in seat count so the caller can REFRESH
+/// the carried blind anchor from a non-circular (read, or derived-multiway) deal.
+enum CleanStart {
+    /// a positively-reconciled fresh pre-action deal: carries the resolved blinds, the dealt-in seat
+    /// count `n`, and whether the blinds were DERIVED (vs read).
+    Fresh { sb: f64, bb: f64, n: usize, derived: bool },
+    /// the deal could not be fully verified — a felt read was missing/partial, or (heads-up and
+    /// derived) there was no usable blind anchor to reconcile the two blind bets against.
+    Inconclusive,
+    /// a complete invariant was out of tolerance: the frame is not a fresh pre-action deal.
+    Fail,
+}
+
 /// One seat as read on a single frame. `stack`/`bet` are `None` when unread; `in_hand` is
 /// `None` when the fold signal was ambiguous (design §7).
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +169,18 @@ pub struct HandTracker {
     /// from the clean-start bet pattern — the two blind-position bets (config; preserved across
     /// `reset`). Off by default: fail-closed to a blind read. See `clean_start_state`.
     derive_blinds: bool,
+    /// the last VALIDATED blind level `(sb, bb)`, carried across deals as an EXTERNAL anchor so a
+    /// DERIVED heads-up clean start can be reconciled. Heads-up, both dealt-in seats are blinds, so
+    /// nothing internal to a 2-handed frame separates a fresh `[sb, bb]` from a mid-action `[x, y]`
+    /// with `x + y == pot`; the anchor supplies the missing external reference (see
+    /// `clean_start_state`). Set ONLY from a non-circular source — a DERIVED MULTIWAY (`n >= 3`) deal
+    /// (whose non-blind witness validates the derivation) or a READ-blind deal (any seat count) — and
+    /// REFRESHED on each such deal, so it tracks the tournament clock's rising levels (it holds the
+    /// level at the last multiway deal before the table collapsed to heads-up). A derived heads-up
+    /// start reconciles against it but never overwrites it (that would be circular). `None` until a
+    /// level is established. Preserved across `drop_hand` (a within-hand invalidation does not change
+    /// the table's blind level); cleared by `reset` (a fresh tracker / new table).
+    blind_anchor: Option<(f64, f64)>,
     /// the verdict on the most recently observed frame (for the act path's positive-reconciliation
     /// gate; see `FrameOutcome`).
     last_outcome: FrameOutcome,
@@ -202,6 +228,7 @@ impl Default for HandTracker {
             seat_order: Vec::new(),
             chip_tol: DEFAULT_CHIP_TOL,
             derive_blinds: false,
+            blind_anchor: None,
             last_outcome: FrameOutcome::NoHand,
             corroborated_out: BTreeSet::new(),
             out_streak: BTreeMap::new(),
@@ -280,17 +307,30 @@ impl HandTracker {
             // and re-evaluate when a complete clean-start frame arrives; Pass ⇒ a positively
             // reconciled fresh deal, the only frame we baseline a new hand from.
             return match self.clean_start_state(frame) {
-                ReconcileState::Fail => {
+                CleanStart::Fail => {
                     self.drop_hand();
                     FrameOutcome::NoHand
                 }
-                ReconcileState::Inconclusive => {
+                CleanStart::Inconclusive => {
                     // Do not begin a hand off an incomplete deal (would freeze a partial baseline).
                     self.drop_hand();
                     FrameOutcome::Inconclusive
                 }
-                ReconcileState::Pass => {
+                CleanStart::Fresh {
+                    sb,
+                    bb,
+                    n,
+                    derived,
+                } => {
                     self.begin_hand(frame);
+                    // Refresh the carried blind anchor from a NON-CIRCULAR source only: a read-blind
+                    // deal (any `n`), or a DERIVED MULTIWAY (`n >= 3`) deal whose non-blind witness
+                    // validated the derivation. A derived HEADS-UP fresh deal was itself reconciled
+                    // AGAINST the anchor, so it carries no independent level information — never
+                    // overwrite the anchor from it (that would make the carry circular).
+                    if !derived || n >= 3 {
+                        self.blind_anchor = Some((sb, bb));
+                    }
                     FrameOutcome::NewHand
                 }
             };
@@ -448,19 +488,20 @@ impl HandTracker {
     /// action already happened — which an "every nonzero bet is some blind, count ≤ 2" check would
     /// wrongly accept (e.g. heads-up `[bb, bb]`).
     ///
-    /// `Pass` ONLY when the pot, blinds and button were read, EVERY seat's dealt-in status is known,
+    /// `Fresh` ONLY when the pot, blinds and button were read, EVERY seat's dealt-in status is known,
     /// every dealt-in seat's stack+bet were read, ≥2 seats are dealt in, each seat's bet equals its
     /// button-relative expected blind (0 for non-blinds), and the pot check passed. `Inconclusive`
     /// when anything needed is unread OR the tolerance is too coarse to tell the blinds apart. `Fail`
-    /// when a bet or the pot is out of tolerance.
-    fn clean_start_state(&self, f: &FrameState) -> ReconcileState {
+    /// when a bet or the pot is out of tolerance. A `Fresh` carries the resolved blinds and dealt-in
+    /// seat count so the caller can refresh the blind anchor (see [`HandTracker::blind_anchor`]).
+    fn clean_start_state(&self, f: &FrameState) -> CleanStart {
         let Some(pot) = f.pot else {
-            return ReconcileState::Inconclusive;
+            return CleanStart::Inconclusive;
         };
         let tol = self.chip_tol;
         // The button anchors the position check; without it we cannot validate a fresh deal.
         let Some(button) = f.button.as_ref() else {
-            return ReconcileState::Inconclusive;
+            return CleanStart::Inconclusive;
         };
         // Classify every seat; collect the dealt-in seats in table order. A seat shown OUT
         // (`in_hand: false`) is accepted only when POSITIVELY out — a read stack of 0 (busted).
@@ -469,21 +510,21 @@ impl HandTracker {
         let mut dealt: Vec<&SeatFrame> = Vec::new();
         for s in &f.seats {
             match s.in_hand {
-                None => return ReconcileState::Inconclusive, // dealt-in status must be known
+                None => return CleanStart::Inconclusive, // dealt-in status must be known
                 Some(false) => match s.stack {
                     Some(st) if st <= 0.0 => {} // busted: legitimately out of a fresh deal
-                    _ => return ReconcileState::Inconclusive, // folded-but-chipped / unread ⇒ not clean
+                    _ => return CleanStart::Inconclusive, // folded-but-chipped / unread ⇒ not clean
                 },
                 Some(true) => dealt.push(s),
             }
         }
         let n = dealt.len();
         if n < 2 {
-            return ReconcileState::Inconclusive; // a real hand has ≥2 dealt-in seats
+            return CleanStart::Inconclusive; // a real hand has ≥2 dealt-in seats
         }
         // Button-relative blind seats (heads-up: the button IS the small blind).
         let Some(btn) = dealt.iter().position(|s| &s.id == button) else {
-            return ReconcileState::Inconclusive; // button not among the dealt-in seats
+            return CleanStart::Inconclusive; // button not among the dealt-in seats
         };
         let (sb_idx, bb_idx) = if n == 2 {
             (btn, (btn + 1) % n)
@@ -499,47 +540,71 @@ impl HandTracker {
         let (sb, bb, derived) = match (f.sb, f.bb) {
             (Some(sb), Some(bb)) => (sb, bb, false),
             _ if self.derive_blinds => {
-                // A derived clean start needs a NON-BLIND dealt-in seat to witness "no action yet"
-                // (the empty-seat guard below). Heads-up (n == 2) BOTH dealt-in seats are blinds, so
-                // that guard is vacuous — AND the pot cross-check is vacuous too, because ACR's pot is
-                // the sum of the in-front bets, so `pot == sb + bb` holds for ANY reading. Nothing
-                // internal then separates a fresh `[sb, bb]` from a mid-action `[x, y]` with
-                // `x + y == pot` (a 3-bet or limp-raise). Without an external blind anchor that is
-                // unverifiable, so fail closed: decline a derived heads-up start (idle) until a
-                // blind-level anchor carried from a prior validated (3-max) deal is added.
-                if n < 3 {
-                    return ReconcileState::Inconclusive;
-                }
-                let (Some(sb), Some(bb)) = (dealt[sb_idx].bet, dealt[bb_idx].bet) else {
-                    return ReconcileState::Inconclusive; // a blind seat's bet unread ⇒ cannot derive
+                // The two blind-position bets must be read either way to derive.
+                let (Some(rsb), Some(rbb)) = (dealt[sb_idx].bet, dealt[bb_idx].bet) else {
+                    return CleanStart::Inconclusive; // a blind seat's bet unread ⇒ cannot derive
                 };
-                (sb, bb, true)
+                // MULTIWAY (n >= 3): a NON-BLIND dealt-in seat witnesses "no action yet" (the
+                // empty-seat guard below), and the independent guards (sb <= bb, distinctness, pot ==
+                // sb + bb) validate the derivation. HEADS-UP (n == 2) BOTH dealt-in seats are blinds,
+                // so the empty-seat guard is vacuous AND the pot cross-check is vacuous too (ACR's pot
+                // is the sum of the in-front bets, so `pot == sb + bb` holds for ANY reading). Nothing
+                // internal then separates a fresh `[sb, bb]` from a mid-action `[x, y]` with
+                // `x + y == pot` (a limp `[bb, bb]`, a 3-bet `[r, r2]`). The ONLY sound discriminator is
+                // an EXTERNAL blind level: the anchor carried from the last validated multiway deal
+                // ([`blind_anchor`]). Reconcile the two read blind bets against it; WITHOUT a usable
+                // anchor, fail closed (decline, idle) — so an anchor-less derived heads-up start is
+                // still declined, exactly as before.
+                if n == 2 {
+                    let Some((asb, abb)) = self.blind_anchor else {
+                        return CleanStart::Inconclusive; // no anchor ⇒ decline (preserve fail-closed)
+                    };
+                    // The anchor must be a finite, DISTINCT-blind level, or it cannot discriminate a
+                    // fresh `[sb, bb]` from a limp `[bb, bb]`.
+                    if !(asb.is_finite() && abb.is_finite()) || abb - asb <= tol {
+                        return CleanStart::Inconclusive;
+                    }
+                    // The read heads-up blinds must MATCH the anchored level within tolerance. This is
+                    // the external reference that makes the otherwise-circular heads-up derivation
+                    // sound:
+                    //  - a raise/3-bet `[r, r2]` has the button bet `r >= 2*bb > sb`, so `r != asb` ⇒ declined;
+                    //  - a limp `[bb, bb]` has the button bet `== bb > sb == asb` ⇒ declined;
+                    //  - a blind level that CHANGED since the anchor (rose with the clock AFTER the last
+                    //    multiway deal) does not match ⇒ declined. We never GUESS a new level from the
+                    //    ambiguous 2-handed bet pattern; a rise WHILE still multiway is already absorbed
+                    //    because the anchor is refreshed on every validated multiway deal.
+                    if (rsb - asb).abs() > tol || (rbb - abb).abs() > tol {
+                        return CleanStart::Inconclusive;
+                    }
+                }
+                (rsb, rbb, true)
             }
-            _ => return ReconcileState::Inconclusive, // blinds undisplayed and derivation off
+            _ => return CleanStart::Inconclusive, // blinds undisplayed and derivation off
         };
         // The tolerance must sit WELL BELOW the blind scale, or blind-equality is meaningless (a
         // non-blind 0 could read as a blind, or SB as BB). Withhold rather than trust a coarse gate.
         let gap = (bb - sb).abs();
         if !(tol.is_finite() && tol >= 0.0) || tol >= sb || (gap > 0.0 && tol >= gap) {
-            return ReconcileState::Inconclusive;
+            return CleanStart::Inconclusive;
         }
         // Structural guard (replaces the external-value position check that derivation makes
         // circular): the small blind cannot exceed the big blind at a clean pre-action deal.
         if sb > bb + tol {
-            return ReconcileState::Fail;
+            return CleanStart::Fail;
         }
         // Derived clean start requires DISTINCT blinds (a real small blind is strictly below the big
-        // blind). With heads-up already declined above (no non-blind witness), this catches an n>=3
-        // mis-read where the two blind seats read EQUAL (e.g. the SB mis-read as the BB) — a garble,
-        // not a fresh deal. The read-blind path keeps `sb <= bb` (its external blinds catch a limp via
-        // the per-seat check below, and some formats post equal forced bets, which must not be rejected).
+        // blind). For heads-up this is already enforced by the anchor reconciliation above (the
+        // anchor is distinct and the read bets match it); for n>=3 it catches a mis-read where the two
+        // blind seats read EQUAL (e.g. the SB mis-read as the BB) — a garble, not a fresh deal. The
+        // read-blind path keeps `sb <= bb` (its external blinds catch a limp via the per-seat check
+        // below, and some formats post equal forced bets, which must not be rejected).
         if derived && bb - sb <= tol {
-            return ReconcileState::Fail;
+            return CleanStart::Fail;
         }
         let mut sum = 0.0;
         for (i, s) in dealt.iter().enumerate() {
             let (Some(_stack), Some(bet)) = (s.stack, s.bet) else {
-                return ReconcileState::Inconclusive; // a dealt-in seat not fully read
+                return CleanStart::Inconclusive; // a dealt-in seat not fully read
             };
             let expected = if i == sb_idx {
                 sb
@@ -549,15 +614,20 @@ impl HandTracker {
                 0.0 // every non-blind seat must have nothing in front at a clean start
             };
             if (bet - expected).abs() > tol {
-                return ReconcileState::Fail; // wrong/extra chips in front ⇒ not a fresh pre-action deal
+                return CleanStart::Fail; // wrong/extra chips in front ⇒ not a fresh pre-action deal
             }
             sum += bet;
         }
         let ante_total = f.ante.unwrap_or(0.0) * n as f64;
         if (sum + ante_total - pot).abs() <= tol {
-            ReconcileState::Pass
+            CleanStart::Fresh {
+                sb,
+                bb,
+                n,
+                derived,
+            }
         } else {
-            ReconcileState::Fail
+            CleanStart::Fail
         }
     }
 
@@ -1281,6 +1351,131 @@ mod tests {
             ante: None,
         };
         assert_eq!(t.observe(&f), FrameOutcome::NoHand); // distinctness => Fail => drop => NoHand
+        assert_eq!(t.hand_id(), None);
+    }
+
+    /// a clean 3-max preflop with the blinds UNDISPLAYED (derived from bets): button "1" empty
+    /// (the non-blind witness), SB `sb` at button+1 (seat "2"), BB `bb` at button+2 (seat "3").
+    fn three_max_derived(hole: &[&str], sb: f64, bb: f64) -> FrameState {
+        FrameState {
+            seats: vec![
+                seat("1", Some(200.0), Some(0.0), Some(true)), // button, empty witness
+                seat("2", Some(200.0 - sb), Some(sb), Some(true)), // SB
+                seat("3", Some(200.0 - bb), Some(bb), Some(true)), // BB
+            ],
+            board: vec![],
+            hole: hole.iter().map(|s| s.to_string()).collect(),
+            pot: Some(sb + bb),
+            button: Some("1".into()),
+            sb: None,
+            bb: None,
+            ante: None,
+        }
+    }
+
+    /// a clean HEADS-UP preflop with the blinds UNDISPLAYED (derived): seat "3" busted (out),
+    /// button "1" posts the small blind `sb`, seat "2" the big blind `bb`.
+    fn heads_up_derived(hole: &[&str], sb: f64, bb: f64) -> FrameState {
+        FrameState {
+            seats: vec![
+                seat("1", Some(200.0 - sb), Some(sb), Some(true)), // button = SB
+                seat("2", Some(200.0 - bb), Some(bb), Some(true)), // BB
+                seat("3", Some(0.0), Some(0.0), Some(false)),      // busted, out
+            ],
+            board: vec![],
+            hole: hole.iter().map(|s| s.to_string()).collect(),
+            pot: Some(sb + bb),
+            button: Some("1".into()),
+            sb: None,
+            bb: None,
+            ante: None,
+        }
+    }
+
+    #[test]
+    fn derived_heads_up_starts_with_a_carried_anchor() {
+        // Establish the blind level 3-handed (the non-blind button witnesses "no action"), which sets
+        // the carried anchor. When the table collapses to heads-up at the SAME level, the two blind
+        // bets reconcile against that anchor, so the derived heads-up deal starts — the external
+        // reference the 2-handed frame otherwise lacks.
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        assert_eq!(
+            t.observe(&three_max_derived(&["Ah", "Kd"], 5.0, 10.0)),
+            FrameOutcome::NewHand
+        );
+        // seat "3" busts → heads-up at the same 5/10 level, new cards.
+        assert_eq!(
+            t.observe(&heads_up_derived(&["7c", "7d"], 5.0, 10.0)),
+            FrameOutcome::NewHand
+        );
+        assert_eq!(t.hand_id(), Some("2".into()));
+        assert_eq!(t.start_stack("1"), Some(200.0)); // button = SB: 195 + 5
+        assert_eq!(t.start_stack("2"), Some(200.0)); // BB: 190 + 10
+        assert_eq!(t.start_stack("3"), None); // busted, not in the hand
+    }
+
+    #[test]
+    fn derived_heads_up_without_an_anchor_still_declines() {
+        // No prior multiway deal ⇒ no anchor ⇒ the existing fail-closed behaviour is preserved: a
+        // derived heads-up clean start is declined (idle), even a would-be-legit 5/10. (This mirrors
+        // `derived_heads_up_start_is_declined_without_an_anchor`, as a direct guard on the new path.)
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        assert_eq!(
+            t.observe(&heads_up_derived(&["7c", "7d"], 5.0, 10.0)),
+            FrameOutcome::Inconclusive
+        );
+        assert_eq!(t.hand_id(), None);
+    }
+
+    #[test]
+    fn derived_heads_up_rejects_bets_that_mismatch_the_anchor() {
+        // With a 5/10 anchor carried from a multiway deal, a heads-up frame whose blind bets do NOT
+        // match that level is declined (idle): a limp [10,10], a 3-bet [10,30], a mis-scale [5,15], or
+        // a would-be level change [20,40] we refuse to guess. The anchor is a real discriminator, not
+        // a blanket "any heads-up starts once an anchor exists".
+        for (sb, bb) in [(10.0, 10.0), (10.0, 30.0), (5.0, 15.0), (20.0, 40.0)] {
+            let mut t = HandTracker::default().derive_blinds_from_bets(true);
+            assert_eq!(
+                t.observe(&three_max_derived(&["Ah", "Kd"], 5.0, 10.0)),
+                FrameOutcome::NewHand
+            );
+            assert_eq!(
+                t.observe(&heads_up_derived(&["7c", "7d"], sb, bb)),
+                FrameOutcome::Inconclusive,
+                "heads-up [{sb}, {bb}] must not reconcile against a 5/10 anchor"
+            );
+            assert_eq!(t.hand_id(), None);
+        }
+    }
+
+    #[test]
+    fn blind_level_change_between_deals_is_handled() {
+        // The anchor REFRESHES on every validated multiway deal, so it tracks the tournament clock. A
+        // level that rises while still 3-handed is absorbed; the heads-up deal then reconciles against
+        // the CURRENT level, and a STALE level is rejected.
+        let mut t = HandTracker::default().derive_blinds_from_bets(true);
+        // level 1: 5/10 three-handed ⇒ anchor 5/10.
+        assert_eq!(
+            t.observe(&three_max_derived(&["Ah", "Kd"], 5.0, 10.0)),
+            FrameOutcome::NewHand
+        );
+        // level 2: blinds rose to 10/20 while STILL three-handed ⇒ anchor refreshes to 10/20.
+        assert_eq!(
+            t.observe(&three_max_derived(&["2c", "2d"], 10.0, 20.0)),
+            FrameOutcome::NewHand
+        );
+        // collapse to heads-up at the CURRENT 10/20 level ⇒ reconciles against the refreshed anchor.
+        assert_eq!(
+            t.observe(&heads_up_derived(&["9h", "9s"], 10.0, 20.0)),
+            FrameOutcome::NewHand
+        );
+        assert_eq!(t.hand_id(), Some("3".into()));
+        // a heads-up deal at the STALE 5/10 level is NOT accepted against the 10/20 anchor (and the
+        // successful heads-up deal above did not overwrite the anchor down to its own level).
+        assert_eq!(
+            t.observe(&heads_up_derived(&["Js", "Jd"], 5.0, 10.0)),
+            FrameOutcome::Inconclusive
+        );
         assert_eq!(t.hand_id(), None);
     }
 
