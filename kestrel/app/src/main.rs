@@ -66,6 +66,7 @@ enum Then {
     SaveAfterLan,
     Restart,
     ResetTable(i64),
+    RestartSession(i64),
 }
 
 /// message boxes always show plain text: output from kestreld, connector files or the server is never markup
@@ -435,7 +436,7 @@ impl App {
                 }
                 self.refresh_tables();
             }
-            Tag::ResetTable => {
+            Tag::ResetTable | Tag::RestartSession => {
                 if !r.err.is_empty() {
                     self.warn(r.err.clone());
                 } else {
@@ -572,6 +573,11 @@ impl App {
                 format!("/v1/practice/{id}/reset"),
                 json!({}),
                 Tag::ResetTable,
+            ),
+            Then::RestartSession(id) => self.client.post(
+                format!("/v1/sessions/{id}/restart"),
+                json!({}),
+                Tag::RestartSession,
             ),
         }
     }
@@ -762,6 +768,28 @@ impl App {
                         self.ask(
                             format!("Reset practice table #{id}? It stops and starts again with the same settings and fresh stacks. Its hands so far stay in Results."),
                             Then::ResetTable(id),
+                        );
+                    }
+                }
+                // the server says which connectors restart: HTTP and WebSocket study platforms, never desktop or VNC
+                let restartable = self
+                    .selected
+                    .and_then(|id| self.tables.get(&id))
+                    .filter(|t| string(t, "kind") == "session")
+                    .is_some_and(|t| {
+                        let name = string(t, "connector");
+                        self.connectors.iter().any(|c| {
+                            string(c, "name") == name && c.get("restart").and_then(Value::as_bool) == Some(true)
+                        })
+                    });
+                let restart = ui
+                    .add_enabled(restartable, egui::Button::new("Restart session"))
+                    .on_hover_text("Stop this session and start a new one with the same venue, model, solver and hands; its hands are kept");
+                if restart.clicked() {
+                    if let Some(id) = self.selected {
+                        self.ask(
+                            format!("Restart session #{id}? It stops and a new session starts with the same venue, model, solver and number of hands. Its hands so far stay in Results."),
+                            Then::RestartSession(id),
                         );
                     }
                 }

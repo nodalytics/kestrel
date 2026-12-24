@@ -407,7 +407,7 @@ function screenView(t) {
           <div class="stat"><div class="v mono">${hands}${t.target ? `<span style="color:var(--muted);font-size:13px"> / ${t.target}</span>` : ""}</div><div class="l">hands</div></div>
           <div class="stat"><div class="v mono ${total >= 0 ? "win" : "loss"}">${sign(total)} bb</div><div class="l">won${hands ? ` · ${sign(rate)} bb/100` : ""}</div></div>
         </div>${t.luck ? `<div class="engine mono" style="margin:10px 0 0">luck-adjusted ${sign(t.luck.adjusted_bb100)} bb/100 [${sign(t.luck.adjusted_ci95[0])}, ${sign(t.luck.adjusted_ci95[1])}] · variance ÷${(+t.luck.variance_reduction).toFixed(1)}</div>` : ""}${spark(t)}
-        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop after this hand" : `Close · ${esc(t.status)}`}</button></div>
+        <div class="row-end" style="margin-top:12px">${restartButton(t)}<button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop after this hand" : `Close · ${esc(t.status)}`}</button></div>
       </div>
       <div class="panel"><h3>Hands</h3><div class="log">${recent || `<div class="why">No hands yet</div>`}</div></div>
     </div></div>`;
@@ -532,7 +532,7 @@ function table9View(t) {
           <div class="stat"><div class="v mono ${total >= 0 ? "win" : "loss"}">${sign(total)} bb</div><div class="l">won${hands ? ` · ${sign(t.bb100 || 0)} bb/100` : ""}</div></div>
         </div>
         <div class="engine mono" style="margin:10px 0 0">${places.length ? `places ${places.join(" · ")} · mean ${mean.toFixed(2)}` : "no tournament finished yet"}</div>${spark(t)}
-        <div class="row-end" style="margin-top:12px"><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div>
+        <div class="row-end" style="margin-top:12px">${restartButton(t)}<button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div>
       </div>
       <div class="panel"><h3>Hands</h3><div class="log">${recent || `<div class="why">No hands yet</div>`}</div></div>
     </div></div>`;
@@ -914,6 +914,20 @@ async function resetTable(id) {
   const n = upsert(r.id, "practice");
   Object.assign(n, { kind: "practice", model: t.model, target: t.target, status: "playing", players: t.players, human: t.human, match: t.match === undefined ? undefined : null });
   tables.delete(id); current = r.id; setView("screen"); toast(`Reset: table #${r.id}`);
+}
+// only HTTP and WebSocket study platforms restart; the server says which (desktop, VNC and real-money tables never)
+function restartButton(t) {
+  const c = connectors.find(x => x.name === t.connector);
+  return c && c.restart ? `<button class="btn ghost" onclick="restartTable(${t.id})" title="Stop this session and start a new one with the same venue, model, solver and hands (its hands so far are kept)">Restart</button>` : "";
+}
+async function restartTable(id) {
+  const t = tables.get(id); if (!t) return;
+  if (!confirm(`Restart session #${id} on ${t.connector}? It stops and a new session starts with the same venue, model, solver and number of hands. Its hands so far stay in Results.`)) return;
+  const r = await api(`/v1/sessions/${id}/restart`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  if (!r.id) return toast(r.error || "could not restart");
+  const n = upsert(r.id, t.connector);
+  Object.assign(n, { model: t.model, solver: t.solver, target: t.target, players: t.players, table9: t.table9 });
+  tables.delete(id); current = r.id; setView("screen"); toast(`Restarted: session #${r.id}`);
 }
 function closeTab(id) {
   tables.delete(id);

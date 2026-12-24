@@ -22,14 +22,21 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default();
+            eprintln!("kestreld's output:\n{log}");
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 impl Server {
     fn start() -> Server {
+        // the tests in a file run at once: a counter keeps their servers apart where the clock may not
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "kestrel-reset-test-{}-{}",
+            "kestrel-reset-test-{}-{n}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
