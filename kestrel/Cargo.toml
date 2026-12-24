@@ -55,6 +55,11 @@ tempfile = "3"
 # itself (load-dynamic)). `ort/cuda` only compiles in the CUDA provider's registration.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic"], optional = true }
 
+# the card-reader gate needs the neural engine; without the feature the reader would use templates
+[[example]]
+name = "card_read_eval"
+required-features = ["neural-reader"]
+
 [features]
 # the VNC/RFB desktop backend is on by default; `--no-default-features` drops the `vnc` crate and
 # the `type: vnc` transport (the in-guest rustautogui backend is unaffected).
