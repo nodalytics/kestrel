@@ -232,20 +232,20 @@ impl PaperTrade {
     /// The current scoreboard (the caller adds `type`/`table`).
     pub fn snapshot(&self) -> Value {
         let decided = self.agree + self.disagree;
-        let rate = (decided > 0).then(|| self.agree as f64 / decided as f64);
-        let self_ev_mean = (self.decisions > 0).then(|| self.self_ev_sum / self.decisions as f64);
+        let rate = (decided > 0).then_some(self.agree as f64 / decided as f64);
+        let self_ev_mean = (self.decisions > 0).then_some(self.self_ev_sum / self.decisions as f64);
         let bb_per_100 = (self.concordant_hands > 0)
-            .then(|| self.realized_bb / self.concordant_hands as f64 * 100.0);
+            .then_some(self.realized_bb / self.concordant_hands as f64 * 100.0);
         let resolved_rate =
-            (self.decisions > 0).then(|| self.searched as f64 / self.decisions as f64);
-        let population_ev_bb = (self.searched > 0 && self.unsearched > 0).then(|| {
+            (self.decisions > 0).then_some(self.searched as f64 / self.decisions as f64);
+        let population_ev_bb = (self.searched > 0 && self.unsearched > 0).then_some(
             self.searched_ev_sum / self.searched as f64
-                - self.unsearched_ev_sum / self.unsearched as f64
-        });
+                - self.unsearched_ev_sum / self.unsearched as f64,
+        );
         let per_spot_mean_bb =
-            (self.per_spot_n > 0).then(|| self.ev_delta_sum / self.per_spot_n as f64);
+            (self.per_spot_n > 0).then_some(self.ev_delta_sum / self.per_spot_n as f64);
         let per_spot_policy_shift =
-            (self.per_spot_n > 0).then(|| self.policy_shift_sum / self.per_spot_n as f64);
+            (self.per_spot_n > 0).then_some(self.policy_shift_sum / self.per_spot_n as f64);
         json!({
             "hands": self.hands,
             "decisions": self.decisions,
