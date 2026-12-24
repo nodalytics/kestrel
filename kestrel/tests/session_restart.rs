@@ -83,6 +83,10 @@ impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if std::thread::panicking() {
+            let log = std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default();
+            eprintln!("kestreld's output:\n{log}");
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -256,9 +260,14 @@ fn restart_starts_a_platform_session_again_and_keeps_its_hands() {
     // the old session leaves the dashboard; its hands stay in the database, its row ended
     assert_eq!(srv.req("GET", &format!("/v1/sessions/{old}"), None).0, 404);
     let o = srv.db_session(old, "fakebot");
+    let folder = srv.dir.join(format!("out/{old}-fakebot"));
+    let read = |f: &str| std::fs::read_to_string(folder.join(f)).unwrap_or_default();
     assert!(
         o["hands"].as_i64().unwrap_or(0) >= played,
-        "the old session's hands in the database: {o} (it had played {played})"
+        "the old session's hands in the database: {o} (it had played {played}; hands.jsonl has {} lines; \
+         summary.json: {})",
+        read("hands.jsonl").lines().count(),
+        read("summary.json")
     );
     assert!(!o["ended"].is_null(), "the old session ended: {o}");
 
