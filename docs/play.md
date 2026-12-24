@@ -96,3 +96,24 @@ them and your moves at a practice seat. It installs models, checks and adds conn
 Kestrel's settings: ports, LAN access and its token, the default model, 9-max search deals per decision, TexasSolver
 and folders, saved to `settings.json` and applied by restarting the server. It starts Kestrel itself when it isn't
 running. `kestrel-app --tab settings` opens on a tab.
+
+## Restarting a session, resetting a practice table
+
+**Restart a play session** (2026-12-24): Restart beside Stop on a session's panel in the web app, Restart session
+in the desktop app, or `POST /v1/sessions/{id}/restart`. It is a stop and a start: the session ends, and a new one
+starts with the same venue, model, solver and number of hands. The new session has its own id, its own session row
+and hand count, and its own line in Results. The old session's hands stay in history and its row is marked ended.
+The reply is `{"id": new, "restart": old, "config": the request body both were started with}`.
+
+On Slumbot this changes very little. Slumbot has no lasting table: every hand is a fresh deal at 200bb each, with no
+running stacks and no blinds that go up. So there is nothing on Slumbot's side to reset, and Slumbot does not mind;
+a restart looks to it like a new connection playing new hands. The same restart works on the test platforms.
+
+Restart is only for study and bot platforms reached over HTTP or WebSocket. It is refused (400) for a desktop or VNC
+connector, for a connector that says `real_money: true`, and for any transport Kestrel does not recognise; the
+button is not shown for them (`GET /v1/connectors` gives `restart` for each connector). A practice table is not
+restarted either: it has its own Reset.
+
+**Reset a practice table** (Reset in either app, or `POST /v1/practice/{id}/reset`): the same table again with the
+same settings under a new id, so fresh stacks and blinds from the first level. The old table's hands stay in the
+database, as with a restart.

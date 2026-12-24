@@ -492,7 +492,7 @@ struct TableRun {
     wait: Mutex<Wait>,
     wait_cv: Condvar,
     th: Mutex<Option<std::thread::JoinHandle<()>>>,
-    /// a practice table's request body, so a reset starts the same table again (null for platform sessions)
+    /// the request body a table was started with, so a reset or a restart starts the same table again
     config: Mutex<Value>,
 }
 
@@ -1458,7 +1458,8 @@ fn list_connectors(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -
         let mine =
             !c.o.connectors_mine.is_empty() && path_eq(parent_path(&s.path), &c.o.connectors_mine);
         a.push(json!({"name": s.name, "codec": s.codec, "players": s.players, "path": s.path, "hosts": s.hosts,
-                      "env": s.env, "big": s.big, "stack": s.stack, "mine": mine}));
+                      "env": s.env, "big": s.big, "stack": s.stack, "mine": mine,
+                      "restart": restartable(&s).is_ok()}));
     }
     reply(
         res,
@@ -1571,6 +1572,12 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
         reply(res, json!({"error": "need connector (a name)"}), 400);
         return Ok(());
     };
+    session_from(c, ctx, &body, res)
+}
+
+/// a platform session from its request body: start_session, and a restart replaying the body it kept
+fn session_from(c: &Ctx, ctx: &Arc<Ctx>, body: &Value, res: &mut Response) -> Res {
+    let body = body.clone();
     for k in ["model", "solver"] {
         if obj_get(&body, k).is_some_and(|v| !v.is_string()) {
             reply(res, json!({"error": format!("{k} must be a string")}), 400);
@@ -1688,6 +1695,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
             observe,
         )
     });
+    *lock(&t.config) = body.clone();
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": name, "status": "starting", "model": model,
                          "solver": solver, "players": t.players}));
     let (ctx, t2) = (ctx.clone(), t.clone());
@@ -3055,6 +3063,94 @@ fn reset_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
     Ok(())
 }
 
+/// whether a platform session may restart: only a study or bot platform reached over HTTP or WebSocket. A desktop or
+/// VNC table is a real client on someone's screen, and a connector that says it plays for real money is never
+/// restarted unattended; anything this does not recognise is refused (it fails closed)
+fn restartable(spec: &ConnectorSpec) -> Result<(), String> {
+    let tr = &spec.raw["transport"];
+    let ty = tr.get("type").filter(|v| !v.is_null());
+    if ty.is_some_and(|v| !matches!(v.as_str(), Some("http" | "websocket"))) {
+        return Err(format!(
+            "{}: restart is for HTTP and WebSocket platforms, not a desktop or VNC table",
+            spec.name
+        ));
+    }
+    if !contains(tr, "base_url") && !contains(tr, "websocket") {
+        return Err(format!(
+            "{}: restart is for HTTP and WebSocket platforms",
+            spec.name
+        ));
+    }
+    if spec
+        .raw
+        .get("real_money")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    {
+        return Err(format!(
+            "{}: a real-money connector is not restarted",
+            spec.name
+        ));
+    }
+    Ok(())
+}
+
+/// a platform session started again with the same body: the old one stops (its hands stay in the database and its
+/// folder, its session row ended) and a new session gets its own id, count and row. The connector is checked both as
+/// the old session loaded it and as its file reads now, since the new session loads it again by name
+fn restart_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let id = table_id(&req.matches[1]);
+    if id < 0 {
+        reply(res, json!({"error": "table id out of range"}), 400);
+        return Ok(());
+    }
+    let Some(t) = lock(&c.hub.m).tables.get(&id).cloned() else {
+        reply(res, json!({"error": "no such table"}), 404);
+        return Ok(());
+    };
+    if t.kind == "practice" {
+        reply(
+            res,
+            json!({"error": format!("a practice table resets: POST /v1/practice/{id}/reset")}),
+            400,
+        );
+        return Ok(());
+    }
+    let cfg = lock(&t.config).clone();
+    if t.kind != "session" || cfg.is_null() {
+        reply(res, json!({"error": "this table cannot restart"}), 400);
+        return Ok(());
+    }
+    let now = all_connectors(&c.o, None)
+        .into_iter()
+        .find(|s| s.name == t.spec.name);
+    let check = match &now {
+        None => Err(format!("no connector {} now", t.spec.name)),
+        Some(s) => restartable(&t.spec).and_then(|_| restartable(s)),
+    };
+    if let Err(e) = check {
+        reply(res, json!({"error": e}), 400);
+        return Ok(());
+    }
+    t.set_stop();
+    if let Some(h) = lock(&t.th).take() {
+        let _ = h.join(); // its last hand is written and its database session ended before the new one starts
+    }
+    session_from(c, ctx, &cfg, res)?;
+    if res.status != 201 {
+        return Ok(());
+    }
+    let new: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+    lock(&c.hub.m).tables.remove(&id);
+    c.hub
+        .publish(json!({"type": "table", "table": id, "status": "closed"}));
+    reply(
+        res,
+        json!({"id": new["id"], "restart": id, "config": cfg}),
+        201,
+    );
+    Ok(())
+}
+
 fn events(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let number = |v: &str| {
         cpp_stol(v, i64::MIN, i64::MAX)
@@ -3381,6 +3477,14 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         "",
         route(&ctx, stop_session),
     );
+    srv.route_capture(
+        "POST",
+        "/v1/sessions/",
+        digits,
+        (1, usize::MAX),
+        "/restart",
+        route(&ctx, restart_session),
+    );
     srv.route("GET", "/v1/events", route(&ctx, events));
 
     let p = o.port.to_string();
@@ -3496,6 +3600,59 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// restart is for HTTP and WebSocket study platforms only: the shipped desktop and VNC connectors, a declared
+    /// real-money one and an unknown transport type are refused
+    #[test]
+    fn only_http_and_websocket_platforms_restart() {
+        use super::super::connector::load_connector;
+        use super::{restartable, ConnectorSpec};
+        use serde_json::json;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../connectors");
+        for f in [
+            "slumbot",
+            "testplatform",
+            "testplatform-ws",
+            "testplatform-mtt-ws",
+            "pokerpi",
+        ] {
+            let c = load_connector(&format!("{dir}/{f}.yaml")).unwrap();
+            assert!(restartable(&c).is_ok(), "{f} restarts");
+        }
+        let mut desktop = 0;
+        for e in std::fs::read_dir(format!("{dir}/acr-desktop")).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "yaml") {
+                // a desktop file has no codec, so it is read as written rather than loaded as a session connector
+                let raw =
+                    super::super::yaml::from_yaml(&std::fs::read_to_string(&p).unwrap()).unwrap();
+                let c = ConnectorSpec {
+                    raw,
+                    ..Default::default()
+                };
+                assert!(restartable(&c).is_err(), "{} is refused", p.display());
+                desktop += 1;
+            }
+        }
+        assert!(desktop > 0, "the desktop connectors were read");
+        let spec = |raw| ConnectorSpec {
+            name: "x".into(),
+            raw,
+            ..Default::default()
+        };
+        let http = json!({"base_url": "http://127.0.0.1:1/"});
+        assert!(restartable(&spec(json!({"transport": http}))).is_ok());
+        for raw in [
+            json!({"transport": http, "real_money": true}),
+            json!({"transport": http, "real_money": "yes"}),
+            json!({"transport": {"type": "vnc", "host": "h", "base_url": "http://h/"}}),
+            json!({"transport": {"type": "desktop"}}),
+            json!({"transport": {"type": "tcp", "base_url": "http://h/"}}),
+            json!({"transport": {"tcp": "h:1"}}),
+        ] {
+            assert!(restartable(&spec(raw.clone())).is_err(), "{raw} is refused");
+        }
+    }
 
     #[test]
     fn table_ids_continue_after_the_session_folders() {

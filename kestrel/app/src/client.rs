@@ -123,6 +123,7 @@ pub enum Tag {
     Network,
     StopTable,
     ResetTable,
+    RestartSession,
     Act(i64),
     NewSession,
     NewPractice {
