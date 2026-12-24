@@ -33,6 +33,10 @@
 //!     slots:
 //!       board1: [428, 314, 86, 116]  # [x, y, w, h] of each card on screen
 //!       hole1:  [700, 800, 86, 116]
+//!     engine: template               # or `neural` (needs the `neural-reader` build); default template
+//!     model: "cards.onnx"            # neural only: the YOLOv8 card detector
+//!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
+//!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
@@ -73,7 +77,12 @@ use std::collections::HashMap;
 use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
 
-use super::card_vision::{CardConfig, CardRecognizer};
+use super::card_assign::Rect;
+#[cfg(any(feature = "neural-reader", test))]
+use super::card_assign::{assign, BandCfg};
+#[cfg(feature = "neural-reader")]
+use super::card_detect::{CardDetector, Device};
+use super::card_vision::{CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
@@ -473,6 +482,146 @@ pub struct DesktopTransport {
     tracker: Option<HandTracker>,
 }
 
+/// The neural detector is asked for cards from this confidence up, below the emit threshold, so a
+/// weak sighting still holds its position and vetoes a conflicting read.
+#[cfg(any(feature = "neural-reader", test))]
+const NEURAL_DETECT_FLOOR: f32 = 0.25;
+/// A neural card read is emitted from this confidence up.
+#[cfg(any(feature = "neural-reader", test))]
+const NEURAL_CONF_ACCEPT: f32 = 0.5;
+
+/// What finds the cards on a frame for the neural engine: the model, or a stub in tests.
+#[cfg(any(feature = "neural-reader", test))]
+trait CardFinder: Send {
+    fn find(&self, frame: &RgbImage, conf_floor: f32) -> Vec<super::card_detect::Detection>;
+}
+
+#[cfg(feature = "neural-reader")]
+impl CardFinder for CardDetector {
+    fn find(&self, frame: &RgbImage, conf_floor: f32) -> Vec<super::card_detect::Detection> {
+        self.detect(frame, conf_floor)
+    }
+}
+
+/// How cards are read (`cards.engine`).
+enum CardsEngine {
+    /// each card slot's crop is matched against glyph templates
+    Template,
+    /// a detector finds the cards on the whole colour frame; a slot it leaves unread falls back
+    /// to the template
+    #[cfg(any(feature = "neural-reader", test))]
+    Neural {
+        bands: BandCfg,
+        model: Box<dyn CardFinder>,
+    },
+}
+
+/// `cards.engine` and, for `neural`, the `(hole_band, board_band)` rects. `None` is the template
+/// engine.
+fn parse_neural_bands(
+    cards: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Option<(Rect, Rect)>, String> {
+    match cards.get("engine").map(Value::as_str) {
+        None | Some(Some("template")) => return Ok(None),
+        Some(Some("neural")) => {}
+        Some(_) => {
+            return Err(format!(
+                "{name}: cards.engine must be `template` or `neural`"
+            ))
+        }
+    }
+    let band = |key: &str| -> Result<Rect, String> {
+        let bad = || format!("{name}: cards.{key} must be [x, y, w, h] with w and h above 0");
+        let a = cards.get(key).and_then(Value::as_array).ok_or_else(bad)?;
+        let mut rect = [0; 4];
+        if a.len() != rect.len() {
+            return Err(bad());
+        }
+        for (out, v) in rect.iter_mut().zip(a) {
+            *out = get_int(v)?;
+        }
+        if rect[2] <= 0 || rect[3] <= 0 {
+            return Err(bad());
+        }
+        Ok(rect)
+    };
+    Ok(Some((band("hole_band")?, band("board_band")?)))
+}
+
+/// The neural engine for a spec that asks for it, with its model loaded.
+#[cfg(feature = "neural-reader")]
+fn neural_engine(
+    cards: &serde_json::Map<String, Value>,
+    (hole_band, board_band): (Rect, Rect),
+    hole_slots: &[String],
+    board_slots: &[String],
+    name: &str,
+) -> Result<CardsEngine, String> {
+    if hole_slots.is_empty() || board_slots.is_empty() {
+        return Err(format!(
+            "{name}: the neural card engine needs `hole` and `board` slot lists"
+        ));
+    }
+    let path = cards
+        .get("model")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{name}: cards.model missing"))?;
+    let model = CardDetector::load(std::path::Path::new(path), Device::default())
+        .map_err(|e| format!("{name}: {e}"))?;
+    Ok(CardsEngine::Neural {
+        bands: BandCfg {
+            hole_band,
+            board_band,
+            hole_slots: hole_slots.to_vec(),
+            board_slots: board_slots.to_vec(),
+        },
+        model: Box::new(model),
+    })
+}
+
+/// a card read as its `cards.<slot>` entry
+fn card_json(card: &RecognizedCard) -> Value {
+    json!({
+        "rank": card.rank,
+        "suit": card.suit,
+        "code": card.code(),
+        "rank_confidence": card.rank_confidence,
+        "suit_confidence": card.suit_confidence,
+    })
+}
+
+/// A card is in one place only: where `slots` hold the same code, unread all but the best. A
+/// neural read beats a template fallback whatever their scores (they are on different scales, and
+/// the fallback never overrules); within one reader the more confident wins, and a tie drops both.
+#[cfg(any(feature = "neural-reader", test))]
+fn unread_duplicate_cards(doc: &mut Value, slots: &[String], neural: &[String]) {
+    let reads: Vec<(&String, String, (bool, f64))> = slots
+        .iter()
+        .filter_map(|slot| {
+            let card = doc.get("cards")?.get(slot)?;
+            let code = card.get("code")?.as_str()?.to_string();
+            let conf = |key: &str| card.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let sure = conf("rank_confidence").min(conf("suit_confidence"));
+            Some((slot, code, (neural.contains(slot), sure)))
+        })
+        .collect();
+    let beaten: Vec<&String> = reads
+        .iter()
+        .filter(|(slot, code, sure)| {
+            reads
+                .iter()
+                .any(|other| other.0 != *slot && other.1 == *code && other.2 >= *sure)
+        })
+        .map(|read| read.0)
+        .collect();
+    for slot in beaten {
+        for key in ["rank", "suit", "code"] {
+            doc["cards"][slot][key] = Value::Null;
+        }
+    }
+}
+
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
 /// slots and the semantic-shaping config, and turns a captured frame into the state doc
 /// (regions + cards + numbers + players/hole/board). It owns no screen handle, so it runs
@@ -483,6 +632,7 @@ pub struct StateReader {
     regions: HashMap<String, RegionInfo>,
     card_recognizer: Option<CardRecognizer>,
     card_slots: Vec<(String, RegionInfo)>,
+    cards_engine: CardsEngine,
     number_reader: Option<DigitReader>,
     /// number slots, each with the preprocessing style selecting which reader reads it. A
     /// `WhiteItalic` slot (the pot) reads through `italic_number_reader`; all others through
@@ -1226,7 +1376,9 @@ impl StateReader {
         let mut card_recognizer = None;
         let mut card_slots = Vec::new();
         let mut hero_card_slots = std::collections::HashSet::new();
+        let mut neural_bands = None;
         if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
+            neural_bands = parse_neural_bands(cards, name)?;
             let ranks_dir = cards
                 .get("ranks_dir")
                 .and_then(Value::as_str)
@@ -1481,6 +1633,22 @@ impl StateReader {
         let hole_slots = str_list("hole");
         let board_slots = str_list("board");
 
+        let cards_engine = match (neural_bands, tr.get("cards").and_then(Value::as_object)) {
+            #[cfg(feature = "neural-reader")]
+            (Some(bands), Some(cards)) => {
+                neural_engine(cards, bands, &hole_slots, &board_slots, name)?
+            }
+            #[cfg(not(feature = "neural-reader"))]
+            (Some(_), _) => {
+                eprintln!(
+                    "{name}: cards.engine is neural but this build has no neural-reader; \
+                     using the templates"
+                );
+                CardsEngine::Template
+            }
+            _ => CardsEngine::Template,
+        };
+
         // optional frame-based UI matching (button/to_act/finished).
         let ui = parse_ui(tr, name)?;
 
@@ -1488,6 +1656,7 @@ impl StateReader {
             regions,
             card_recognizer,
             card_slots,
+            cards_engine,
             number_reader,
             number_slots,
             italic_number_reader,
@@ -1504,6 +1673,7 @@ impl StateReader {
     /// true when a captured frame is needed (there are card, number, or UI slots to read).
     fn needs_frame(&self) -> bool {
         (self.card_recognizer.is_some() && !self.card_slots.is_empty())
+            || !matches!(self.cards_engine, CardsEngine::Template)
             || (self.number_reader.is_some() && !self.number_slots.is_empty())
             || self.ui.as_ref().is_some_and(UiConfig::has_probe)
     }
@@ -1537,6 +1707,29 @@ impl StateReader {
         self.read_impl(&gray, Some(color))
     }
 
+    /// With the neural engine and a colour frame, write the cards the detector is sure of into
+    /// `doc.cards` and return their slots.
+    fn read_cards_neural(&self, doc: &mut Value, color: Option<&RgbImage>) -> Vec<String> {
+        match (&self.cards_engine, color) {
+            #[cfg(any(feature = "neural-reader", test))]
+            (CardsEngine::Neural { bands, model }, Some(color)) => {
+                let dets = model.find(color, NEURAL_DETECT_FLOOR);
+                assign(&dets, bands, NEURAL_CONF_ACCEPT)
+                    .into_iter()
+                    .map(|(slot, card)| {
+                        doc["cards"][&slot] = card_json(&card);
+                        slot
+                    })
+                    .collect()
+            }
+            _ => {
+                // only the neural engine uses these
+                let _ = (doc, color);
+                Vec::new()
+            }
+        }
+    }
+
     /// turn a captured frame into the state doc. `frame` is grayscale (ranks, numbers, UI); `color`,
     /// when present, is the SAME frame in colour and gates the suit read by pip colour. A slot
     /// outside the frame reads `{error}`; an unreliable read stays `null` — a wrong value is never
@@ -1544,8 +1737,14 @@ impl StateReader {
     fn read_impl(&self, frame: &GrayImage, color: Option<&RgbImage>) -> Value {
         let mut doc = json!({});
         self.read_regions_into(&mut doc);
+        // the slots the neural engine read; every other card slot goes to the templates. No
+        // neural read means "unknown", never "no card there".
+        let neural = self.read_cards_neural(&mut doc, color);
         if let Some(rec) = self.card_recognizer.as_ref() {
             for (name, slot) in &self.card_slots {
+                if neural.contains(name) {
+                    continue;
+                }
                 if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
                     doc["cards"][name] = json!({"error": "slot out of frame bounds"});
                     continue;
@@ -1561,14 +1760,14 @@ impl StateReader {
                 } else {
                     rec.recognize_color(&crop, color_crop.as_ref())
                 };
-                doc["cards"][name] = json!({
-                    "rank": card.rank,
-                    "suit": card.suit,
-                    "code": card.code(),
-                    "rank_confidence": card.rank_confidence,
-                    "suit_confidence": card.suit_confidence,
-                });
+                doc["cards"][name] = card_json(&card);
             }
+        }
+        // the two readers have not seen each other's cards; templates alone stay as they were.
+        #[cfg(any(feature = "neural-reader", test))]
+        if color.is_some() && matches!(self.cards_engine, CardsEngine::Neural { .. }) {
+            let slots = [self.hole_slots.as_slice(), self.board_slots.as_slice()].concat();
+            unread_duplicate_cards(&mut doc, &slots, &neural);
         }
         for (name, slot, style) in &self.number_slots {
             if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
@@ -2639,6 +2838,7 @@ mod shape_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -2682,6 +2882,7 @@ mod shape_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -2787,6 +2988,7 @@ mod ui_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -2878,6 +3080,7 @@ mod ui_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -2925,6 +3128,7 @@ mod ui_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![slot.clone()],
             italic_number_reader: None,
@@ -2949,6 +3153,7 @@ mod ui_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![slot],
             italic_number_reader: None,
@@ -3355,6 +3560,7 @@ mod operate_tests {
             regions: HashMap::new(),
             card_recognizer: None,
             card_slots: vec![],
+            cards_engine: CardsEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3825,5 +4031,220 @@ mod vnc_env_tests {
         )
         .unwrap_err();
         assert!(err.contains("cleartext"), "got: {err}");
+    }
+}
+
+#[cfg(test)]
+mod neural_engine_tests {
+    use super::*;
+    use crate::connectors::card_detect::Detection;
+    use crate::connectors::card_vision::fit_to_canvas;
+    use std::sync::{Arc, Mutex};
+
+    /// A detector that returns fixed detections (as the real one does, only those at or above the
+    /// floor) and records the floors it was asked for.
+    struct Stub {
+        dets: Vec<Detection>,
+        floors: Arc<Mutex<Vec<f32>>>,
+    }
+
+    impl CardFinder for Stub {
+        fn find(&self, _: &RgbImage, conf_floor: f32) -> Vec<Detection> {
+            self.floors.lock().unwrap().push(conf_floor);
+            let seen = self.dets.iter().filter(|d| d.conf >= conf_floor);
+            seen.cloned().collect()
+        }
+    }
+
+    const SLOTS: [(&str, u32, u32); 4] = [
+        ("hole1", 0, 200),
+        ("hole2", 100, 200),
+        ("board1", 0, 0),
+        ("board2", 100, 0),
+    ];
+    const RED: [u8; 3] = [200, 20, 20];
+    const BLACK: [u8; 3] = [10, 10, 10];
+
+    /// A reader whose template recognizer accepts anything inked: a red card reads `Ah`, a black
+    /// one `Ac`, a blank one nothing.
+    fn reader(engine: CardsEngine) -> StateReader {
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let cfg = CardConfig {
+            rank_threshold: 0.0,
+            rank_margin: 0.0,
+            rank_floor: 0.0,
+            rank_clear_margin: 0.0,
+            suit_threshold: 0.0,
+            suit_margin: 0.0,
+            profile: crate::connectors::card_vision::SuitProfile::Simulator,
+        };
+        let m = json!({"hole": ["hole1", "hole2"], "board": ["board1", "board2"]});
+        let mut r = StateReader::from_transport(m.as_object().unwrap(), "t").unwrap();
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("A".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            cfg,
+        ));
+        r.card_slots = SLOTS
+            .iter()
+            .map(|&(n, x, y)| {
+                (
+                    n.to_string(),
+                    RegionInfo {
+                        x,
+                        y,
+                        w: 80,
+                        h: 100,
+                    },
+                )
+            })
+            .collect();
+        r.cards_engine = engine;
+        r
+    }
+
+    fn neural(dets: Vec<Detection>) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
+        let floors = Arc::new(Mutex::new(Vec::new()));
+        let bands = BandCfg {
+            hole_band: [0, 200, 200, 100],
+            board_band: [0, 0, 200, 100],
+            hole_slots: vec!["hole1".into(), "hole2".into()],
+            board_slots: vec!["board1".into(), "board2".into()],
+        };
+        let model = Box::new(Stub {
+            dets,
+            floors: floors.clone(),
+        });
+        (reader(CardsEngine::Neural { bands, model }), floors)
+    }
+
+    /// A white frame with a card (rank and suit ink) drawn in each named slot.
+    fn frame(cards: &[(&str, [u8; 3])]) -> RgbImage {
+        let mut f = RgbImage::from_pixel(200, 300, image::Rgb([255, 255, 255]));
+        for &(name, ink) in cards {
+            let &(_, x, y) = SLOTS.iter().find(|s| s.0 == name).unwrap();
+            for (dx, dy, w, h) in [(6, 4, 10, 18), (8, 28, 18, 18)] {
+                for px in x + dx..x + dx + w {
+                    for py in y + dy..y + dy + h {
+                        f.put_pixel(px, py, image::Rgb(ink));
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    /// A detection centred in a slot.
+    fn det(slot: &str, label: &str, conf: f32) -> Detection {
+        let &(_, x, y) = SLOTS.iter().find(|s| s.0 == slot).unwrap();
+        let (x, y) = (x as f32 + 10.0, y as f32 + 10.0);
+        Detection {
+            label: label.into(),
+            bbox: [x, y, x + 20.0, y + 40.0],
+            conf,
+        }
+    }
+
+    fn keys(v: &Value) -> Vec<String> {
+        v.as_object().unwrap().keys().cloned().collect()
+    }
+
+    #[test]
+    fn neural_engine_emits_same_cards_shape() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        let template = reader(CardsEngine::Template).read_from_rgb(&f);
+        assert_eq!(template["hole"], json!(["Ah"]));
+        assert_eq!(template["board"], json!(["Ac"]));
+        let (r, floors) = neural(vec![det("hole1", "AH", 0.8), det("board1", "AC", 0.9)]);
+        let doc = r.read_from_rgb(&f);
+        assert_eq!(keys(&doc), keys(&template));
+        assert_eq!(keys(&doc["cards"]), keys(&template["cards"]));
+        for slot in ["hole1", "board1"] {
+            assert_eq!(keys(&doc["cards"][slot]), keys(&template["cards"][slot]));
+            for field in ["rank", "suit", "code"] {
+                assert_eq!(doc["cards"][slot][field], template["cards"][slot][field]);
+            }
+        }
+        assert_eq!(
+            doc["cards"]["hole1"]["rank_confidence"],
+            json!(0.8f32 as f64)
+        );
+        assert_eq!(doc["hole"], template["hole"]);
+        assert_eq!(doc["board"], template["board"]);
+        // weak cards are still seen: the detector is asked below the emit threshold
+        assert_eq!(*floors.lock().unwrap(), vec![NEURAL_DETECT_FLOOR]);
+        const { assert!(NEURAL_DETECT_FLOOR < NEURAL_CONF_ACCEPT) };
+    }
+
+    #[test]
+    fn an_abstained_slot_falls_back_to_the_template() {
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        // nothing at all for hole2, then only a sighting too weak to emit
+        for dets in [
+            vec![det("hole1", "KD", 0.8)],
+            vec![det("hole1", "KD", 0.8), det("hole2", "QS", 0.3)],
+        ] {
+            let doc = neural(dets).0.read_from_rgb(&f);
+            // the neural read stands over what the template would say
+            assert_eq!(doc["hole"], json!(["Kd", "Ac"]));
+        }
+    }
+
+    #[test]
+    fn an_empty_neural_result_is_the_template_read_not_an_absence() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        let doc = neural(vec![]).0.read_from_rgb(&f);
+        assert_eq!(doc, reader(CardsEngine::Template).read_from_rgb(&f));
+        assert_eq!(doc["hole"], json!(["Ah"]));
+    }
+
+    #[test]
+    fn a_template_fallback_never_duplicates_a_neural_card() {
+        // the template scores higher than the neural read, and still does not displace it
+        let f = frame(&[("hole2", RED)]);
+        let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
+        assert_eq!(doc["hole"], json!(["Ah"]));
+        assert_eq!(doc["cards"]["hole1"]["code"], json!("Ah"));
+        assert_eq!(doc["cards"]["hole2"]["code"], Value::Null);
+        assert_eq!(doc["cards"]["hole2"]["rank"], Value::Null);
+        assert_eq!(doc["cards"]["hole2"]["suit"], Value::Null);
+        // the same across the hole cards and the board
+        let f = frame(&[("board1", RED)]);
+        let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
+        assert_eq!(doc["hole"], json!(["Ah"]));
+        assert_eq!(doc["board"], json!([]));
+    }
+
+    #[test]
+    fn two_equally_sure_fallbacks_of_one_card_both_abstain() {
+        let f = frame(&[("hole1", RED), ("hole2", RED)]);
+        let doc = neural(vec![]).0.read_from_rgb(&f);
+        assert_eq!(doc["hole"], json!([]));
+    }
+
+    #[test]
+    fn the_grayscale_read_stays_on_the_template() {
+        let f = DynamicImage::ImageRgb8(frame(&[("hole1", RED)])).to_luma8();
+        let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
+        assert_eq!(r.read_from(&f), reader(CardsEngine::Template).read_from(&f));
+        assert!(floors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cards_engine_config_parses() {
+        let parse = |v: Value| parse_neural_bands(v.as_object().unwrap(), "t");
+        assert_eq!(parse(json!({})), Ok(None));
+        assert_eq!(parse(json!({"engine": "template"})), Ok(None));
+        let ok = json!({"engine": "neural", "hole_band": [1, 2, 3, 4], "board_band": [5, 6, 7, 8]});
+        assert_eq!(parse(ok), Ok(Some(([1, 2, 3, 4], [5, 6, 7, 8]))));
+        for bad in [
+            json!({"engine": "nueral"}),
+            json!({"engine": 1}),
+            json!({"engine": "neural", "hole_band": [1, 2, 3, 4]}),
+            json!({"engine": "neural", "hole_band": [1, 2, 0, 4], "board_band": [5, 6, 7, 8]}),
+            json!({"engine": "neural", "hole_band": [1, 2, 3], "board_band": [5, 6, 7, 8]}),
+        ] {
+            assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
     }
 }
