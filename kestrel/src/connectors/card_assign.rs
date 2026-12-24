@@ -8,7 +8,8 @@ use super::card_vision::RecognizedCard;
 /// A screen rect `[x, y, w, h]` in frame pixels, as connector specs write them.
 pub type Rect = [i32; 4];
 
-/// Where the two card groups sit on the frame, and the slot names each fills from left to right.
+/// Where the two card groups sit on the frame, and their slot names from left to right. A band is cut
+/// into one equal-width column per slot, so its x extent must match the slots' positions.
 #[derive(Debug, Clone)]
 pub struct BandCfg {
     pub hole_band: Rect,
@@ -44,22 +45,30 @@ fn parse_label(label: &str) -> Option<(&str, &'static str)> {
 struct Spot<'a> {
     /// The most confident detection.
     best: &'a Detection,
-    /// `None` when the detections name different cards, or one has a label that is not a card. The
-    /// spot still takes its place in the row, so the cards right of it do not shift left.
+    /// All the detections, `best` included.
+    seen: Vec<&'a Detection>,
+    /// `None` when the detections name different cards, or one has a label that is not a card.
     card: Option<(&'a str, &'static str)>,
 }
 
 impl Spot<'_> {
-    fn centre(&self) -> (f32, f32) {
-        let [x1, y1, x2, y2] = self.best.bbox;
-        ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+    /// Whether the spot counts towards column `i` of `n` in `band`. A card sits where its best
+    /// detection is; a disputed one counts wherever any of its detections is, so a dispute across
+    /// a column edge leaves both slots unread.
+    fn occupies(&self, band: Rect, n: usize, i: usize) -> bool {
+        match self.card {
+            Some(_) => column(self.best, band, n) == Some(i),
+            None => self.seen.iter().any(|d| column(d, band, n) == Some(i)),
+        }
     }
+}
 
-    fn is_in(&self, [x, y, w, h]: Rect) -> bool {
-        let (cx, cy) = self.centre();
-        let within = |v: f32, from: i32, len: i32| v >= from as f32 && v < (from + len) as f32;
-        within(cx, x, w) && within(cy, y, h)
-    }
+/// Which of `n` equal columns of the band holds the centre of the box, if it is in the band.
+fn column(d: &Detection, [x, y, w, h]: Rect, n: usize) -> Option<usize> {
+    let [x1, y1, x2, y2] = d.bbox;
+    let (dx, dy) = ((x1 + x2) / 2.0 - x as f32, (y1 + y2) / 2.0 - y as f32);
+    let inside = dx >= 0.0 && dx < w as f32 && dy >= 0.0 && dy < h as f32;
+    (inside && n > 0).then(|| ((dx * n as f32 / w as f32) as usize).min(n - 1))
 }
 
 /// Groups overlapping detections (chains of overlaps included) into one [`Spot`] each.
@@ -82,17 +91,21 @@ fn collapse(dets: &[Detection]) -> Vec<Spot<'_>> {
             let best = *group.iter().max_by(|a, b| a.conf.total_cmp(&b.conf))?;
             let card = parse_label(&best.label)
                 .filter(|&card| group.iter().all(|d| parse_label(&d.label) == Some(card)));
-            Some(Spot { best, card })
+            Some(Spot {
+                best,
+                seen: group,
+                card,
+            })
         })
         .collect()
 }
 
 /// The confidently read cards as `(slot, card)`, hole slots first. A slot left out is unread.
 ///
-/// Within a band the cards fill the slots from left to right; if there are more cards than slots the
-/// least confident are dropped first. A card seen in two places is kept only where it is more
-/// confident. Pass detections from below `conf_accept` too: a weak card keeps its place in the row,
-/// whereas one missing altogether lets the cards right of it move left. An empty result means
+/// A card goes to the slot whose column holds its centre, so a missed card never moves another into
+/// its slot. A slot with detections of different cards is left unread, however unsure some are. A
+/// card seen in two places is kept only where it is more confident. Pass detections from below
+/// `conf_accept` too, so that a weak second opinion can still veto a slot. An empty result means
 /// nothing was read, not that there are no cards.
 pub fn assign(
     dets: &[Detection],
@@ -105,14 +118,25 @@ pub fn assign(
         (cfg.hole_band, &cfg.hole_slots),
         (cfg.board_band, &cfg.board_slots),
     ] {
-        let mut row: Vec<&Spot> = spots.iter().filter(|s| s.is_in(band)).collect();
-        row.sort_by(|a, b| b.best.conf.total_cmp(&a.best.conf));
-        row.truncate(slots.len());
-        row.sort_by(|a, b| a.centre().0.total_cmp(&b.centre().0));
-        read.extend(slots.iter().zip(row).filter_map(|(slot, spot)| {
-            let card = spot.card.filter(|_| spot.best.conf >= conf_accept)?;
-            Some((slot, card, spot.best.conf))
-        }));
+        for (i, slot) in slots.iter().enumerate() {
+            let here: Vec<&Spot> = spots
+                .iter()
+                .filter(|s| s.occupies(band, slots.len(), i))
+                .collect();
+            let Some(best) = here
+                .iter()
+                .map(|s| s.best)
+                .max_by(|a, b| a.conf.total_cmp(&b.conf))
+            else {
+                continue;
+            };
+            let card = here[0]
+                .card
+                .filter(|&card| here.iter().all(|s| s.card == Some(card)));
+            if let Some(card) = card.filter(|_| best.conf >= conf_accept) {
+                read.push((slot, card, best.conf));
+            }
+        }
     }
     read.iter()
         .enumerate()
@@ -192,9 +216,9 @@ mod tests {
         let dets = [
             det("5S", 0.9, 640.0, BOARD_Y),
             det("AH", 0.9, 440.0, BOARD_Y),
-            det("9C", 0.9, 740.0, BOARD_Y),
+            det("9C", 0.9, 830.0, BOARD_Y),
             det("KD", 0.9, 540.0, BOARD_Y),
-            det("10C", 0.9, 690.0, BOARD_Y),
+            det("10C", 0.9, 740.0, BOARD_Y),
         ];
         assert_eq!(
             codes(&dets),
@@ -209,8 +233,15 @@ mod tests {
     }
 
     #[test]
+    fn a_lone_card_keeps_the_slot_of_its_position() {
+        let dets = [det("7D", 0.8, 658.0, HOLE_Y)];
+        assert_eq!(codes(&dets), want(&[("hole2", "7d")]));
+        let dets = [det("5S", 0.9, 640.0, BOARD_Y)];
+        assert_eq!(codes(&dets), want(&[("board3", "5s")]));
+    }
+
+    #[test]
     fn abstains_below_threshold() {
-        // the weak card keeps its place: the one right of it must not move into hole1
         let dets = [det("JH", 0.3, 595.0, HOLE_Y), det("7D", 0.8, 658.0, HOLE_Y)];
         assert_eq!(codes(&dets), want(&[("hole2", "7d")]));
     }
@@ -226,7 +257,7 @@ mod tests {
         // two places
         let dets = [
             det("JH", 0.7, 595.0, HOLE_Y),
-            det("JH", 0.9, 540.0, BOARD_Y),
+            det("JH", 0.9, 440.0, BOARD_Y),
         ];
         assert_eq!(codes(&dets), want(&[("board1", "Jh")]));
         // one place seen twice: one card, not two slots
@@ -252,7 +283,6 @@ mod tests {
     fn abstains_on_overlapping_conflicting_labels() {
         let dets = [det("JH", 0.9, 595.0, HOLE_Y), det("JD", 0.6, 596.0, HOLE_Y)];
         assert!(codes(&dets).is_empty());
-        // the doubtful card keeps its place: the one right of it stays hole2
         let dets = [
             det("JH", 0.9, 595.0, HOLE_Y),
             det("JD", 0.6, 596.0, HOLE_Y),
@@ -262,14 +292,24 @@ mod tests {
     }
 
     #[test]
+    fn abstains_on_both_slots_when_a_conflict_straddles_their_columns() {
+        // centres 639 and 641, either side of the hole columns' edge at 640
+        let dets = [det("JH", 0.9, 628.0, HOLE_Y), det("JD", 0.6, 630.0, HOLE_Y)];
+        assert!(codes(&dets).is_empty());
+        // the same card seen on both sides is still one card
+        let dets = [det("JH", 0.9, 628.0, HOLE_Y), det("JH", 0.6, 630.0, HOLE_Y)];
+        assert_eq!(codes(&dets), want(&[("hole1", "Jh")]));
+    }
+
+    #[test]
     fn more_dets_than_slots() {
-        // a weak stray box left of the hand must not push the real cards along
+        // two different cards in hole1's column, however far apart and however weak one is
         let dets = [
             det("2C", 0.3, 520.0, HOLE_Y),
             det("JH", 0.8, 595.0, HOLE_Y),
             det("7D", 0.78, 658.0, HOLE_Y),
         ];
-        assert_eq!(codes(&dets), want(&[("hole1", "Jh"), ("hole2", "7d")]));
+        assert_eq!(codes(&dets), want(&[("hole2", "7d")]));
     }
 
     #[test]
