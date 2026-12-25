@@ -124,7 +124,7 @@ fn main() {
         solver: "none".into(),
         iters: 500,
         solver_for: "both".into(),
-        gadget: 0,
+        gadget: 1,
     };
     let mut k = 1;
     while k + 1 < args.len() {
