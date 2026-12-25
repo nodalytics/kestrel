@@ -118,6 +118,9 @@ pub(crate) struct Step {
     pub board_n: usize,
 }
 
+/// a line the defence floor has seen: its key, our range on it and the board's strengths
+type FloorLine = (String, Vec<f64>, Vec<f64>);
+
 pub struct HUBlueprint {
     floor_from: f64,
     pub(crate) nodes: Vec<Node>,
@@ -138,7 +141,7 @@ pub struct HUBlueprint {
     // the defence floor's range and strengths for the last few lines: the same for every holding asked at a spot (an
     // off-tree bet maps by our cards, so a spot can have a few lines), and the river's range costs a hand-strength
     // evaluation per holding
-    floor_memo: std::sync::Mutex<Vec<(String, Vec<f64>, Vec<f64>)>>,
+    floor_memo: std::sync::Mutex<Vec<FloorLine>>,
     // the re-solve's gadget values: 0 the opponent's best response to the blueprint, 1 the blueprint's own values
     // (the opponent playing it), 2 none (unsafe)
     pub(crate) gadget: u8,

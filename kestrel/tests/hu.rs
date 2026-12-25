@@ -375,11 +375,11 @@ fn defence_floor_memo_keeps_every_answer() -> Result<(), String> {
     }
     let mut shared = HUBlueprint::new(pack, 0.05, 0.9, None)?;
     let most = spots.iter().map(Vec::len).max().unwrap_or(0);
-    let mut got = vec![vec![String::new(); most]; spots.len()];
+    let mut got: Vec<Vec<String>> = vec![vec![]; spots.len()];
     for k in 0..most {
-        for (j, sp) in spots.iter().enumerate() {
+        for (sp, g) in spots.iter().zip(got.iter_mut()) {
             if let Some(s) = sp.get(k) {
-                got[j][k] = describe(&shared.decide(s, true, 50));
+                g.push(describe(&shared.decide(s, true, 50)));
             }
         }
     }
