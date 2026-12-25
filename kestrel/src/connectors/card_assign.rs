@@ -163,11 +163,40 @@ fn collapse(dets: &[Detection]) -> Vec<Spot<'_>> {
 }
 
 /// What [`assign`] made of a frame's detections. A slot in neither list had none.
+#[derive(Default)]
 pub struct Assigned {
     /// The confidently read cards as `(slot, card)`, hole slots first.
     pub read: Vec<(String, RecognizedCard)>,
     /// Slots that something was detected in, or near, and that were deliberately left unread.
     pub abstained: Vec<String>,
+    /// The board shows more than one row of cards, as on a run-it-twice hand. None of it is read,
+    /// every board slot is in `abstained`, and nothing else may fill them.
+    pub mixed_board: bool,
+}
+
+/// Whether the cards over the board's columns are not all in one row. A run-it-twice hand stacks
+/// the two runouts above and below the flop, about a card index apart, and one of them falls inside
+/// the board band, where it would be read as the board.
+///
+/// Every detection counts, however weak, that lies across the band's width and no more than a band's
+/// height above or below it, hero's cards apart. Any of them outside the band, or two of them out of
+/// line by more than half a card index, makes the board mixed.
+fn mixed_board(dets: &[Detection], cfg: &BandCfg) -> bool {
+    let [x, y, w, h] = cfg.board_band.map(|v| v as f32);
+    let (mut top, mut bottom, mut index) = (f32::MAX, f32::MIN, f32::MAX);
+    for d in dets {
+        let [x1, y1, x2, y2] = d.bbox;
+        let (cx, cy) = ((x1 + x2) / 2.0, (y1 + y2) / 2.0);
+        let near = (x..x + w).contains(&cx) && (y - h..y + 2.0 * h).contains(&cy);
+        if !near || position(d, cfg.hole_band, 1).is_some() {
+            continue;
+        }
+        if !(y..y + h).contains(&cy) {
+            return true;
+        }
+        (top, bottom, index) = (top.min(cy), bottom.max(cy), index.min(y2 - y1));
+    }
+    bottom - top > index / 2.0
 }
 
 /// Puts each detected card in its slot, or abstains.
@@ -176,7 +205,8 @@ pub struct Assigned {
 /// its slot; a centre near a column edge leaves the slots on both sides unread. A slot with detections of different cards is left unread, however unsure some are. A
 /// card seen in two places is kept only where it is more confident. Pass detections from below
 /// `conf_accept` too, so that a weak second opinion can still veto a slot. An empty result means
-/// nothing was read, not that there are no cards.
+/// nothing was read, not that there are no cards. A board in two rows ([`Assigned::mixed_board`])
+/// is not read at all.
 pub fn assign(dets: &[Detection], cfg: &BandCfg, conf_accept: f32) -> Assigned {
     let spots = collapse(dets);
     let mut abstained = Vec::new();
@@ -226,9 +256,17 @@ pub fn assign(dets: &[Detection], cfg: &BandCfg, conf_accept: f32) -> Assigned {
         };
         cards.push((slot.clone(), card));
     }
+    // last, so that it only ever takes reads away
+    let mixed_board = mixed_board(dets, cfg);
+    if mixed_board {
+        cards.retain(|(slot, _)| !cfg.board_slots.contains(slot));
+        abstained.retain(|slot| !cfg.board_slots.contains(slot));
+        abstained.extend_from_slice(&cfg.board_slots);
+    }
     Assigned {
         read: cards,
         abstained,
+        mixed_board,
     }
 }
 
@@ -467,6 +505,100 @@ mod tests {
             det("7D", 0.78, 658.0, HOLE_Y),
         ];
         assert_eq!(codes(&dets), want(&[("hole2", "7d")]));
+    }
+
+    /// The ACR board as measured on a run-it-twice hand: the shared flop stays in the board row
+    /// (index centres at y 343) and the two turns and rivers are stacked above (284) and below
+    /// (404) it. The lower ones fall inside the board band.
+    fn rit_cfg() -> BandCfg {
+        BandCfg {
+            hole_band: [594, 548, 134, 72],
+            board_band: [428, 312, 425, 120],
+            ..cfg()
+        }
+    }
+
+    /// A card index box of the measured size around `(x, y)`.
+    fn index(label: &str, x: f32, y: f32) -> Detection {
+        Detection {
+            label: label.into(),
+            bbox: [x - 14.0, y - 29.0, x + 14.0, y + 29.0],
+            conf: 0.96,
+        }
+    }
+
+    fn flop() -> Vec<Detection> {
+        vec![
+            index("7H", 442.0, 343.0),
+            index("4S", 527.0, 344.0),
+            index("9H", 612.0, 343.0),
+        ]
+    }
+
+    /// Nothing on the board is read and all its slots are reported unread.
+    fn assert_board_abstains(dets: &[Detection]) {
+        let got = assign(dets, &rit_cfg(), ACCEPT);
+        assert!(got.mixed_board);
+        assert!(got.read.iter().all(|(slot, _)| slot.starts_with("hole")));
+        for slot in &rit_cfg().board_slots {
+            let n = got.abstained.iter().filter(|s| *s == slot).count();
+            assert_eq!(n, 1, "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_second_runout_abstains_the_whole_board() {
+        let (two, eight) = (index("2H", 697.0, 284.0), index("8S", 782.0, 286.0));
+        let (five, seven) = (index("5C", 697.0, 404.0), index("7C", 782.0, 404.0));
+        // the hand as it was dealt: first turn, first river, second turn, second river
+        let mut dets = flop();
+        for card in [&two, &eight, &five, &seven] {
+            dets.push(card.clone());
+            assert_board_abstains(&dets);
+        }
+        // the lower row is out of line with the flop, whether or not the upper one is seen
+        let mut dets = flop();
+        dets.push(five.clone());
+        assert_board_abstains(&dets);
+        // two whole rows, neither shared, and the upper one is above the band
+        assert_board_abstains(&[index("2H", 442.0, 284.0), index("5C", 442.0, 404.0)]);
+        // the hero's cards are still read
+        let mut dets = flop();
+        dets.extend([five, two, index("AS", 627.0, 575.0)]);
+        let got = assign(&dets, &rit_cfg(), ACCEPT);
+        assert_eq!(got.read.len(), 1);
+        assert_eq!(got.read[0].0, "hole1");
+    }
+
+    #[test]
+    fn a_second_row_seen_only_weakly_still_abstains() {
+        let mut dets = flop();
+        dets.push(Detection {
+            conf: 0.3,
+            ..index("2H", 697.0, 284.0)
+        });
+        assert_board_abstains(&dets);
+    }
+
+    #[test]
+    fn one_row_is_not_taken_for_two_runouts() {
+        let mut dets = flop();
+        dets.extend([index("2H", 697.0, 345.0), index("8S", 782.0, 341.0)]);
+        // other players' shown cards, beside and below the board, and the hero's
+        dets.extend([
+            index("10H", 308.0, 536.0),
+            index("QD", 865.0, 536.0),
+            index("KD", 700.0, 120.0),
+            index("AS", 627.0, 575.0),
+        ]);
+        for n in [3, 4, 5] {
+            let mut board = dets[..n].to_vec();
+            board.extend_from_slice(&dets[5..]);
+            let got = assign(&board, &rit_cfg(), ACCEPT);
+            assert!(!got.mixed_board, "{n}");
+            let on_board = got.read.iter().filter(|r| r.0.starts_with("board"));
+            assert_eq!(on_board.count(), n);
+        }
     }
 
     #[test]

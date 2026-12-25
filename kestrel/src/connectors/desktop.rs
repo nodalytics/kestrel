@@ -43,6 +43,9 @@
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
 //!                                    #   (one near a column edge is not read); bands must not
 //!                                    #   overlap or leave the frame, 24 px a column or more
+//!                                    #   Cards in a second row above or below the board's (run
+//!                                    #   it twice) leave the whole board unknown, so no band
+//!                                    #   should reach another player's shown cards
 //!     corroboration: rank_gate       # neural only. `rank_gate` (default): a card is read only if
 //!                                    #   the template reads the same rank; the suit is the
 //!                                    #   detector's, if it has the colour of the pip on screen.
@@ -96,9 +99,9 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "neural-reader")]
 use super::card_assign::check_bands;
-use super::card_assign::Rect;
 #[cfg(any(feature = "neural-reader", test))]
 use super::card_assign::{assign, BandCfg};
+use super::card_assign::{Assigned, Rect};
 #[cfg(feature = "neural-reader")]
 use super::card_detect::{CardDetector, Device};
 use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
@@ -1947,12 +1950,8 @@ impl StateReader {
         self.read_impl(&gray, Some(color), Some(history))
     }
 
-    /// With the neural engine and a colour frame, the cards the detector is sure of, as
-    /// `(slot, card)`, then the slots it abstained on.
-    fn read_cards_neural(
-        &self,
-        color: Option<&RgbImage>,
-    ) -> (Vec<(String, RecognizedCard)>, Vec<String>) {
+    /// With the neural engine and a colour frame, what the detector's cards make of the slots.
+    fn read_cards_neural(&self, color: Option<&RgbImage>) -> Assigned {
         match (&self.cards_engine, color) {
             #[cfg(any(feature = "neural-reader", test))]
             // bands that do not fit were not measured on this screen: the detector cannot read it
@@ -1960,8 +1959,7 @@ impl StateReader {
                 if bands.fits(color.width(), color.height()) =>
             {
                 let dets = model.find(color, NEURAL_DETECT_FLOOR);
-                let assigned = assign(&dets, bands, NEURAL_CONF_ACCEPT);
-                (assigned.read, assigned.abstained)
+                assign(&dets, bands, NEURAL_CONF_ACCEPT)
             }
             _ => {
                 #[cfg(any(feature = "neural-reader", test))]
@@ -1976,7 +1974,7 @@ impl StateReader {
                 }
                 // only the neural engine uses this
                 let _ = color;
-                (Vec::new(), Vec::new())
+                Assigned::default()
             }
         }
     }
@@ -2007,7 +2005,11 @@ impl StateReader {
         // under corroboration the templates read every card slot and only confirm; otherwise a
         // neural read stands and the other slots go to the templates. No neural read means
         // "unknown", never "no card there".
-        let (neural, abstained) = self.read_cards_neural(color);
+        let Assigned {
+            read: neural,
+            abstained,
+            mixed_board,
+        } = self.read_cards_neural(color);
         let gate = self.corroboration();
         if gate.is_none() {
             for (slot, card) in &neural {
@@ -2047,6 +2049,12 @@ impl StateReader {
                     }
                     None => card_json(&card),
                 };
+            }
+        }
+        // on a run-it-twice hand a board slot's template can read either runout
+        if mixed_board {
+            for slot in &self.board_slots {
+                unread_card(&mut doc, slot);
             }
         }
         // a slot the detector saw something in and nothing was emitted for is not an empty one
@@ -4637,6 +4645,50 @@ mod neural_engine_tests {
             assert_eq!(doc["cards"][slot].get("abstained"), None, "{slot}");
         }
         assert_eq!(doc["board"], json!([]));
+    }
+
+    /// A second row of board cards, under the first: a run-it-twice hand.
+    fn second_runout() -> Vec<Detection> {
+        let mut low = det("board2", "AS", 0.9);
+        low.bbox[1] += 45.0;
+        low.bbox[3] += 45.0;
+        vec![det("board1", "AH", 0.9), low]
+    }
+
+    #[test]
+    fn a_second_runout_leaves_the_board_unknown_whatever_the_templates_read() {
+        let f = frame(&[("hole1", RED), ("board1", RED), ("board2", BLACK)]);
+        for mode in [
+            Corroboration::RankGate,
+            Corroboration::FullAgree,
+            Corroboration::Off,
+        ] {
+            let mut dets = second_runout();
+            dets.push(det("hole1", "AD", 0.9));
+            let doc = neural_with(dets, mode).0.read_from_rgb(&f);
+            assert_unread(&doc, "board1");
+            assert_unread(&doc, "board2");
+            assert_eq!(doc["board"], Value::Null, "{mode:?}");
+        }
+        // the hole cards are read as before
+        let mut dets = second_runout();
+        dets.push(det("hole1", "AD", 0.9));
+        assert_eq!(neural(dets).0.read_from_rgb(&f)["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn a_second_runout_restarts_the_stability_count() {
+        let f = frame(&[("board1", RED)]);
+        let (mut one, _) = neural(vec![det("board1", "AH", 0.9)]);
+        let (mut two, _) = neural(second_runout());
+        one.stability = 2;
+        two.stability = 2;
+        // one clean read since the second row: not yet two running
+        let mut history = CardHistory::default();
+        one.read_next_from_rgb(&f, &mut history);
+        two.read_next_from_rgb(&f, &mut history);
+        let doc = one.read_next_from_rgb(&f, &mut history);
+        assert_unread(&doc, "board1");
     }
 
     #[test]
