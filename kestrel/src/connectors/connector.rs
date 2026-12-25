@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::json_util::{contains, get_i64, pairs, parse, size, value_i64, value_int, value_str};
-use super::model_fetch::url_host;
+use super::model_fetch::{check_transport_paths, url_host};
 use super::yaml::from_yaml;
 use crate::core::random::std_sort;
 
@@ -231,10 +231,11 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
             } else {
                 "desktop: this computer's screen, mouse and keyboard".to_string()
             });
+        let model = tr.get("cards").and_then(|cards| cards.get("model"));
+        // a path on another machine (UNC) would be an undisclosed host
+        check_transport_paths(tr).map_err(|e| format!("{}: {e}", c.name))?;
         // a card model named by URL is downloaded from there: disclose that host too
-        if let Some(url) = tr
-            .get("cards")
-            .and_then(|cards| cards.get("model"))
+        if let Some(url) = model
             .and_then(|model| model.get("url"))
             .and_then(Value::as_str)
         {

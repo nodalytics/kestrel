@@ -156,7 +156,7 @@ fn main() {
         let doc = neural.read_from_rgb(&frame);
         let base = template.read_from_rgb(&frame);
         let dets = detector.detect(&frame, DETECT_FLOOR);
-        let detector_only = assign(&dets, &bands, CONF_ACCEPT);
+        let detector_only = assign(&dets, &bands, CONF_ACCEPT).read;
         let truth = LABELLED.iter().find(|(n, _)| *n == name).map(|(_, t)| *t);
 
         println!(

@@ -37,8 +37,12 @@
 //!     model: "cards.onnx"            # neural only: the YOLOv8 card detector, a local path, or
 //!                                    #   {url: "https://...", sha256: "..."}: fetched once, checked;
 //!                                    #   a public address and no redirects
+//!                                    # KESTREL_CARDS_ENGINE and KESTREL_CARDS_MODEL (a path),
+//!                                    #   when set, override `engine` and `model`
 //!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
+//!                                    #   (one near a column edge is not read); bands must not
+//!                                    #   overlap or leave the frame, 24 px a column or more
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
@@ -81,6 +85,8 @@ use std::path::{Path, PathBuf};
 use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
 
+#[cfg(feature = "neural-reader")]
+use super::card_assign::check_bands;
 use super::card_assign::Rect;
 #[cfg(any(feature = "neural-reader", test))]
 use super::card_assign::{assign, BandCfg};
@@ -91,8 +97,9 @@ use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
+use super::model_fetch::check_transport_paths;
 #[cfg(any(feature = "neural-reader", test))]
-use super::model_fetch::ensure_model;
+use super::model_fetch::{check_local_path, ensure_model};
 use super::ui_vision::UiMatcher;
 #[cfg(feature = "neural-reader")]
 use crate::core::models::default_models_dir;
@@ -558,7 +565,25 @@ fn parse_neural_bands(
     Ok(Some((band("hole_band")?, band("board_band")?)))
 }
 
-/// The file `cards.model` names: a local path as it stands, or `{url, sha256}`, fetched into
+/// The `cards` section with `KESTREL_CARDS_ENGINE` and `KESTREL_CARDS_MODEL` put over its `engine`
+/// and `model`. An unset or empty variable leaves the file's value.
+fn cards_with_env(
+    cards: &serde_json::Map<String, Value>,
+    var: impl Fn(&str) -> Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut cards = cards.clone();
+    for (key, name) in [
+        ("engine", "KESTREL_CARDS_ENGINE"),
+        ("model", "KESTREL_CARDS_MODEL"),
+    ] {
+        if let Some(value) = var(name).filter(|v| !v.is_empty()) {
+            cards.insert(key.into(), Value::String(value));
+        }
+    }
+    cards
+}
+
+/// The file `cards.model` names: a local path ([`check_local_path`]), or `{url, sha256}`, fetched into
 /// `cache_dir` and checked against the hash.
 #[cfg(any(feature = "neural-reader", test))]
 fn card_model_path(
@@ -569,7 +594,10 @@ fn card_model_path(
     let bad = || format!("{name}: cards.model must be a path or {{url, sha256}}");
     match cards.get("model") {
         None => Err(format!("{name}: cards.model missing")),
-        Some(Value::String(path)) => Ok(PathBuf::from(path)),
+        Some(Value::String(path)) => {
+            check_local_path("cards.model", path).map_err(|e| format!("{name}: {e}"))?;
+            Ok(PathBuf::from(path))
+        }
         Some(model) => {
             let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
             ensure_model(field("url")?, field("sha256")?, cache_dir, false)
@@ -592,17 +620,19 @@ fn neural_engine(
             "{name}: the neural card engine needs `hole` and `board` slot lists"
         ));
     }
+    let bands = BandCfg {
+        hole_band,
+        board_band,
+        hole_slots: hole_slots.to_vec(),
+        board_slots: board_slots.to_vec(),
+    };
+    check_bands(&bands).map_err(|e| format!("{name}: {e}"))?;
     // beside the installed models, not among them
     let cache_dir = Path::new(&default_models_dir()).with_file_name("card-models");
     let path = card_model_path(cards, &cache_dir, name)?;
     let model = CardDetector::load(&path, Device::default()).map_err(|e| format!("{name}: {e}"))?;
     Ok(CardsEngine::Neural {
-        bands: BandCfg {
-            hole_band,
-            board_band,
-            hole_slots: hole_slots.to_vec(),
-            board_slots: board_slots.to_vec(),
-        },
+        bands,
         model: Box::new(model),
     })
 }
@@ -646,6 +676,7 @@ fn unread_duplicate_cards(doc: &mut Value, slots: &[String], neural: &[String]) 
         for key in ["rank", "suit", "code"] {
             doc["cards"][slot][key] = Value::Null;
         }
+        doc["cards"][slot]["abstained"] = json!(true);
     }
 }
 
@@ -788,6 +819,9 @@ impl DesktopTransport {
         let tr = tr
             .as_object()
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
+        // before a template is loaded or a host connected to
+        check_transport_paths(&Value::Object(tr.clone()))
+            .map_err(|e| format!("{}: {e}", spec.name))?;
 
         // choose the backend: `type: vnc` captures/injects over RFB from outside the guest
         // (ScreenShield-immune, behind the optional `vnc` cargo feature); anything else is the
@@ -1377,6 +1411,8 @@ impl StateReader {
         tr: &serde_json::Map<String, Value>,
         name: &str,
     ) -> Result<StateReader, String> {
+        // before anything is opened: covers the card, digit and UI template folders
+        check_transport_paths(&Value::Object(tr.clone())).map_err(|e| format!("{name}: {e}"))?;
         let mut regions = HashMap::new();
         if let Some(regs) = tr.get("regions").and_then(Value::as_object) {
             for (rname, r) in regs.iter() {
@@ -1404,7 +1440,13 @@ impl StateReader {
         let mut card_slots = Vec::new();
         let mut hero_card_slots = std::collections::HashSet::new();
         let mut neural_bands = None;
-        if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
+        // the card engine and model may come from the environment
+        let cards_cfg = tr.get("cards").and_then(Value::as_object).map(|cards| {
+            cards_with_env(cards, |key| {
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            })
+        });
+        if let Some(cards) = cards_cfg.as_ref() {
             neural_bands = parse_neural_bands(cards, name)?;
             let ranks_dir = cards
                 .get("ranks_dir")
@@ -1660,7 +1702,7 @@ impl StateReader {
         let hole_slots = str_list("hole");
         let board_slots = str_list("board");
 
-        let cards_engine = match (neural_bands, tr.get("cards").and_then(Value::as_object)) {
+        let cards_engine = match (neural_bands, cards_cfg.as_ref()) {
             #[cfg(feature = "neural-reader")]
             (Some(bands), Some(cards)) => {
                 neural_engine(cards, bands, &hole_slots, &board_slots, name)?
@@ -1735,24 +1777,44 @@ impl StateReader {
     }
 
     /// With the neural engine and a colour frame, write the cards the detector is sure of into
-    /// `doc.cards` and return their slots.
-    fn read_cards_neural(&self, doc: &mut Value, color: Option<&RgbImage>) -> Vec<String> {
+    /// `doc.cards`. Returns their slots, then the slots it abstained on.
+    fn read_cards_neural(
+        &self,
+        doc: &mut Value,
+        color: Option<&RgbImage>,
+    ) -> (Vec<String>, Vec<String>) {
         match (&self.cards_engine, color) {
             #[cfg(any(feature = "neural-reader", test))]
-            (CardsEngine::Neural { bands, model }, Some(color)) => {
+            // bands that do not fit were not measured on this screen: the templates read it
+            (CardsEngine::Neural { bands, model }, Some(color))
+                if bands.fits(color.width(), color.height()) =>
+            {
                 let dets = model.find(color, NEURAL_DETECT_FLOOR);
-                assign(&dets, bands, NEURAL_CONF_ACCEPT)
+                let assigned = assign(&dets, bands, NEURAL_CONF_ACCEPT);
+                let read = assigned
+                    .read
                     .into_iter()
                     .map(|(slot, card)| {
                         doc["cards"][&slot] = card_json(&card);
                         slot
                     })
-                    .collect()
+                    .collect();
+                (read, assigned.abstained)
             }
             _ => {
+                #[cfg(any(feature = "neural-reader", test))]
+                if matches!(self.cards_engine, CardsEngine::Neural { .. }) && color.is_some() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        eprintln!(
+                            "kestrel: cards.hole_band/board_band do not fit inside the frame; \
+                             reading cards with the templates"
+                        );
+                    });
+                }
                 // only the neural engine uses these
                 let _ = (doc, color);
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         }
     }
@@ -1766,7 +1828,7 @@ impl StateReader {
         self.read_regions_into(&mut doc);
         // the slots the neural engine read; every other card slot goes to the templates. No
         // neural read means "unknown", never "no card there".
-        let neural = self.read_cards_neural(&mut doc, color);
+        let (neural, abstained) = self.read_cards_neural(&mut doc, color);
         if let Some(rec) = self.card_recognizer.as_ref() {
             for (name, slot) in &self.card_slots {
                 if neural.contains(name) {
@@ -1788,6 +1850,12 @@ impl StateReader {
                     rec.recognize_color(&crop, color_crop.as_ref())
                 };
                 doc["cards"][name] = card_json(&card);
+            }
+        }
+        // a slot the detector abstained on is not an empty one, whatever the template made of it
+        for slot in abstained {
+            if slot_code(&doc["cards"], &slot).is_none() {
+                doc["cards"][&slot]["abstained"] = json!(true);
             }
         }
         // the two readers have not seen each other's cards; templates alone stay as they were.
@@ -1863,7 +1931,7 @@ impl StateReader {
             doc["hole"] = hole;
         }
         if !self.board_slots.is_empty() {
-            let board = shape_card_group(doc.get("cards").unwrap_or(&null), &self.board_slots);
+            let board = shape_board(doc.get("cards").unwrap_or(&null), &self.board_slots);
             doc["board"] = board;
         }
         // frame-based UI state (button/to_act/finished): emitted ONLY for a spec with a `ui:`
@@ -1938,18 +2006,42 @@ fn shape_players(numbers: &Value, seats: &[SeatCfg]) -> Value {
 fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
     let arr: Vec<Value> = slots
         .iter()
-        .filter_map(|slot| {
-            let c = cards.get(slot)?;
-            let rank_ok = c.get("rank").is_some_and(|v| !v.is_null());
-            let suit_ok = c.get("suit").is_some_and(|v| !v.is_null());
-            if rank_ok && suit_ok {
-                c.get("code").filter(|v| v.is_string()).cloned()
-            } else {
-                None
-            }
-        })
+        .filter_map(|slot| slot_code(cards, slot))
         .collect();
     Value::Array(arr)
+}
+
+/// A slot's card code, when both rank and suit were read.
+fn slot_code(cards: &Value, slot: &str) -> Option<Value> {
+    let c = cards.get(slot)?;
+    let read = |key: &str| c.get(key).is_some_and(|v| !v.is_null());
+    if read("rank") && read("suit") {
+        c.get("code").filter(|v| v.is_string()).cloned()
+    } else {
+        None
+    }
+}
+
+/// The board's codes, or `null` (unknown) when the street on the table cannot be told: a slot after
+/// the fully read ones shows a card (a partial read, an error, an abstention), or only one or two
+/// read, which no street has. Cards are dealt left to right, so anything less than that would report
+/// an earlier street than the real one.
+fn shape_board(cards: &Value, slots: &[String]) -> Value {
+    let prefix: Vec<Value> = slots
+        .iter()
+        .map_while(|slot| slot_code(cards, slot))
+        .collect();
+    let occupied = |slot: &String| {
+        cards.get(slot).is_some_and(|c| {
+            let set = |key: &str| c.get(key).is_some_and(|v| !v.is_null());
+            set("rank") || set("suit") || set("error") || set("abstained")
+        })
+    };
+    if matches!(prefix.len(), 1 | 2) || slots[prefix.len()..].iter().any(occupied) {
+        Value::Null
+    } else {
+        Value::Array(prefix)
+    }
 }
 
 // ---- action-log synthesis bridge (Phase 1b-ii, M2) -----------------------
@@ -2053,11 +2145,13 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    with the felt, the hand/actions are WITHHELD (null `hand`, empty `actions`) so the session
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
-    let fs = FrameState::parse(doc);
-    if matches!(
-        tracker.observe(&fs),
-        FrameOutcome::NewHand | FrameOutcome::Reconciled
-    ) {
+    // an unknown board would parse as an empty one, i.e. pre-flop: the tracker does not see it
+    let outcome = if board_unknown(doc) {
+        tracker.skip_frame()
+    } else {
+        tracker.observe(&FrameState::parse(doc))
+    };
+    if matches!(outcome, FrameOutcome::NewHand | FrameOutcome::Reconciled) {
         // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
         // hand/actions the session may act on.
         doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
@@ -2623,10 +2717,17 @@ fn finished_flag(doc: &Value) -> Option<bool> {
     doc.get("finished").and_then(Value::as_bool)
 }
 
+/// the reader could not tell which street is on the table ([`shape_board`]).
+fn board_unknown(doc: &Value) -> bool {
+    doc.get("board").is_some_and(Value::is_null)
+}
+
 /// refuse to act when we can SEE it is not hero's turn. When the turn signal is absent (the spec
 /// does not read it yet) we cannot tell, so we proceed — the verify-after-act still gates success.
 fn can_act_now(before: &Value) -> Result<(), String> {
-    if to_act_flag(before) == Some(false) {
+    if board_unknown(before) {
+        Err("the board did not read in full, so the street is unknown".into())
+    } else if to_act_flag(before) == Some(false) {
         Err("not hero's turn (the action bar is not shown)".into())
     } else {
         Ok(())
@@ -3486,6 +3587,27 @@ mod operate_tests {
     }
 
     #[test]
+    fn an_unknown_board_is_never_acted_on_or_tracked() {
+        assert!(can_act_now(&json!({"to_act": true, "board": null})).is_err());
+        assert!(can_act_now(&json!({"to_act": true, "board": []})).is_ok());
+        let mut tracker = HandTracker::default();
+        let preflop = shaped_preflop(100.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        let mut first = preflop.clone();
+        emit_tracker(&mut first, &mut tracker);
+        assert_eq!(first["hand"], json!("1"));
+        let mut gapped = preflop.clone();
+        gapped["board"] = Value::Null;
+        emit_tracker(&mut gapped, &mut tracker);
+        assert_eq!(gapped["hand"], Value::Null);
+        assert_eq!(gapped["actions"], json!([]));
+        assert!(!act_outcome_ok(tracker.last_outcome()));
+        // the hand is still there once the board reads again
+        let mut again = preflop.clone();
+        emit_tracker(&mut again, &mut tracker);
+        assert_eq!(again["hand"], json!("1"));
+    }
+
+    #[test]
     fn can_act_now_refuses_only_a_visible_not_our_turn() {
         assert!(can_act_now(&json!({"to_act": false})).is_err());
         assert!(can_act_now(&json!({"to_act": true})).is_ok());
@@ -4181,7 +4303,9 @@ mod neural_engine_tests {
         let f = frame(&[("hole1", RED), ("board1", BLACK)]);
         let template = reader(CardsEngine::Template).read_from_rgb(&f);
         assert_eq!(template["hole"], json!(["Ah"]));
-        assert_eq!(template["board"], json!(["Ac"]));
+        // the card reads, but one card is no street
+        assert_eq!(template["cards"]["board1"]["code"], json!("Ac"));
+        assert_eq!(template["board"], Value::Null);
         let (r, floors) = neural(vec![det("hole1", "AH", 0.8), det("board1", "AC", 0.9)]);
         let doc = r.read_from_rgb(&f);
         assert_eq!(keys(&doc), keys(&template));
@@ -4239,7 +4363,118 @@ mod neural_engine_tests {
         let f = frame(&[("board1", RED)]);
         let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
-        assert_eq!(doc["board"], json!([]));
+        assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    /// Any read after a gap: compacting it would report an earlier street than the one on the
+    /// table, so the board is unknown.
+    #[test]
+    fn a_board_with_a_gap_is_unknown_not_a_shorter_street() {
+        let slots: Vec<String> = (1..=5).map(|i| format!("board{i}")).collect();
+        let board = |codes: [Option<&str>; 5]| {
+            let mut cards = json!({});
+            for (slot, code) in slots.iter().zip(codes) {
+                if let Some(code) = code {
+                    cards[slot] = json!({"rank": "A", "suit": "s", "code": code});
+                }
+            }
+            shape_board(&cards, &slots)
+        };
+        let (a, b, c, d) = (Some("2c"), Some("7d"), Some("9h"), Some("Ks"));
+        for gap in [
+            [a, None, c, d, None],
+            [None, b, c, d, None],
+            [a, b, c, None, d],
+            [None, None, None, None, d],
+        ] {
+            assert_eq!(board(gap), Value::Null, "{gap:?}");
+        }
+        assert_eq!(board([None; 5]), json!([]));
+        // no street has one or two board cards
+        assert_eq!(board([a, None, None, None, None]), Value::Null);
+        assert_eq!(board([a, b, None, None, None]), Value::Null);
+        assert_eq!(board([a, b, c, d, a]).as_array().map(Vec::len), Some(5));
+        assert_eq!(board([a, b, c, None, None]), json!(["2c", "7d", "9h"]));
+        assert_eq!(board([a, b, c, d, None]), json!(["2c", "7d", "9h", "Ks"]));
+    }
+
+    /// A slot after the flop that shows any sign of a card is a card that did not read, not an
+    /// empty place on the felt.
+    #[test]
+    fn a_later_slot_with_a_partial_read_or_an_abstention_is_unknown() {
+        let slots: Vec<String> = (1..=5).map(|i| format!("board{i}")).collect();
+        let flop = json!({"rank": "A", "suit": "s", "code": "As"});
+        let board = |later: &str, slot: Value| {
+            let mut cards = json!({"board1": flop, "board2": flop, "board3": flop});
+            cards[later] = slot;
+            shape_board(&cards, &slots)
+        };
+        let empty = json!({"rank": null, "suit": null, "code": null});
+        assert_eq!(board("board4", empty).as_array().map(Vec::len), Some(3));
+        for later in ["board4", "board5"] {
+            for sign in [
+                json!({"rank": "K", "suit": null, "code": null}),
+                json!({"rank": null, "suit": "hearts", "code": null}),
+                json!({"error": "slot out of frame bounds"}),
+                json!({"rank": null, "suit": null, "code": null, "abstained": true}),
+            ] {
+                assert_eq!(board(later, sign.clone()), Value::Null, "{later} {sign}");
+            }
+        }
+        // the same in the flop itself
+        assert_eq!(board("board2", json!({"abstained": true})), Value::Null);
+    }
+
+    #[cfg(any(feature = "neural-reader", test))]
+    #[test]
+    fn a_neural_abstention_is_recorded_in_the_slot() {
+        // too weak to emit, and nothing for the template to read
+        let doc = neural(vec![det("board1", "QS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
+        assert_eq!(doc["board"], Value::Null);
+        // a card centred on the edge between the hole columns
+        let mut edge = det("hole1", "QS", 0.9);
+        edge.bbox = [90.0, 210.0, 110.0, 250.0];
+        let doc = neural(vec![edge]).0.read_from_rgb(&frame(&[]));
+        for slot in ["hole1", "hole2"] {
+            assert_eq!(doc["cards"][slot]["abstained"], json!(true), "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_gapped_board_read_off_a_frame_is_null() {
+        let f = frame(&[("board2", BLACK)]);
+        let doc = reader(CardsEngine::Template).read_from_rgb(&f);
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[cfg(feature = "neural-reader")]
+    #[test]
+    fn an_insane_band_fails_when_the_engine_is_loaded() {
+        let slots = ["a".to_string(), "b".to_string()];
+        let cards = json!({"model": "no/such.onnx"});
+        let why = neural_engine(
+            cards.as_object().unwrap(),
+            ([0, 200, 10, 100], [0, 0, 200, 100]),
+            &slots,
+            &slots,
+            "t",
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(why.contains("hole_band"), "{why}");
+    }
+
+    /// A frame the bands do not fit in is not the screen they were measured on.
+    #[test]
+    fn a_frame_smaller_than_the_bands_is_not_read_by_the_neural_engine() {
+        let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
+        let doc = r.read_from_rgb(&RgbImage::new(150, 300));
+        assert_eq!(doc["cards"]["hole1"]["code"], Value::Null);
+        assert!(floors.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -4282,6 +4517,163 @@ mod neural_engine_tests {
         }
         std::fs::write(&cached, b"tampered").unwrap();
         assert!(path(fetched).unwrap_err().contains("sha256"));
+    }
+
+    const UNSAFE_PATHS: [&str; 10] = [
+        "",
+        r"\\attacker\share\x",
+        r"\\?\C:\x",
+        r"\\?\UNC\attacker\share\x",
+        r"\\.\pipe\x",
+        r"\??\UNC\attacker\share\x",
+        r"/\attacker\share\x",
+        "//attacker/share/x",
+        "smb://attacker/x",
+        "file:///etc/x",
+    ];
+
+    /// Every field of a desktop transport that names a file or folder, with a transport holding
+    /// `path` in just that field.
+    fn transports_naming(path: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("cards.model", json!({"cards": {"model": path}})),
+            ("cards.ranks_dir", json!({"cards": {"ranks_dir": path}})),
+            ("cards.suits_dir", json!({"cards": {"suits_dir": path}})),
+            (
+                "cards.hero_suits_dir",
+                json!({"cards": {"hero_suits_dir": path}}),
+            ),
+            (
+                "numbers.digits_dir",
+                json!({"numbers": {"digits_dir": path}}),
+            ),
+            (
+                "numbers.italic_digits_dir",
+                json!({"numbers": {"italic_digits_dir": path}}),
+            ),
+            (
+                "numbers.upright_white_digits_dir",
+                json!({"numbers": {"upright_white_digits_dir": path}}),
+            ),
+            ("ui.dir", json!({"ui": {"dir": path}})),
+            (
+                "templates.fold.file",
+                json!({"templates": {"fold": {"file": path}}}),
+            ),
+        ]
+    }
+
+    /// A desktop connector with `transport`, as `load_connector` reads it.
+    fn load_transport(kind: &str, mut transport: Value) -> Result<ConnectorSpec, String> {
+        transport["type"] = json!(kind);
+        let spec = json!({
+            "name": "t", "codec": "structured",
+            "transport": transport,
+            "routes": {"state": {"op": "state"}, "act": {"op": "act"}},
+            "flow": {"start": "state", "act": "act"},
+            "fields": {},
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.json");
+        std::fs::write(&file, spec.to_string()).unwrap();
+        crate::connectors::connector::load_connector(file.to_str().unwrap())
+    }
+
+    /// Refused when the connector is checked or installed, and again where the path is used: a
+    /// spec can reach the reader or the transport without having been through `load_connector`.
+    #[test]
+    fn no_desktop_path_field_may_leave_this_machine() {
+        const REFUSED: &str = "must be a file or folder on this machine";
+        for bad in UNSAFE_PATHS {
+            for (field, transport) in transports_naming(bad) {
+                for kind in ["desktop", "vnc"] {
+                    let why = load_transport(kind, transport.clone())
+                        .err()
+                        .unwrap_or_default();
+                    assert!(
+                        why.contains(field) && why.contains(REFUSED),
+                        "{kind} {field} {bad}: {why}"
+                    );
+                }
+                let why = StateReader::from_transport(transport.as_object().unwrap(), "t")
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    why.contains(field) && why.contains(REFUSED),
+                    "reader {field} {bad}: {why}"
+                );
+                let spec = ConnectorSpec {
+                    name: "t".into(),
+                    raw: json!({"transport": transport}),
+                    ..Default::default()
+                };
+                let why = DesktopTransport::build(&spec, RunMode::Observe)
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    why.contains(field) && why.contains(REFUSED),
+                    "transport {field} {bad}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_local_paths_stay_allowed() {
+        for good in [
+            "connectors/acr-desktop/templates/ranks",
+            "../shared/templates",
+            "/opt/kestrel/templates",
+            r"C:\kestrel\templates",
+        ] {
+            for (field, transport) in transports_naming(good) {
+                let r = load_transport("desktop", transport);
+                assert!(r.is_ok(), "{field} {good}: {:?}", r.err());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cards = json!({"model": "/opt/kestrel/cards.onnx"});
+        assert_eq!(
+            card_model_path(cards.as_object().unwrap(), dir.path(), "t"),
+            Ok("/opt/kestrel/cards.onnx".into())
+        );
+        for bad in UNSAFE_PATHS {
+            let cards = json!({"model": bad});
+            assert!(
+                card_model_path(cards.as_object().unwrap(), dir.path(), "t").is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_environment_supplies_the_cards_engine_and_model() {
+        let spec = json!({"hole_band": [1, 2, 300, 4], "board_band": [5, 6, 700, 8]});
+        let with = |spec: &Value, vars: &[(&str, &str)]| {
+            cards_with_env(spec.as_object().unwrap(), |key| {
+                vars.iter().find(|v| v.0 == key).map(|v| v.1.to_string())
+            })
+        };
+        let neural = with(&spec, &[("KESTREL_CARDS_ENGINE", "neural")]);
+        assert!(parse_neural_bands(&neural, "t").unwrap().is_some());
+        // it overrides the file, both ways
+        let mut yaml = spec.clone();
+        yaml["engine"] = json!("neural");
+        yaml["model"] = json!({"url": "https://models.example/m", "sha256": "0"});
+        let off = with(&yaml, &[("KESTREL_CARDS_ENGINE", "template")]);
+        assert_eq!(parse_neural_bands(&off, "t"), Ok(None));
+        let dir = tempfile::tempdir().unwrap();
+        let path = |model| {
+            let cards = with(&yaml, &[("KESTREL_CARDS_MODEL", model)]);
+            card_model_path(&cards, dir.path(), "t")
+        };
+        assert_eq!(path("mine.onnx"), Ok("mine.onnx".into()));
+        // the same rule as for a path in the file
+        assert!(path(r"\\attacker\share\model.onnx").is_err());
+        // unset or empty: the file stands
+        for vars in [&[][..], &[("KESTREL_CARDS_ENGINE", "")][..]] {
+            assert_eq!(Value::Object(with(&yaml, vars)), yaml);
+        }
     }
 
     #[test]

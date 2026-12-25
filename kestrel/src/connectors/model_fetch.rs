@@ -48,6 +48,56 @@ pub fn ensure_model(
     })
 }
 
+/// Refuses a path from a connector that is not a plain file or folder on this machine. Opening a
+/// UNC path (`\\host\share\...`) talks SMB to a host the connector never disclosed, handing it the
+/// user's Windows credentials hash, so UNC, device (`\\.\`, `\\?\`, `\??\`) and URL-like paths are
+/// refused. Ordinary relative and absolute paths are fine. Judged on the text, so that a connector
+/// is refused alike on every system. `field` names the path in the error.
+pub fn check_local_path(field: &str, path: &str) -> Result<(), String> {
+    // Windows takes either slash, in any mixture
+    let p = path.replace('\\', "/");
+    if p.is_empty() || p.starts_with("//") || p.starts_with("/??/") || p.contains("://") {
+        // a refused path is not echoed: a URL may hold a token
+        return Err(format!(
+            "{field} must be a file or folder on this machine (no UNC, device or URL paths)"
+        ));
+    }
+    Ok(())
+}
+
+/// [`check_local_path`] on every field of a desktop or vnc `transport` that names a file or folder.
+/// A new such field belongs here.
+pub fn check_transport_paths(transport: &serde_json::Value) -> Result<(), String> {
+    for (section, keys) in [
+        (
+            "cards",
+            &["model", "ranks_dir", "suits_dir", "hero_suits_dir"][..],
+        ),
+        (
+            "numbers",
+            &[
+                "digits_dir",
+                "italic_digits_dir",
+                "upright_white_digits_dir",
+            ][..],
+        ),
+        ("ui", &["dir"][..]),
+    ] {
+        for key in keys {
+            // a `cards.model` of {url, sha256} is not a string, and is checked as a URL
+            if let Some(path) = transport[section][*key].as_str() {
+                check_local_path(&format!("{section}.{key}"), path)?;
+            }
+        }
+    }
+    for (name, template) in transport["templates"].as_object().into_iter().flatten() {
+        if let Some(path) = template["file"].as_str() {
+            check_local_path(&format!("templates.{name}.file"), path)?;
+        }
+    }
+    Ok(())
+}
+
 /// `host[:port]` of a URL, leaving out its credentials, path and query.
 pub fn url_host(url: &str) -> Option<String> {
     let uri: Uri = url.parse().ok()?;
