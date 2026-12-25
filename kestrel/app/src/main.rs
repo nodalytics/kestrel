@@ -484,7 +484,7 @@ impl App {
             return;
         };
         let kind = string(&e, "type");
-        if kind == "table" {
+        if kind == "table" || kind == "db_errors" {
             return self.refresh_tables();
         }
         if kind == "observe_score" {
@@ -494,7 +494,7 @@ impl App {
         }
         if matches!(kind.as_str(), "hand" | "practice_hand" | "tournament") {
             if let Some(Value::Object(t)) = self.tables.get_mut(&id) {
-                for k in ["hands", "bb100"] {
+                for k in ["hands", "bb100", "db_errors"] {
                     if let Some(v) = e.get(k) {
                         t.insert(k.into(), v.clone());
                     }
@@ -1058,6 +1058,15 @@ impl App {
                     .size(18.0)
                     .strong()
                     .color(if b >= 0.0 { p.win } else { p.loss }),
+            );
+        }
+        let lost = int(t, "db_errors", 0);
+        if lost > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ {lost} database writes failed · hands missing from Results"
+                ))
+                .color(p.loss),
             );
         }
         let hidden = boolean(e, "hidden", false);
