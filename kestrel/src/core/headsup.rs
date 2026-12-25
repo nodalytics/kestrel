@@ -118,6 +118,9 @@ pub(crate) struct Step {
     pub board_n: usize,
 }
 
+/// a line the defence floor has seen: its key, our range on it and the board's strengths
+type FloorLine = (String, Vec<f64>, Vec<f64>);
+
 pub struct HUBlueprint {
     floor_from: f64,
     pub(crate) nodes: Vec<Node>,
@@ -135,6 +138,10 @@ pub struct HUBlueprint {
     salt: u64,
     resolve_floor: bool,
     last_history: Vec<Step>,
+    // the defence floor's range and strengths for the last few lines: the same for every holding asked at a spot (an
+    // off-tree bet maps by our cards, so a spot can have a few lines), and the river's range costs a hand-strength
+    // evaluation per holding
+    floor_memo: std::sync::Mutex<Vec<FloorLine>>,
     // the re-solve's gadget values: 0 the opponent's best response to the blueprint, 1 the blueprint's own values
     // (the opponent playing it), 2 none (unsafe)
     pub(crate) gadget: u8,
@@ -280,6 +287,7 @@ impl HUBlueprint {
             min_reach: 0.02,
             resolved: BTreeMap::new(),
             last_history: vec![],
+            floor_memo: std::sync::Mutex::new(Vec::new()),
             gadget: 0,
             ts: TexasSolverConfig::default(),
             use_ts: false,
@@ -697,8 +705,23 @@ impl HUBlueprint {
         if to_call < self.floor_from * pot_before.max(1.0) {
             return false;
         }
-        let r = self.reach(history, s.me, &s.board);
-        let str_ = strengths(&s.board);
+        let mut key = format!("{}|{:?}|", s.me, s.board);
+        for h in history {
+            key += &format!("{}:{}:{}:{},", h.node, h.child, h.player, h.board_n);
+        }
+        let mut memo = self.floor_memo.lock().unwrap_or_else(|e| e.into_inner());
+        let at = match memo.iter().position(|m| m.0 == key) {
+            Some(i) => i,
+            None => {
+                if memo.len() >= 8 {
+                    memo.remove(0);
+                }
+                let r = self.reach(history, s.me, &s.board);
+                memo.push((key, r, strengths(&s.board)));
+                memo.len() - 1
+            }
+        };
+        let (_, r, str_) = &memo[at];
         let h = [s.hole[0].min(s.hole[1]), s.hole[0].max(s.hole[1])];
         let cs = combos();
         let mut mine = -1.0;
