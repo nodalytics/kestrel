@@ -92,7 +92,12 @@ enum ReconcileState {
 enum CleanStart {
     /// a positively-reconciled fresh pre-action deal: carries the resolved blinds, the dealt-in seat
     /// count `n`, and whether the blinds were DERIVED (vs read).
-    Fresh { sb: f64, bb: f64, n: usize, derived: bool },
+    Fresh {
+        sb: f64,
+        bb: f64,
+        n: usize,
+        derived: bool,
+    },
     /// the deal could not be fully verified — a felt read was missing/partial, or (heads-up and
     /// derived) there was no usable blind anchor to reconcile the two blind bets against.
     Inconclusive,
@@ -316,12 +321,7 @@ impl HandTracker {
                     self.drop_hand();
                     FrameOutcome::Inconclusive
                 }
-                CleanStart::Fresh {
-                    sb,
-                    bb,
-                    n,
-                    derived,
-                } => {
+                CleanStart::Fresh { sb, bb, n, derived } => {
                     self.begin_hand(frame);
                     // Refresh the carried blind anchor from a NON-CIRCULAR source only: a read-blind
                     // deal (any `n`), or a DERIVED MULTIWAY (`n >= 3`) deal whose non-blind witness
@@ -620,12 +620,7 @@ impl HandTracker {
         }
         let ante_total = f.ante.unwrap_or(0.0) * n as f64;
         if (sum + ante_total - pot).abs() <= tol {
-            CleanStart::Fresh {
-                sb,
-                bb,
-                n,
-                derived,
-            }
+            CleanStart::Fresh { sb, bb, n, derived }
         } else {
             CleanStart::Fail
         }
