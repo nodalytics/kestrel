@@ -91,8 +91,9 @@ use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
+use super::model_fetch::check_transport_paths;
 #[cfg(any(feature = "neural-reader", test))]
-use super::model_fetch::ensure_model;
+use super::model_fetch::{check_local_path, ensure_model};
 use super::ui_vision::UiMatcher;
 #[cfg(feature = "neural-reader")]
 use crate::core::models::default_models_dir;
@@ -558,7 +559,7 @@ fn parse_neural_bands(
     Ok(Some((band("hole_band")?, band("board_band")?)))
 }
 
-/// The file `cards.model` names: a local path as it stands, or `{url, sha256}`, fetched into
+/// The file `cards.model` names: a local path ([`check_local_path`]), or `{url, sha256}`, fetched into
 /// `cache_dir` and checked against the hash.
 #[cfg(any(feature = "neural-reader", test))]
 fn card_model_path(
@@ -569,7 +570,10 @@ fn card_model_path(
     let bad = || format!("{name}: cards.model must be a path or {{url, sha256}}");
     match cards.get("model") {
         None => Err(format!("{name}: cards.model missing")),
-        Some(Value::String(path)) => Ok(PathBuf::from(path)),
+        Some(Value::String(path)) => {
+            check_local_path("cards.model", path).map_err(|e| format!("{name}: {e}"))?;
+            Ok(PathBuf::from(path))
+        }
         Some(model) => {
             let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
             ensure_model(field("url")?, field("sha256")?, cache_dir, false)
@@ -788,6 +792,9 @@ impl DesktopTransport {
         let tr = tr
             .as_object()
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
+        // before a template is loaded or a host connected to
+        check_transport_paths(&Value::Object(tr.clone()))
+            .map_err(|e| format!("{}: {e}", spec.name))?;
 
         // choose the backend: `type: vnc` captures/injects over RFB from outside the guest
         // (ScreenShield-immune, behind the optional `vnc` cargo feature); anything else is the
@@ -1377,6 +1384,8 @@ impl StateReader {
         tr: &serde_json::Map<String, Value>,
         name: &str,
     ) -> Result<StateReader, String> {
+        // before anything is opened: covers the card, digit and UI template folders
+        check_transport_paths(&Value::Object(tr.clone())).map_err(|e| format!("{name}: {e}"))?;
         let mut regions = HashMap::new();
         if let Some(regs) = tr.get("regions").and_then(Value::as_object) {
             for (rname, r) in regs.iter() {
@@ -4282,6 +4291,133 @@ mod neural_engine_tests {
         }
         std::fs::write(&cached, b"tampered").unwrap();
         assert!(path(fetched).unwrap_err().contains("sha256"));
+    }
+
+    const UNSAFE_PATHS: [&str; 10] = [
+        "",
+        r"\\attacker\share\x",
+        r"\\?\C:\x",
+        r"\\?\UNC\attacker\share\x",
+        r"\\.\pipe\x",
+        r"\??\UNC\attacker\share\x",
+        r"/\attacker\share\x",
+        "//attacker/share/x",
+        "smb://attacker/x",
+        "file:///etc/x",
+    ];
+
+    /// Every field of a desktop transport that names a file or folder, with a transport holding
+    /// `path` in just that field.
+    fn transports_naming(path: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("cards.model", json!({"cards": {"model": path}})),
+            ("cards.ranks_dir", json!({"cards": {"ranks_dir": path}})),
+            ("cards.suits_dir", json!({"cards": {"suits_dir": path}})),
+            (
+                "cards.hero_suits_dir",
+                json!({"cards": {"hero_suits_dir": path}}),
+            ),
+            (
+                "numbers.digits_dir",
+                json!({"numbers": {"digits_dir": path}}),
+            ),
+            (
+                "numbers.italic_digits_dir",
+                json!({"numbers": {"italic_digits_dir": path}}),
+            ),
+            (
+                "numbers.upright_white_digits_dir",
+                json!({"numbers": {"upright_white_digits_dir": path}}),
+            ),
+            ("ui.dir", json!({"ui": {"dir": path}})),
+            (
+                "templates.fold.file",
+                json!({"templates": {"fold": {"file": path}}}),
+            ),
+        ]
+    }
+
+    /// A desktop connector with `transport`, as `load_connector` reads it.
+    fn load_transport(kind: &str, mut transport: Value) -> Result<ConnectorSpec, String> {
+        transport["type"] = json!(kind);
+        let spec = json!({
+            "name": "t", "codec": "structured",
+            "transport": transport,
+            "routes": {"state": {"op": "state"}, "act": {"op": "act"}},
+            "flow": {"start": "state", "act": "act"},
+            "fields": {},
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.json");
+        std::fs::write(&file, spec.to_string()).unwrap();
+        crate::connectors::connector::load_connector(file.to_str().unwrap())
+    }
+
+    /// Refused when the connector is checked or installed, and again where the path is used: a
+    /// spec can reach the reader or the transport without having been through `load_connector`.
+    #[test]
+    fn no_desktop_path_field_may_leave_this_machine() {
+        const REFUSED: &str = "must be a file or folder on this machine";
+        for bad in UNSAFE_PATHS {
+            for (field, transport) in transports_naming(bad) {
+                for kind in ["desktop", "vnc"] {
+                    let why = load_transport(kind, transport.clone())
+                        .err()
+                        .unwrap_or_default();
+                    assert!(
+                        why.contains(field) && why.contains(REFUSED),
+                        "{kind} {field} {bad}: {why}"
+                    );
+                }
+                let why = StateReader::from_transport(transport.as_object().unwrap(), "t")
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    why.contains(field) && why.contains(REFUSED),
+                    "reader {field} {bad}: {why}"
+                );
+                let spec = ConnectorSpec {
+                    name: "t".into(),
+                    raw: json!({"transport": transport}),
+                    ..Default::default()
+                };
+                let why = DesktopTransport::build(&spec, RunMode::Observe)
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    why.contains(field) && why.contains(REFUSED),
+                    "transport {field} {bad}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_local_paths_stay_allowed() {
+        for good in [
+            "connectors/acr-desktop/templates/ranks",
+            "../shared/templates",
+            "/opt/kestrel/templates",
+            r"C:\kestrel\templates",
+        ] {
+            for (field, transport) in transports_naming(good) {
+                let r = load_transport("desktop", transport);
+                assert!(r.is_ok(), "{field} {good}: {:?}", r.err());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cards = json!({"model": "/opt/kestrel/cards.onnx"});
+        assert_eq!(
+            card_model_path(cards.as_object().unwrap(), dir.path(), "t"),
+            Ok("/opt/kestrel/cards.onnx".into())
+        );
+        for bad in UNSAFE_PATHS {
+            let cards = json!({"model": bad});
+            assert!(
+                card_model_path(cards.as_object().unwrap(), dir.path(), "t").is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
