@@ -43,6 +43,12 @@
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
 //!                                    #   (one near a column edge is not read); bands must not
 //!                                    #   overlap or leave the frame, 24 px a column or more
+//!     corroboration: rank_gate       # neural only. `rank_gate` (default): a card is read only if
+//!                                    #   the template reads the same rank; the suit is the
+//!                                    #   detector's, if it has the colour of the pip on screen.
+//!                                    #   `full_agree`: rank and suit must match.
+//!                                    #   `off`: the detector alone, templates fill what it leaves
+//!                                    #   (it makes confident rank errors; not for live play)
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
@@ -92,7 +98,7 @@ use super::card_assign::Rect;
 use super::card_assign::{assign, BandCfg};
 #[cfg(feature = "neural-reader")]
 use super::card_detect::{CardDetector, Device};
-use super::card_vision::{CardConfig, CardRecognizer, RecognizedCard};
+use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
@@ -499,7 +505,8 @@ pub struct DesktopTransport {
 
 /// The neural detector is asked for cards from this confidence up, below the emit threshold, so a
 /// weak sighting still holds its position and vetoes a conflicting neural read. The veto is among
-/// neural detections only: a slot left unread for a conflict does not stop the template fallback.
+/// neural detections only: with `corroboration: off`, a slot left unread for a conflict does not
+/// stop the template fallback.
 #[cfg(any(feature = "neural-reader", test))]
 const NEURAL_DETECT_FLOOR: f32 = 0.25;
 /// A neural card read is emitted from this confidence up.
@@ -523,13 +530,41 @@ impl CardFinder for CardDetector {
 enum CardsEngine {
     /// each card slot's crop is matched against glyph templates
     Template,
-    /// a detector finds the cards on the whole colour frame; a slot it leaves unread falls back
-    /// to the template
+    /// a detector finds the cards on the whole colour frame, and [`Corroboration`] says what the
+    /// template must confirm before a card is emitted
     #[cfg(any(feature = "neural-reader", test))]
     Neural {
         bands: BandCfg,
         model: Box<dyn CardFinder>,
+        corroboration: Corroboration,
     },
+}
+
+/// `cards.corroboration`: what the template must say about a slot before a neural read of it is
+/// emitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Corroboration {
+    /// the template reads the same rank; the suit is the detector's, of the pip's colour
+    #[default]
+    RankGate,
+    /// the template reads the same rank and suit
+    FullAgree,
+    /// nothing: the detector's read stands, and the template fills the slots it left
+    Off,
+}
+
+fn parse_corroboration(
+    cards: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Corroboration, String> {
+    match cards.get("corroboration").map(Value::as_str) {
+        None | Some(Some("rank_gate")) => Ok(Corroboration::RankGate),
+        Some(Some("full_agree")) => Ok(Corroboration::FullAgree),
+        Some(Some("off")) => Ok(Corroboration::Off),
+        Some(_) => Err(format!(
+            "{name}: cards.corroboration must be `rank_gate`, `full_agree` or `off`"
+        )),
+    }
 }
 
 /// `cards.engine` and, for `neural`, the `(hole_band, board_band)` rects. `None` is the template
@@ -611,6 +646,7 @@ fn card_model_path(
 fn neural_engine(
     cards: &serde_json::Map<String, Value>,
     (hole_band, board_band): (Rect, Rect),
+    corroboration: Corroboration,
     hole_slots: &[String],
     board_slots: &[String],
     name: &str,
@@ -634,6 +670,7 @@ fn neural_engine(
     Ok(CardsEngine::Neural {
         bands,
         model: Box::new(model),
+        corroboration,
     })
 }
 
@@ -646,6 +683,41 @@ fn card_json(card: &RecognizedCard) -> Value {
         "rank_confidence": card.rank_confidence,
         "suit_confidence": card.suit_confidence,
     })
+}
+
+/// The `cards.<slot>` entry under corroboration: the detector's card if the template confirms it,
+/// otherwise unread. `off_colour` says the pip on screen is not of the detector's suit colour, which
+/// rejects the card too: under the rank gate nothing else checks the suit. The template's own card is never emitted. A slot that either reader saw
+/// something in is marked `abstained`, so that it is not taken for an empty place.
+fn corroborated_json(
+    mode: Corroboration,
+    neural: Option<&RecognizedCard>,
+    template: &RecognizedCard,
+    off_colour: bool,
+) -> Value {
+    let color = |card: &RecognizedCard| card.suit.as_deref().and_then(suit_color_of);
+    let confirmed = neural.filter(|card| match mode {
+        Corroboration::RankGate => {
+            template.rank.is_some()
+                && template.rank == card.rank
+                && !off_colour
+                && (template.suit.is_none() || color(template) == color(card))
+        }
+        Corroboration::FullAgree => template.code().is_some() && template.code() == card.code(),
+        Corroboration::Off => true,
+    });
+    if let Some(card) = confirmed {
+        return card_json(card);
+    }
+    let mut unread = card_json(&RecognizedCard {
+        rank: None,
+        suit: None,
+        ..template.clone()
+    });
+    if neural.is_some() || template.rank.is_some() || template.suit.is_some() {
+        unread["abstained"] = json!(true);
+    }
+    unread
 }
 
 /// A card is in one place only: where `slots` hold the same code, unread all but the best. A
@@ -1440,6 +1512,7 @@ impl StateReader {
         let mut card_slots = Vec::new();
         let mut hero_card_slots = std::collections::HashSet::new();
         let mut neural_bands = None;
+        let mut corroboration = Corroboration::default();
         // the card engine and model may come from the environment
         let cards_cfg = tr.get("cards").and_then(Value::as_object).map(|cards| {
             cards_with_env(cards, |key| {
@@ -1448,6 +1521,7 @@ impl StateReader {
         });
         if let Some(cards) = cards_cfg.as_ref() {
             neural_bands = parse_neural_bands(cards, name)?;
+            corroboration = parse_corroboration(cards, name)?;
             let ranks_dir = cards
                 .get("ranks_dir")
                 .and_then(Value::as_str)
@@ -1705,7 +1779,7 @@ impl StateReader {
         let cards_engine = match (neural_bands, cards_cfg.as_ref()) {
             #[cfg(feature = "neural-reader")]
             (Some(bands), Some(cards)) => {
-                neural_engine(cards, bands, &hole_slots, &board_slots, name)?
+                neural_engine(cards, bands, corroboration, &hole_slots, &board_slots, name)?
             }
             #[cfg(not(feature = "neural-reader"))]
             (Some(_), _) => {
@@ -1713,6 +1787,7 @@ impl StateReader {
                     "{name}: cards.engine is neural but this build has no neural-reader; \
                      using the templates"
                 );
+                let _ = corroboration;
                 CardsEngine::Template
             }
             _ => CardsEngine::Template,
@@ -1776,30 +1851,21 @@ impl StateReader {
         self.read_impl(&gray, Some(color))
     }
 
-    /// With the neural engine and a colour frame, write the cards the detector is sure of into
-    /// `doc.cards`. Returns their slots, then the slots it abstained on.
+    /// With the neural engine and a colour frame, the cards the detector is sure of, as
+    /// `(slot, card)`, then the slots it abstained on.
     fn read_cards_neural(
         &self,
-        doc: &mut Value,
         color: Option<&RgbImage>,
-    ) -> (Vec<String>, Vec<String>) {
+    ) -> (Vec<(String, RecognizedCard)>, Vec<String>) {
         match (&self.cards_engine, color) {
             #[cfg(any(feature = "neural-reader", test))]
-            // bands that do not fit were not measured on this screen: the templates read it
-            (CardsEngine::Neural { bands, model }, Some(color))
+            // bands that do not fit were not measured on this screen: the detector cannot read it
+            (CardsEngine::Neural { bands, model, .. }, Some(color))
                 if bands.fits(color.width(), color.height()) =>
             {
                 let dets = model.find(color, NEURAL_DETECT_FLOOR);
                 let assigned = assign(&dets, bands, NEURAL_CONF_ACCEPT);
-                let read = assigned
-                    .read
-                    .into_iter()
-                    .map(|(slot, card)| {
-                        doc["cards"][&slot] = card_json(&card);
-                        slot
-                    })
-                    .collect();
-                (read, assigned.abstained)
+                (assigned.read, assigned.abstained)
             }
             _ => {
                 #[cfg(any(feature = "neural-reader", test))]
@@ -1808,14 +1874,25 @@ impl StateReader {
                     ONCE.call_once(|| {
                         eprintln!(
                             "kestrel: cards.hole_band/board_band do not fit inside the frame; \
-                             reading cards with the templates"
+                             the card detector cannot read it"
                         );
                     });
                 }
-                // only the neural engine uses these
-                let _ = (doc, color);
+                // only the neural engine uses this
+                let _ = color;
                 (Vec::new(), Vec::new())
             }
+        }
+    }
+
+    /// What the template must confirm, when the neural engine is active and asks for it.
+    fn corroboration(&self) -> Option<Corroboration> {
+        match &self.cards_engine {
+            #[cfg(any(feature = "neural-reader", test))]
+            CardsEngine::Neural { corroboration, .. } if *corroboration != Corroboration::Off => {
+                Some(*corroboration)
+            }
+            _ => None,
         }
     }
 
@@ -1826,12 +1903,20 @@ impl StateReader {
     fn read_impl(&self, frame: &GrayImage, color: Option<&RgbImage>) -> Value {
         let mut doc = json!({});
         self.read_regions_into(&mut doc);
-        // the slots the neural engine read; every other card slot goes to the templates. No
-        // neural read means "unknown", never "no card there".
-        let (neural, abstained) = self.read_cards_neural(&mut doc, color);
+        // under corroboration the templates read every card slot and only confirm; otherwise a
+        // neural read stands and the other slots go to the templates. No neural read means
+        // "unknown", never "no card there".
+        let (neural, abstained) = self.read_cards_neural(color);
+        let gate = self.corroboration();
+        if gate.is_none() {
+            for (slot, card) in &neural {
+                doc["cards"][slot] = card_json(card);
+            }
+        }
         if let Some(rec) = self.card_recognizer.as_ref() {
             for (name, slot) in &self.card_slots {
-                if neural.contains(name) {
+                let seen = neural.iter().find(|read| &read.0 == name).map(|r| &r.1);
+                if gate.is_none() && seen.is_some() {
                     continue;
                 }
                 if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
@@ -1849,20 +1934,32 @@ impl StateReader {
                 } else {
                     rec.recognize_color(&crop, color_crop.as_ref())
                 };
-                doc["cards"][name] = card_json(&card);
+                doc["cards"][name] = match gate {
+                    Some(mode) => {
+                        let hero = self.hero_card_slots.contains(name);
+                        let off_colour = seen.and_then(|n| n.suit.as_deref()).is_some_and(|suit| {
+                            color_crop
+                                .as_ref()
+                                .is_some_and(|c| rec.contradicts_suit_color(c, hero, suit))
+                        });
+                        corroborated_json(mode, seen, &card, off_colour)
+                    }
+                    None => card_json(&card),
+                };
             }
         }
-        // a slot the detector abstained on is not an empty one, whatever the template made of it
-        for slot in abstained {
-            if slot_code(&doc["cards"], &slot).is_none() {
-                doc["cards"][&slot]["abstained"] = json!(true);
+        // a slot the detector saw something in and nothing was emitted for is not an empty one
+        for slot in abstained.iter().chain(neural.iter().map(|read| &read.0)) {
+            if slot_code(&doc["cards"], slot).is_none() {
+                doc["cards"][slot]["abstained"] = json!(true);
             }
         }
         // the two readers have not seen each other's cards; templates alone stay as they were.
         #[cfg(any(feature = "neural-reader", test))]
         if color.is_some() && matches!(self.cards_engine, CardsEngine::Neural { .. }) {
             let slots = [self.hole_slots.as_slice(), self.board_slots.as_slice()].concat();
-            unread_duplicate_cards(&mut doc, &slots, &neural);
+            let detected: Vec<String> = neural.iter().map(|read| read.0.clone()).collect();
+            unread_duplicate_cards(&mut doc, &slots, &detected);
         }
         for (name, slot, style) in &self.number_slots {
             if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
@@ -1925,6 +2022,11 @@ impl StateReader {
                 }
             }
             doc["players"] = players;
+        }
+        // tells verify-after-act that an empty hole may only be an unread one
+        let unsure = |slot: &String| doc["cards"][slot].get("abstained").is_some();
+        if self.hole_slots.iter().any(unsure) {
+            doc["hole_abstained"] = json!(true);
         }
         if !self.hole_slots.is_empty() {
             let hole = shape_card_group(doc.get("cards").unwrap_or(&null), &self.hole_slots);
@@ -2743,7 +2845,8 @@ fn can_act_now(before: &Value) -> Result<(), String> {
 ///   or at least have grown toward it — an unreadable bet is NotAdvanced.
 /// - call: the hero's bet grew, or the street advanced (a board card appeared), or the turn passed.
 /// - check: the turn passed or the street advanced.
-/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table.
+/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table (with no hole
+///   slot abstained, which would make an empty hole just an unread one).
 ///
 /// The turn/finished signals come from UI templates the spin spec does not read yet (frame-blocked),
 /// so until those land, check/fold fall back to the board/hole signals and otherwise fail closed.
@@ -2809,7 +2912,9 @@ fn verify_advanced(
             }
         }
         Move::Fold => {
-            let hole_gone = arr_len(before, "hole") > 0 && arr_len(after, "hole") == 0;
+            let hole_gone = arr_len(before, "hole") > 0
+                && arr_len(after, "hole") == 0
+                && after.get("hole_abstained").is_none();
             if turn_passed || hole_gone {
                 Advanced
             } else {
@@ -4253,6 +4358,18 @@ mod neural_engine_tests {
     }
 
     fn neural(dets: Vec<Detection>) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
+        neural_with(dets, Corroboration::RankGate)
+    }
+
+    /// The reader that fills what the detector leaves from the templates.
+    fn uncorroborated(dets: Vec<Detection>) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
+        neural_with(dets, Corroboration::Off)
+    }
+
+    fn neural_with(
+        dets: Vec<Detection>,
+        corroboration: Corroboration,
+    ) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
         let floors = Arc::new(Mutex::new(Vec::new()));
         let bands = BandCfg {
             hole_band: [0, 200, 200, 100],
@@ -4264,7 +4381,12 @@ mod neural_engine_tests {
             dets,
             floors: floors.clone(),
         });
-        (reader(CardsEngine::Neural { bands, model }), floors)
+        let engine = CardsEngine::Neural {
+            bands,
+            model,
+            corroboration,
+        };
+        (reader(engine), floors)
     }
 
     /// A white frame with a card (rank and suit ink) drawn in each named slot.
@@ -4296,6 +4418,193 @@ mod neural_engine_tests {
 
     fn keys(v: &Value) -> Vec<String> {
         v.as_object().unwrap().keys().cloned().collect()
+    }
+
+    /// `slot` in the doc: nothing emitted, and marked as not an empty place.
+    fn assert_unread(doc: &Value, slot: &str) {
+        for key in ["rank", "suit", "code"] {
+            assert_eq!(doc["cards"][slot][key], Value::Null, "{slot} {key}");
+        }
+        assert_eq!(doc["cards"][slot]["abstained"], json!(true), "{slot}");
+    }
+
+    #[test]
+    fn rank_gate_emits_the_neural_suit_when_the_template_rank_agrees() {
+        // the template reads Ah off the red card and Ac off the black one
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AD", 0.8), det("hole2", "AS", 0.9)];
+        let doc = neural(dets).0.read_from_rgb(&f);
+        assert_eq!(doc["hole"], json!(["Ad", "As"]));
+        assert_eq!(
+            doc["cards"]["hole1"]["suit_confidence"],
+            json!(0.8f32 as f64)
+        );
+        assert_eq!(doc["cards"]["hole1"].get("abstained"), None);
+    }
+
+    #[test]
+    fn rank_gate_abstains_when_the_template_rank_disagrees() {
+        // the detector's confident 8h where the template reads a queen
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let (mut r, _) = neural(vec![det("hole1", "8H", 0.99), det("board1", "8C", 0.99)]);
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("Q".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            CardConfig {
+                rank_threshold: 0.0,
+                rank_margin: 0.0,
+                rank_floor: 0.0,
+                rank_clear_margin: 0.0,
+                suit_threshold: 0.0,
+                suit_margin: 0.0,
+                profile: crate::connectors::card_vision::SuitProfile::Simulator,
+            },
+        ));
+        let doc = r.read_from_rgb(&frame(&[("hole1", RED), ("board1", BLACK)]));
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+        assert_eq!(doc["hole"], json!([]));
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[test]
+    fn rank_gate_abstains_when_the_template_reads_no_rank() {
+        // blank slots: the template has nothing to confirm with
+        let doc = neural(vec![det("hole1", "AH", 0.99), det("board1", "AC", 0.99)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[test]
+    fn rank_gate_abstains_on_a_neural_card_with_no_usable_template_slot() {
+        let f = frame(&[("hole1", RED)]);
+        // no template rect for the slot, then a rect off the frame
+        let (mut r, _) = neural(vec![det("hole1", "AH", 0.99)]);
+        r.card_slots.retain(|(name, _)| name != "hole1");
+        assert_unread(&r.read_from_rgb(&f), "hole1");
+        let (mut r, _) = neural(vec![det("hole1", "AH", 0.99)]);
+        for (_, slot) in &mut r.card_slots {
+            slot.x += 500;
+        }
+        let doc = r.read_from_rgb(&f);
+        assert_eq!(doc["cards"]["hole1"]["code"], Value::Null);
+        assert_eq!(doc["cards"]["hole1"]["abstained"], json!(true));
+    }
+
+    #[test]
+    fn rank_gate_never_fills_a_slot_from_the_template_alone() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        // nothing detected, then a sighting too weak to emit
+        for dets in [vec![], vec![det("hole1", "AH", 0.3)]] {
+            let doc = neural(dets).0.read_from_rgb(&f);
+            assert_unread(&doc, "hole1");
+            assert_unread(&doc, "board1");
+            assert_eq!(doc["hole"], json!([]));
+            assert_eq!(doc["board"], Value::Null);
+        }
+        // the same where the detector cannot run: a grayscale frame, or bands that do not fit
+        let gray = DynamicImage::ImageRgb8(f.clone()).to_luma8();
+        let (mut r, _) = neural(vec![det("hole1", "AH", 0.99)]);
+        assert_unread(&r.read_from(&gray), "hole1");
+        if let CardsEngine::Neural { bands, .. } = &mut r.cards_engine {
+            bands.board_band = [0, 0, 500, 100];
+        }
+        assert_unread(&r.read_from_rgb(&f), "hole1");
+    }
+
+    #[test]
+    fn rank_gate_leaves_an_empty_slot_empty() {
+        let doc = neural(vec![]).0.read_from_rgb(&frame(&[]));
+        for slot in ["hole1", "board1"] {
+            assert_eq!(doc["cards"][slot]["code"], Value::Null);
+            assert_eq!(doc["cards"][slot].get("abstained"), None, "{slot}");
+        }
+        assert_eq!(doc["board"], json!([]));
+    }
+
+    #[test]
+    fn full_agree_needs_the_template_suit_too() {
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AS", 0.8), det("hole2", "AC", 0.9)];
+        let doc = neural_with(dets, Corroboration::FullAgree)
+            .0
+            .read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_eq!(doc["hole"], json!(["Ac"]));
+    }
+
+    #[test]
+    fn corroboration_defaults_to_the_rank_gate_and_refuses_typos() {
+        let parse = |v: Value| parse_corroboration(v.as_object().unwrap(), "t");
+        assert_eq!(parse(json!({})), Ok(Corroboration::RankGate));
+        for (text, mode) in [
+            ("rank_gate", Corroboration::RankGate),
+            ("full_agree", Corroboration::FullAgree),
+            ("off", Corroboration::Off),
+        ] {
+            assert_eq!(parse(json!({ "corroboration": text })), Ok(mode));
+        }
+        for bad in [json!("rankgate"), json!(""), json!(false), Value::Null] {
+            assert!(parse(json!({ "corroboration": bad })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rank_gate_abstains_on_a_suit_of_the_wrong_colour() {
+        // a black suit on the red card and a red one on the black card
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AS", 0.99), det("hole2", "AH", 0.99)];
+        let doc = neural(dets).0.read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "hole2");
+        assert_eq!(doc["hole"], json!([]));
+    }
+
+    /// The template often reads no suit at all, so the colour has to come from the pip itself.
+    #[test]
+    fn rank_gate_takes_the_pip_colour_when_the_template_reads_no_suit() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        let dets = vec![det("hole1", "AC", 0.99), det("board1", "AD", 0.99)];
+        let (mut r, _) = neural(dets);
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("A".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            CardConfig {
+                rank_threshold: 0.0,
+                rank_margin: 0.0,
+                rank_floor: 0.0,
+                rank_clear_margin: 0.0,
+                // no suit ever scores this well
+                suit_threshold: 2.0,
+                ..CardConfig::default()
+            },
+        ));
+        let doc = r.read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+    }
+
+    /// Hole cards the reader would not vouch for have not left the table. The board says nothing
+    /// about them.
+    #[test]
+    fn only_an_abstained_hole_slot_blocks_the_empty_hole_fold_signal() {
+        let before = json!({"hole": ["As", "Ad"]});
+        let fold = |after: Value| verify_advanced(&before, &after, &Move::Fold, "1", 0.5);
+        // a card too weak to emit, in a hole slot and then on the board
+        let unsure_hole = neural(vec![det("hole1", "AS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(unsure_hole["hole"], json!([]));
+        assert!(matches!(fold(unsure_hole), VerifyOutcome::NotAdvanced(_)));
+        let unsure_board = neural(vec![det("board1", "QS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(unsure_board["cards"]["board1"]["abstained"], json!(true));
+        assert!(matches!(fold(unsure_board), VerifyOutcome::Advanced));
     }
 
     #[test]
@@ -4335,7 +4644,7 @@ mod neural_engine_tests {
             vec![det("hole1", "KD", 0.8)],
             vec![det("hole1", "KD", 0.8), det("hole2", "QS", 0.3)],
         ] {
-            let doc = neural(dets).0.read_from_rgb(&f);
+            let doc = uncorroborated(dets).0.read_from_rgb(&f);
             // the neural read stands over what the template would say
             assert_eq!(doc["hole"], json!(["Kd", "Ac"]));
         }
@@ -4344,7 +4653,7 @@ mod neural_engine_tests {
     #[test]
     fn an_empty_neural_result_is_the_template_read_not_an_absence() {
         let f = frame(&[("hole1", RED), ("board1", BLACK)]);
-        let doc = neural(vec![]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![]).0.read_from_rgb(&f);
         assert_eq!(doc, reader(CardsEngine::Template).read_from_rgb(&f));
         assert_eq!(doc["hole"], json!(["Ah"]));
     }
@@ -4353,7 +4662,9 @@ mod neural_engine_tests {
     fn a_template_fallback_never_duplicates_a_neural_card() {
         // the template scores higher than the neural read, and still does not displace it
         let f = frame(&[("hole2", RED)]);
-        let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![det("hole1", "AH", 0.6)])
+            .0
+            .read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
         assert_eq!(doc["cards"]["hole1"]["code"], json!("Ah"));
         assert_eq!(doc["cards"]["hole2"]["code"], Value::Null);
@@ -4361,7 +4672,9 @@ mod neural_engine_tests {
         assert_eq!(doc["cards"]["hole2"]["suit"], Value::Null);
         // the same across the hole cards and the board
         let f = frame(&[("board1", RED)]);
-        let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![det("hole1", "AH", 0.6)])
+            .0
+            .read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
         assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
         assert_eq!(doc["board"], Value::Null);
@@ -4459,6 +4772,7 @@ mod neural_engine_tests {
         let why = neural_engine(
             cards.as_object().unwrap(),
             ([0, 200, 10, 100], [0, 0, 200, 100]),
+            Corroboration::RankGate,
             &slots,
             &slots,
             "t",
@@ -4480,14 +4794,14 @@ mod neural_engine_tests {
     #[test]
     fn two_equally_sure_fallbacks_of_one_card_both_abstain() {
         let f = frame(&[("hole1", RED), ("hole2", RED)]);
-        let doc = neural(vec![]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![]).0.read_from_rgb(&f);
         assert_eq!(doc["hole"], json!([]));
     }
 
     #[test]
     fn the_grayscale_read_stays_on_the_template() {
         let f = DynamicImage::ImageRgb8(frame(&[("hole1", RED)])).to_luma8();
-        let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
+        let (r, floors) = uncorroborated(vec![det("hole1", "KD", 0.9)]);
         assert_eq!(r.read_from(&f), reader(CardsEngine::Template).read_from(&f));
         assert!(floors.lock().unwrap().is_empty());
     }
