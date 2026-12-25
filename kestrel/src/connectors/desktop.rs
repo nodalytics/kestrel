@@ -41,6 +41,8 @@
 //!                                    #   when set, override `engine` and `model`
 //!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
+//!                                    #   (one near a column edge is not read); bands must not
+//!                                    #   overlap or leave the frame, 24 px a column or more
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
@@ -83,6 +85,8 @@ use std::path::{Path, PathBuf};
 use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
 
+#[cfg(feature = "neural-reader")]
+use super::card_assign::check_bands;
 use super::card_assign::Rect;
 #[cfg(any(feature = "neural-reader", test))]
 use super::card_assign::{assign, BandCfg};
@@ -616,17 +620,19 @@ fn neural_engine(
             "{name}: the neural card engine needs `hole` and `board` slot lists"
         ));
     }
+    let bands = BandCfg {
+        hole_band,
+        board_band,
+        hole_slots: hole_slots.to_vec(),
+        board_slots: board_slots.to_vec(),
+    };
+    check_bands(&bands).map_err(|e| format!("{name}: {e}"))?;
     // beside the installed models, not among them
     let cache_dir = Path::new(&default_models_dir()).with_file_name("card-models");
     let path = card_model_path(cards, &cache_dir, name)?;
     let model = CardDetector::load(&path, Device::default()).map_err(|e| format!("{name}: {e}"))?;
     Ok(CardsEngine::Neural {
-        bands: BandCfg {
-            hole_band,
-            board_band,
-            hole_slots: hole_slots.to_vec(),
-            board_slots: board_slots.to_vec(),
-        },
+        bands,
         model: Box::new(model),
     })
 }
@@ -1774,7 +1780,10 @@ impl StateReader {
     fn read_cards_neural(&self, doc: &mut Value, color: Option<&RgbImage>) -> Vec<String> {
         match (&self.cards_engine, color) {
             #[cfg(any(feature = "neural-reader", test))]
-            (CardsEngine::Neural { bands, model }, Some(color)) => {
+            // bands that do not fit were not measured on this screen: the templates read it
+            (CardsEngine::Neural { bands, model }, Some(color))
+                if bands.fits(color.width(), color.height()) =>
+            {
                 let dets = model.find(color, NEURAL_DETECT_FLOOR);
                 assign(&dets, bands, NEURAL_CONF_ACCEPT)
                     .into_iter()
@@ -1785,6 +1794,16 @@ impl StateReader {
                     .collect()
             }
             _ => {
+                #[cfg(any(feature = "neural-reader", test))]
+                if matches!(self.cards_engine, CardsEngine::Neural { .. }) && color.is_some() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        eprintln!(
+                            "kestrel: cards.hole_band/board_band do not fit inside the frame; \
+                             reading cards with the templates"
+                        );
+                    });
+                }
                 // only the neural engine uses these
                 let _ = (doc, color);
                 Vec::new()
@@ -4354,6 +4373,32 @@ mod neural_engine_tests {
         let f = frame(&[("board2", BLACK)]);
         let doc = reader(CardsEngine::Template).read_from_rgb(&f);
         assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[cfg(feature = "neural-reader")]
+    #[test]
+    fn an_insane_band_fails_when_the_engine_is_loaded() {
+        let slots = ["a".to_string(), "b".to_string()];
+        let cards = json!({"model": "no/such.onnx"});
+        let why = neural_engine(
+            cards.as_object().unwrap(),
+            ([0, 200, 10, 100], [0, 0, 200, 100]),
+            &slots,
+            &slots,
+            "t",
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(why.contains("hole_band"), "{why}");
+    }
+
+    /// A frame the bands do not fit in is not the screen they were measured on.
+    #[test]
+    fn a_frame_smaller_than_the_bands_is_not_read_by_the_neural_engine() {
+        let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
+        let doc = r.read_from_rgb(&RgbImage::new(150, 300));
+        assert_eq!(doc["cards"]["hole1"]["code"], Value::Null);
+        assert!(floors.lock().unwrap().is_empty());
     }
 
     #[test]

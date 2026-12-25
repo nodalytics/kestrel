@@ -18,6 +18,52 @@ pub struct BandCfg {
     pub board_slots: Vec<String>,
 }
 
+/// The narrowest column a band may be cut into, in pixels: about the width of a card index.
+const MIN_COLUMN: i32 = 24;
+
+/// How close to a column edge, as a fraction of the column's width, a box's centre may come before
+/// its column is a guess. A card index sits mid-column, half a column from either edge, so this
+/// leaves a band 35% of a column of play (about 29 px on an 84 px pitch) and abstains beyond it, on
+/// the way to reading the neighbour.
+const EDGE_MARGIN: f32 = 0.15;
+
+/// Refuses bands that could only misplace cards. Whether they are inside the frame on their far
+/// sides is only known with a frame: see [`BandCfg::fits`].
+pub fn check_bands(cfg: &BandCfg) -> Result<(), String> {
+    for (key, [x, y, w, h], slots) in [
+        ("hole_band", cfg.hole_band, &cfg.hole_slots),
+        ("board_band", cfg.board_band, &cfg.board_slots),
+    ] {
+        if x < 0 || y < 0 || w <= 0 || h <= 0 {
+            return Err(format!(
+                "cards.{key} must be inside the frame, with w and h above 0"
+            ));
+        }
+        if slots.is_empty() || i64::from(w) < i64::from(MIN_COLUMN) * slots.len() as i64 {
+            return Err(format!(
+                "cards.{key} is {w} px wide: each of its {} slots needs at least {MIN_COLUMN}",
+                slots.len()
+            ));
+        }
+    }
+    let [ax, ay, aw, ah] = cfg.hole_band.map(i64::from);
+    let [bx, by, bw, bh] = cfg.board_band.map(i64::from);
+    if ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah {
+        return Err("cards.hole_band and cards.board_band overlap".into());
+    }
+    Ok(())
+}
+
+impl BandCfg {
+    /// Whether both bands lie within a frame of this size.
+    pub fn fits(&self, width: u32, height: u32) -> bool {
+        [self.hole_band, self.board_band].iter().all(|band| {
+            let [x, y, w, h] = band.map(i64::from);
+            x >= 0 && y >= 0 && x + w <= i64::from(width) && y + h <= i64::from(height)
+        })
+    }
+}
+
 /// Boxes overlapping by more than this are sightings of one physical card.
 const SAME_CARD_IOU: f32 = 0.5;
 
@@ -52,23 +98,39 @@ struct Spot<'a> {
 }
 
 impl Spot<'_> {
+    /// Whether the spot's card can be placed: its best detection is clear of every column edge.
+    fn clear(&self, band: Rect, n: usize) -> bool {
+        position(self.best, band, n).is_none_or(|p| {
+            let within = p.fract();
+            (EDGE_MARGIN..=1.0 - EDGE_MARGIN).contains(&within)
+        })
+    }
+
     /// Whether the spot counts towards column `i` of `n` in `band`. A card sits where its best
-    /// detection is; a disputed one counts wherever any of its detections is, so a dispute across
-    /// a column edge leaves both slots unread.
+    /// detection is. One that is disputed, or too close to an edge to place, counts in every column
+    /// any of its detections is in or near, so that it leaves all of those unread.
     fn occupies(&self, band: Rect, n: usize, i: usize) -> bool {
-        match self.card {
-            Some(_) => column(self.best, band, n) == Some(i),
-            None => self.seen.iter().any(|d| column(d, band, n) == Some(i)),
+        if self.card.is_some() && self.clear(band, n) {
+            return column(self.best, band, n) == Some(i);
         }
+        let near = (i as f32 - EDGE_MARGIN)..=(i as f32 + 1.0 + EDGE_MARGIN);
+        self.seen
+            .iter()
+            .any(|d| position(d, band, n).is_some_and(|p| near.contains(&p)))
     }
 }
 
-/// Which of `n` equal columns of the band holds the centre of the box, if it is in the band.
-fn column(d: &Detection, [x, y, w, h]: Rect, n: usize) -> Option<usize> {
+/// Where the centre of the box is across the band, in columns from its left, if it is in the band.
+fn position(d: &Detection, [x, y, w, h]: Rect, n: usize) -> Option<f32> {
     let [x1, y1, x2, y2] = d.bbox;
     let (dx, dy) = ((x1 + x2) / 2.0 - x as f32, (y1 + y2) / 2.0 - y as f32);
     let inside = dx >= 0.0 && dx < w as f32 && dy >= 0.0 && dy < h as f32;
-    (inside && n > 0).then(|| ((dx * n as f32 / w as f32) as usize).min(n - 1))
+    (inside && n > 0).then(|| dx * n as f32 / w as f32)
+}
+
+/// Which of `n` equal columns of the band holds the centre of the box, if it is in the band.
+fn column(d: &Detection, band: Rect, n: usize) -> Option<usize> {
+    position(d, band, n).map(|p| (p as usize).min(n - 1))
 }
 
 /// Groups overlapping detections (chains of overlaps included) into one [`Spot`] each.
@@ -103,7 +165,7 @@ fn collapse(dets: &[Detection]) -> Vec<Spot<'_>> {
 /// The confidently read cards as `(slot, card)`, hole slots first. A slot left out is unread.
 ///
 /// A card goes to the slot whose column holds its centre, so a missed card never moves another into
-/// its slot. A slot with detections of different cards is left unread, however unsure some are. A
+/// its slot; a centre near a column edge leaves the slots on both sides unread. A slot with detections of different cards is left unread, however unsure some are. A
 /// card seen in two places is kept only where it is more confident. Pass detections from below
 /// `conf_accept` too, so that a weak second opinion can still veto a slot. An empty result means
 /// nothing was read, not that there are no cards.
@@ -130,9 +192,10 @@ pub fn assign(
             else {
                 continue;
             };
-            let card = here[0]
-                .card
-                .filter(|&card| here.iter().all(|s| s.card == Some(card)));
+            let card = here[0].card.filter(|&card| {
+                here.iter()
+                    .all(|s| s.card == Some(card) && s.clear(band, slots.len()))
+            });
             if let Some(card) = card.filter(|_| best.conf >= conf_accept) {
                 read.push((slot, card, best.conf));
             }
@@ -242,9 +305,66 @@ mod tests {
 
     #[test]
     fn a_card_sits_in_the_column_of_its_centre_not_its_corner() {
-        // left edge 632 is in hole1's column, centre 643 is in hole2's; the columns meet at 640
-        let dets = [det("7D", 0.8, 632.0, HOLE_Y)];
-        assert_eq!(codes(&dets), want(&[("hole2", "7d")]));
+        // a wide box: left edge 620 is in hole1's column, centre 670 is in hole2's
+        let mut d = det("7D", 0.8, 620.0, HOLE_Y);
+        d.bbox[2] = 720.0;
+        assert_eq!(codes(&[d]), want(&[("hole2", "7d")]));
+    }
+
+    #[test]
+    fn abstains_on_a_card_too_close_to_a_column_edge_to_call() {
+        // the hole columns are 140 wide and meet at 640: centres 620..660 are too close
+        for x in [610.0, 628.0, 630.0, 648.0] {
+            assert!(codes(&[det("7D", 0.9, x, HOLE_Y)]).is_empty(), "{x}");
+        }
+        assert_eq!(
+            codes(&[det("7D", 0.9, 605.0, HOLE_Y)]),
+            want(&[("hole1", "7d")])
+        );
+        assert_eq!(
+            codes(&[det("7D", 0.9, 653.0, HOLE_Y)]),
+            want(&[("hole2", "7d")])
+        );
+        // the outer edges of a band too: a card there says the band is off
+        assert!(codes(&[det("7D", 0.9, 492.0, HOLE_Y)]).is_empty());
+        assert!(codes(&[det("7D", 0.9, 757.0, HOLE_Y)]).is_empty());
+        // it may belong to either side, so it vetoes a clean card in either
+        for x in [520.0, 700.0] {
+            let dets = [det("7D", 0.9, 628.0, HOLE_Y), det("JH", 0.9, x, HOLE_Y)];
+            assert!(codes(&dets).is_empty(), "{x}");
+        }
+    }
+
+    #[test]
+    fn insane_bands_are_refused() {
+        assert_eq!(check_bands(&cfg()), Ok(()));
+        for hole in [
+            [-1, 540, 280, 90],
+            [500, -1, 280, 90],
+            [500, 540, 0, 90],
+            [500, 540, 280, 0],
+            [500, 540, 2 * MIN_COLUMN - 1, 90],
+            [500, 300, 280, 90], // across the board band
+        ] {
+            let bad = BandCfg {
+                hole_band: hole,
+                ..cfg()
+            };
+            assert!(check_bands(&bad).is_err(), "{hole:?}");
+        }
+        let no_slots = BandCfg {
+            board_slots: vec![],
+            ..cfg()
+        };
+        assert!(check_bands(&no_slots).is_err());
+    }
+
+    #[test]
+    fn bands_must_lie_inside_the_frame() {
+        assert!(cfg().fits(1280, 800));
+        assert!(cfg().fits(880, 630));
+        assert!(!cfg().fits(879, 800));
+        assert!(!cfg().fits(1280, 629));
     }
 
     #[test]
@@ -303,9 +423,9 @@ mod tests {
         // centres 639 and 641, either side of the hole columns' edge at 640
         let dets = [det("JH", 0.9, 628.0, HOLE_Y), det("JD", 0.6, 630.0, HOLE_Y)];
         assert!(codes(&dets).is_empty());
-        // the same card seen on both sides is still one card
+        // the same card seen on both sides: which column it is in is still a guess
         let dets = [det("JH", 0.9, 628.0, HOLE_Y), det("JH", 0.6, 630.0, HOLE_Y)];
-        assert_eq!(codes(&dets), want(&[("hole1", "Jh")]));
+        assert!(codes(&dets).is_empty());
     }
 
     #[test]
