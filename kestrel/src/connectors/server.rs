@@ -24,7 +24,7 @@ use super::json_util::{
 use super::observe_score::PaperTrade;
 use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
-use super::store::Store;
+use super::store::{Store, WriteErrors};
 use crate::core::buckets::buckets_init;
 use crate::core::headsup::{card_str, HUAction, HUAnswer, HUBlueprint, HUSpot};
 use crate::core::hu_hand::{play_hand, STACK as HU_STACK};
@@ -461,6 +461,8 @@ struct TableState {
     done: i32,
     total_bb: f64,
     summary: Value,
+    /// database writes that failed after their retries: hands in the files but missing from the database
+    db_errors: u64,
     luck: Vec<LuckHand>,
     /// observe (paper-trading) sessions only: the running scorer and its latest snapshot
     scorer: Option<PaperTrade>,
@@ -851,7 +853,7 @@ fn table_json(t: &TableRun, s: &TableState) -> Value {
     };
     let mut j = json!({"id": t.id, "kind": t.kind, "players": t.players, "human": t.human, "connector": t.spec.name,
                        "status": s.status, "model": t.model, "solver": t.solver, "hands_target": t.hands,
-                       "hands": s.done, "bb100": bb100, "won_bb": s.total_bb});
+                       "hands": s.done, "bb100": bb100, "won_bb": s.total_bb, "db_errors": s.db_errors});
     if !s.summary.is_null() {
         j["summary"] = s.summary.clone();
     }
@@ -1775,6 +1777,9 @@ fn table_thread(
                 }
                 ev["hands"] = json!(s.done);
                 ev["bb100"] = json!(s.total_bb / s.done as f64 * 100.0);
+                if let Some(n) = e["db_errors"].as_u64() {
+                    s.db_errors = n;
+                }
                 ev["won_bb"] = json!(s.total_bb);
                 if s.luck.len() >= 20 {
                     ev["luck"] = luck_estimate(&s.luck, 1).to_json();
@@ -2175,6 +2180,7 @@ fn practice_thread(
             .begin_session("practice", "practice", model, "none", logdir)
             .unwrap_or(0); // a copy: never stops play
     }
+    let mut db_errs = WriteErrors::default();
     let mut round: u64 = 0;
     let mut score: BTreeMap<String, Score> = BTreeMap::new();
     let mut finished = 0;
@@ -2319,15 +2325,13 @@ fn practice_thread(
                     if let Some(f) = log.as_mut() {
                         let _ = writeln!(f, "{ev}");
                     }
-                    if sid != 0 {
+                    if db.is_some() {
                         let mut row = ev.clone();
                         if let Some(o) = row.as_object_mut() {
                             o.remove("private"); // the database is served (/v1/hands): the hidden cards stay in the file
                         }
                         row["model"] = json!(model);
-                        if let Some(db) = &db {
-                            let _ = db.add_hand(sid, &row);
-                        }
+                        practice_row(c, t, &db, sid, &row, &mut db_errs);
                     }
                 }
                 if pace > 0 && e["type"] == "practice_decision" {
@@ -2362,6 +2366,44 @@ fn practice_thread(
         }
     }
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice", "status": status}));
+}
+
+/// a practice hand into the database. A write that still fails after its retries (or has no session row to go to) is
+/// counted on the table and published, so the dashboard shows that the database is missing hands
+fn practice_row(
+    c: &Ctx,
+    t: &TableRun,
+    db: &Option<Arc<Store>>,
+    sid: i64,
+    row: &Value,
+    errs: &mut WriteErrors,
+) {
+    if store_practice_hand(t, db, sid, row, errs) {
+        let n = errs.count;
+        let ev = json!({"type": "db_errors", "table": t.id, "connector": "practice", "kind": "practice",
+                        "db_errors": n});
+        c.hub.publish(ev);
+    }
+}
+
+/// true when the hand did not reach the database (then counted on the table)
+fn store_practice_hand(
+    t: &TableRun,
+    db: &Option<Arc<Store>>,
+    sid: i64,
+    row: &Value,
+    errs: &mut WriteErrors,
+) -> bool {
+    let Some(st) = db else { return false };
+    let r = if sid == 0 {
+        Err("database: no session row, hand not stored".to_string())
+    } else {
+        st.add_hand(sid, row).map(|_| ())
+    };
+    let Err(e) = r else { return false };
+    errs.note(&format!("kestreld: practice table {}", t.id), &e);
+    lock(&t.st).db_errors = errs.count;
+    true
 }
 
 /// chips (big blind 100) as big blinds, for labels
@@ -2479,6 +2521,7 @@ fn hu_practice_thread(
         db.begin_session("practice", "practice", &stored.join(" vs "), "none", logdir)
             .unwrap_or(0)
     });
+    let mut db_errs = WriteErrors::default();
     let mut rng = Mt64::new((t.id as u64).wrapping_mul(7919) ^ 0x5EED ^ seed_salt());
     let (mut sum, mut sum2, mut n) = (0.0f64, 0.0f64, 0i64); // player 0's result per hand, bb
     let publish = |ev: &mut Value| {
@@ -2712,12 +2755,10 @@ fn hu_practice_thread(
         if let Some(f) = log_file.as_mut() {
             let _ = writeln!(f, "{ev}");
         }
-        if sid != 0 {
+        if db.is_some() {
             let mut row = shown;
             row["model"] = json!(model);
-            if let Some(db) = &db {
-                let _ = db.add_hand(sid, &row);
-            }
+            practice_row(c, t, &db, sid, &row, &mut db_errs);
         }
         if pace > 0 {
             t.pause(pace * 2);
@@ -3627,6 +3668,80 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_practice_table_counts_and_shows_every_hand_its_database_lost() {
+        use super::super::store::{Store, WriteErrors};
+        use super::{lock, store_practice_hand, table_json, ConnectorSpec, TableRun};
+        use serde_json::json;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("kserver-dberr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Arc::new(Store::open(dir.join("t.db").to_str().unwrap()).unwrap());
+        let sid = st
+            .begin_session("practice", "practice", "m", "none", dir.to_str().unwrap())
+            .unwrap();
+        let t = TableRun::new(
+            7,
+            "practice",
+            ConnectorSpec::default(),
+            "m",
+            "none",
+            10,
+            2,
+            false,
+            false,
+        );
+        let (db, mut errs) = (Some(st.clone()), WriteErrors::default());
+        assert!(!store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 1}),
+            &mut errs
+        ));
+        assert_eq!(table_json(&t, &lock(&t.st))["db_errors"], 0);
+        st.fail_next_hands(100);
+        assert!(store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 2}),
+            &mut errs
+        ));
+        assert!(store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 3}),
+            &mut errs
+        ));
+        st.fail_next_hands(0);
+        assert!(!store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 4}),
+            &mut errs
+        ));
+        assert_eq!(table_json(&t, &lock(&t.st))["db_errors"], 2);
+        // no session row: the hand is lost all the same, and counted
+        assert!(store_practice_hand(
+            &t,
+            &db,
+            0,
+            &json!({"hand": 5}),
+            &mut errs
+        ));
+        assert_eq!(errs.count, 3);
+        assert!(!store_practice_hand(
+            &t,
+            &None,
+            0,
+            &json!({"hand": 6}),
+            &mut errs
+        ));
+    }
 
     /// restart is for HTTP and WebSocket study platforms only: the shipped desktop and VNC connectors, a declared
     /// real-money one and an unknown transport type are refused

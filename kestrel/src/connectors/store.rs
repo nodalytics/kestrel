@@ -87,6 +87,53 @@ pub struct Store {
     db: Mutex<Connection>,
     /// each heads-up hand's luck terms by hand id (an exact pre-flop equity costs ~2 ms, so results computes each once)
     luck: Mutex<std::collections::HashMap<i64, Option<LuckHand>>>,
+    /// tests only: how many coming hand writes fail as if the file were busy
+    #[cfg(test)]
+    fail_hands: Mutex<u32>,
+    /// tests only: hand write attempts, retries included
+    #[cfg(test)]
+    hand_tries: std::sync::atomic::AtomicU32,
+}
+
+/// the waits before each retry of a hand write that failed for a passing reason
+const HAND_RETRY_MS: [u64; 3] = [50, 200, 500];
+
+/// busy, locked or an I/O error can pass; a constraint or a missing table fails the same way every time
+fn transient(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked, SystemIoFailure};
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if matches!(f.code, DatabaseBusy | DatabaseLocked | SystemIoFailure))
+}
+
+/// failed database writes: every one counted, at most one line a second on stderr so a dead disk cannot flood it
+#[derive(Debug, Default)]
+pub struct WriteErrors {
+    pub count: u64,
+    last: Option<std::time::Instant>,
+    held: u64,
+}
+
+impl WriteErrors {
+    pub fn note(&mut self, who: &str, e: &str) {
+        self.count += 1;
+        if self
+            .last
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+        {
+            self.held += 1;
+            return;
+        }
+        let held = std::mem::take(&mut self.held);
+        let more = if held > 0 {
+            format!(", {held} more not shown")
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "{who}: {e} ({} failed database writes so far{more})",
+            self.count
+        );
+        self.last = Some(std::time::Instant::now());
+    }
 }
 
 const SCHEMA: &str = r#"
@@ -197,13 +244,15 @@ fn end_session_in(c: &Connection, session: i64, summary: &Value) -> Result<(), S
 }
 
 fn add_hand_in(c: &Connection, session: i64, h: &Value) -> Result<i64, String> {
-    let seq: i64 = c
-        .query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM hands WHERE session_id = ?",
-            [session],
-            |r| r.get(0),
-        )
-        .map_err(db)?;
+    try_add_hand(c, session, h).map_err(db)
+}
+
+fn try_add_hand(c: &Connection, session: i64, h: &Value) -> rusqlite::Result<i64> {
+    let seq: i64 = c.query_row(
+        "SELECT COALESCE(MAX(seq), 0) + 1 FROM hands WHERE session_id = ?",
+        [session],
+        |r| r.get(0),
+    )?;
     let mut hand = str_of(h, "hand_id");
     if hand.is_empty() {
         hand = str_of(h, "hand");
@@ -226,8 +275,7 @@ fn add_hand_in(c: &Connection, session: i64, h: &Value) -> Result<i64, String> {
             result,
             h.to_string()
         ],
-    )
-    .map_err(db)?;
+    )?;
     Ok(c.last_insert_rowid())
 }
 
@@ -329,6 +377,10 @@ impl Store {
             path: path.to_string(),
             db: Mutex::new(c),
             luck: Mutex::new(Default::default()),
+            #[cfg(test)]
+            fail_hands: Default::default(),
+            #[cfg(test)]
+            hand_tries: Default::default(),
         })
     }
 
@@ -376,9 +428,46 @@ impl Store {
         dedupe_practice_in(&self.conn())
     }
 
-    /// one line of hands.jsonl; returns its row id
+    /// one line of hands.jsonl; returns its row id. A busy, locked or I/O failure is retried after a short wait
+    /// (the connection is released meanwhile), so a moment's contention does not lose the hand
     pub fn add_hand(&self, session: i64, hand: &Value) -> Result<i64, String> {
-        add_hand_in(&self.conn(), session, hand)
+        let mut waits = HAND_RETRY_MS.iter();
+        loop {
+            match self.try_add_hand(session, hand) {
+                Err(e) if transient(&e) => match waits.next() {
+                    Some(&ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                    None => return Err(db(e)),
+                },
+                r => return r.map_err(db),
+            }
+        }
+    }
+
+    fn try_add_hand(&self, session: i64, hand: &Value) -> rusqlite::Result<i64> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.hand_tries.fetch_add(1, SeqCst);
+            let mut left = self.fail_hands.lock().unwrap_or_else(|e| e.into_inner());
+            if *left > 0 {
+                *left -= 1;
+                let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+                return Err(rusqlite::Error::SqliteFailure(busy, None));
+            }
+        }
+        try_add_hand(&self.conn(), session, hand)
+    }
+
+    /// tests: the next n hand writes fail as busy
+    #[cfg(test)]
+    pub(crate) fn fail_next_hands(&self, n: u32) {
+        *self.fail_hands.lock().unwrap_or_else(|e| e.into_inner()) = n;
+    }
+
+    /// tests: hand write attempts so far, retries included
+    #[cfg(test)]
+    pub(crate) fn hand_tries(&self) -> u32 {
+        self.hand_tries.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// record an intended game entry (the dry-run selector logs what it would buy)
@@ -1123,5 +1212,67 @@ mod results_tests {
         let few = few.iter().find(|g| g["solver"] == "none").unwrap();
         assert_eq!(few["series"], json!([[0, 0.0], [2, 0.5], [4, 3.0]]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    fn store(tag: &str) -> (Store, i64) {
+        let dir = std::env::temp_dir().join(format!("kstore-retry-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Store::open(dir.join("t.db").to_str().unwrap()).unwrap();
+        let sid = st
+            .begin_session("session", "slumbot", "hu", "none", dir.to_str().unwrap())
+            .unwrap();
+        (st, sid)
+    }
+
+    fn hands(st: &Store) -> i64 {
+        st.conn()
+            .query_row("SELECT COUNT(*) FROM hands", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_busy_hand_write_is_retried_until_it_lands() {
+        let (st, sid) = store("busy");
+        st.fail_next_hands(2);
+        assert!(st.add_hand(sid, &json!({"hand": 1})).is_ok());
+        assert_eq!(st.hand_tries(), 3);
+        assert_eq!(hands(&st), 1);
+    }
+
+    #[test]
+    fn a_write_still_busy_after_its_retries_fails_and_the_next_one_lands() {
+        let (st, sid) = store("dead");
+        st.fail_next_hands(10);
+        let e = st.add_hand(sid, &json!({"hand": 1})).unwrap_err();
+        assert!(e.contains("database"), "{e}");
+        assert_eq!(st.hand_tries(), 1 + HAND_RETRY_MS.len() as u32);
+        st.fail_next_hands(0);
+        assert!(st.add_hand(sid, &json!({"hand": 2})).is_ok());
+        assert_eq!(hands(&st), 1);
+    }
+
+    #[test]
+    fn a_constraint_violation_is_not_retried() {
+        let (st, sid) = store("fk");
+        assert!(st.add_hand(sid + 1000, &json!({"hand": 1})).is_err());
+        assert_eq!(st.hand_tries(), 1);
+        assert!(st.add_hand(sid, &json!({"hand": 2})).is_ok());
+        assert_eq!(st.hand_tries(), 2);
+    }
+
+    #[test]
+    fn every_failure_is_counted() {
+        let mut w = WriteErrors::default();
+        for _ in 0..5 {
+            w.note("test", "database: busy");
+        }
+        assert_eq!(w.count, 5);
+        assert_eq!(w.held, 4); // one line printed, the rest within the second held back but counted
     }
 }

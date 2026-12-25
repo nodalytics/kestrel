@@ -22,7 +22,7 @@ use super::json_util::{
 };
 use super::opponents::{OpponentBook, SeenAction};
 use super::profile::opponent_tilt;
-use super::store::{Spot, Store};
+use super::store::{Spot, Store, WriteErrors};
 use super::yaml::stod;
 use crate::core::headsup::{HUBlueprint, HUOption};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
@@ -98,6 +98,8 @@ pub struct SessionSummary {
     pub off_tree: i32,
     pub fallbacks: i32,
     pub outages: i32,
+    /// database writes that failed after their retries (hands missing from the database, not from the files)
+    pub db_errors: u64,
     pub bb100: f64,
     pub ci_lo: f64,
     pub ci_hi: f64,
@@ -112,7 +114,8 @@ impl SessionSummary {
     pub fn to_json(&self) -> Value {
         let mut j = json!({"connector": self.connector, "hands": self.hands, "bb100": self.bb100,
                            "ci95": [self.ci_lo, self.ci_hi], "errors": self.errors, "off_tree": self.off_tree,
-                           "fallbacks": self.fallbacks, "stopped": self.stopped, "outages": self.outages});
+                           "fallbacks": self.fallbacks, "stopped": self.stopped, "outages": self.outages,
+                           "db_errors": self.db_errors});
         if !self.luck.is_null() {
             j["luck_adjusted"] = self.luck.clone();
         }
@@ -138,11 +141,12 @@ fn model_name(m: &str) -> String {
     }
 }
 
-// the session's rows in the database, when there is one; a database error is reported once and never stops play
+// the session's rows in the database, when there is one. A failed write never stops play (the files are still
+// written), but each is counted and reported, so a session cannot lose hands from its record without a trace
 struct DbLog {
     st: Option<Arc<Store>>,
     id: i64,
-    warned: bool,
+    errors: WriteErrors,
 }
 
 impl DbLog {
@@ -150,7 +154,7 @@ impl DbLog {
         let mut d = DbLog {
             st: plan.store.clone(),
             id: 0,
-            warned: false,
+            errors: WriteErrors::default(),
         };
         let (model, solver, out) = (
             if plan.label.is_empty() {
@@ -172,10 +176,10 @@ impl DbLog {
         match f(&st) {
             Ok(v) => Some(v),
             Err(e) => {
-                if !self.warned {
-                    eprintln!("kestrel: database: {e} (the session's files are still written)");
-                }
-                self.warned = true;
+                self.errors.note(
+                    "kestrel",
+                    &format!("{e} (the session's files are still written)"),
+                );
                 None
             }
         }
@@ -184,6 +188,11 @@ impl DbLog {
     fn hand(&mut self, h: &Value) -> i64 {
         let id = self.id;
         if id == 0 {
+            // with a database but no session row (its insert failed), the hand is lost all the same
+            if self.st.is_some() {
+                self.errors
+                    .note("kestrel", "database: no session row, hand not stored");
+            }
             return 0;
         }
         self.guard(|s| s.add_hand(id, h)).unwrap_or(0)
@@ -737,9 +746,11 @@ pub fn run_session(
         let mut ev = line.clone();
         ev["type"] = json!("hand");
         ev["hand"] = json!(h + 1);
+        ev["db_errors"] = json!(db.errors.count);
         emit(ev);
     }
     sum.outages = outages.load(Ordering::Relaxed);
+    sum.db_errors = db.errors.count;
     sum.hands = results.len() as i32;
     let (m, lo, hi) = bootstrap(&results);
     sum.bb100 = m * 100.0;
@@ -891,6 +902,7 @@ impl Nm<'_> {
         ev["type"] = json!("hand");
         ev["table9"] = json!(true);
         ev["hand"] = json!(self.results.len() as i32);
+        ev["db_errors"] = json!(self.db.errors.count);
         self.emit(ev);
         Ok(())
     }
@@ -1941,6 +1953,7 @@ pub fn run_ninemax_session(
         st.emit(ev);
     }
     sum.outages = outages.load(Ordering::Relaxed);
+    sum.db_errors = st.db.errors.count;
     sum.hands = st.results.len() as i32;
     let (m, lo, hi) = bootstrap(&st.results);
     sum.bb100 = m * 100.0;
@@ -2013,5 +2026,53 @@ mod observe_tests {
         assert_eq!(ev["resolve_policy_shift"], json!(0.4));
         assert_eq!(ev["resolve_top_changed"], json!(true));
         assert_eq!(ev["resolve_ev_delta_bb"], json!(1.5));
+    }
+}
+
+#[cfg(test)]
+mod db_log_tests {
+    use super::*;
+
+    fn log(tag: &str) -> (Arc<Store>, DbLog) {
+        let dir = std::env::temp_dir().join(format!("ksession-dblog-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Arc::new(Store::open(dir.join("t.db").to_str().unwrap()).unwrap());
+        let plan = SessionPlan {
+            store: Some(st.clone()),
+            out_dir: dir.to_str().unwrap().to_string(),
+            ..SessionPlan::default()
+        };
+        let d = DbLog::new(&plan, "slumbot");
+        (st, d)
+    }
+
+    #[test]
+    fn every_lost_hand_is_counted_and_reported_and_the_rest_are_stored() {
+        let (st, mut d) = log("lost");
+        assert!(d.hand(&json!({"hand": 1})) > 0);
+        st.fail_next_hands(100); // the file stays busy past every retry
+        assert_eq!(d.hand(&json!({"hand": 2})), 0);
+        assert_eq!(d.hand(&json!({"hand": 3})), 0);
+        assert_eq!(
+            d.errors.count, 2,
+            "each failed write counts, not just the first"
+        );
+        st.fail_next_hands(1); // a moment's contention: the retry stores it
+        assert!(d.hand(&json!({"hand": 4})) > 0);
+        assert_eq!(d.errors.count, 2);
+        let sum = SessionSummary {
+            db_errors: d.errors.count,
+            ..Default::default()
+        };
+        assert_eq!(sum.to_json()["db_errors"], 2);
+    }
+
+    #[test]
+    fn a_missing_session_row_counts_every_hand_as_lost() {
+        let (_st, mut d) = log("norow");
+        d.id = 0; // as when the session's insert failed
+        assert_eq!(d.hand(&json!({"hand": 1})), 0);
+        assert_eq!(d.errors.count, 1);
     }
 }

@@ -406,7 +406,7 @@ function screenView(t) {
         <div class="stats">
           <div class="stat"><div class="v mono">${hands}${t.target ? `<span style="color:var(--muted);font-size:13px"> / ${t.target}</span>` : ""}</div><div class="l">hands</div></div>
           <div class="stat"><div class="v mono ${total >= 0 ? "win" : "loss"}">${sign(total)} bb</div><div class="l">won${hands ? ` · ${sign(rate)} bb/100` : ""}</div></div>
-        </div>${t.luck ? `<div class="engine mono" style="margin:10px 0 0">luck-adjusted ${sign(t.luck.adjusted_bb100)} bb/100 [${sign(t.luck.adjusted_ci95[0])}, ${sign(t.luck.adjusted_ci95[1])}] · variance ÷${(+t.luck.variance_reduction).toFixed(1)}</div>` : ""}${spark(t)}
+        </div>${t.luck ? `<div class="engine mono" style="margin:10px 0 0">luck-adjusted ${sign(t.luck.adjusted_bb100)} bb/100 [${sign(t.luck.adjusted_ci95[0])}, ${sign(t.luck.adjusted_ci95[1])}] · variance ÷${(+t.luck.variance_reduction).toFixed(1)}</div>` : ""}${dbWarn(t)}${spark(t)}
         <div class="row-end" style="margin-top:12px">${restartButton(t)}<button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop after this hand" : `Close · ${esc(t.status)}`}</button></div>
       </div>
       <div class="panel"><h3>Hands</h3><div class="log">${recent || `<div class="why">No hands yet</div>`}</div></div>
@@ -531,7 +531,7 @@ function table9View(t) {
           <div class="stat"><div class="v mono">${hands}${t.target ? `<span style="color:var(--muted);font-size:13px"> / ${t.target}</span>` : ""}</div><div class="l">hands</div></div>
           <div class="stat"><div class="v mono ${total >= 0 ? "win" : "loss"}">${sign(total)} bb</div><div class="l">won${hands ? ` · ${sign(t.bb100 || 0)} bb/100` : ""}</div></div>
         </div>
-        <div class="engine mono" style="margin:10px 0 0">${places.length ? `places ${places.join(" · ")} · mean ${mean.toFixed(2)}` : "no tournament finished yet"}</div>${spark(t)}
+        <div class="engine mono" style="margin:10px 0 0">${places.length ? `places ${places.join(" · ")} · mean ${mean.toFixed(2)}` : "no tournament finished yet"}</div>${dbWarn(t)}${spark(t)}
         <div class="row-end" style="margin-top:12px">${restartButton(t)}<button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div>
       </div>
       <div class="panel"><h3>Hands</h3><div class="log">${recent || `<div class="why">No hands yet</div>`}</div></div>
@@ -552,7 +552,7 @@ function practiceView(t) {
     <div class="side">
       ${t.human ? movesPanel(t) : `<div class="panel"><h3>Last move${d ? ` · ${esc(d.pos)} ${esc(d.name)}` : ""}</h3>${bars ? `<div class="bars">${bars}</div><div class="why">${esc(t.model)} · ${STREETS[d.street]} · value ${sign(d.value_bb)} bb</div>` : `<div class="why">Waiting for the first decision…</div>`}</div>`}
       <div class="panel"><h3>${hu ? "Heads-up practice" : `Practice tournament ${t.tournament || 1}`}</h3><div class="engine mono">${(t.model || "").includes(" vs ") ? esc(t.model) : t.human ? `you against ${esc(t.model)}` : hu ? `${esc(t.model)} against itself` : `${esc(t.model)} in every seat`} · ${hu ? "200bb, stacks reset each hand" : `${t.players || 9}-handed start`} · ${t.hands || 0}${t.target ? ` / ${t.target}` : ""} hands${t.huNow ? ` · two left: ${esc(t.huNow)} is playing the model seats` : ""}</div>
-        <div class="standings">${rows || `<div class="why">Standings after the first hand</div>`}</div>
+        <div class="standings">${rows || `<div class="why">Standings after the first hand</div>`}</div>${dbWarn(t)}
         <div class="row-end" style="margin-top:12px"><button class="btn ghost" onclick="resetTable(${t.id})" title="Start this table again with the same settings and fresh stacks (its hands so far are kept)">Reset</button><button class="btn" onclick="stopTable(${t.id})" title="${t.status === "playing" ? "Stop after this hand" : "Remove it from the dashboard (its hands are kept)"}">${t.status === "playing" ? "Stop" : `Close · ${esc(t.status)}`}</button></div></div>
       ${t.match !== undefined ? leaderboard(t.match) : ""}
     </div></div>`;
@@ -657,6 +657,8 @@ function onEvent(e) {
   if (e.type === "table" && e.status === "closed") return closeTab(e.table);  // closed here or on another device
   const t = upsert(e.table, e.connector);
   if (e.type === "observe_score") { t.score = e; return schedule(); } // its own slot, never t.state
+  if (e.db_errors != null) t.dbErrors = e.db_errors;
+  if (e.type === "db_errors") return schedule();
   if (e.kind === "practice") t.kind = "practice";
   if (e.table9) {
     t.table9 = true;
@@ -692,7 +694,7 @@ async function load() {
   for (const id of [...tables.keys()]) if (!s.sessions.some(x => x.id === id)) tables.delete(id);  // an older server's
   if (current != null && !tables.has(current) && !s.sessions.some(x => x.id === current)) current = null;
   for (const x of s.sessions) {
-    const t = upsert(x.id, x.connector); Object.assign(t, { status: x.status, hands: x.hands, bb100: x.bb100, won: x.won_bb, luck: x.luck, target: x.hands_target, model: x.model, solver: x.solver, kind: x.kind, players: x.players, human: x.human });
+    const t = upsert(x.id, x.connector); Object.assign(t, { status: x.status, hands: x.hands, bb100: x.bb100, won: x.won_bb, luck: x.luck, dbErrors: x.db_errors || 0, target: x.hands_target, model: x.model, solver: x.solver, kind: x.kind, players: x.players, human: x.human });
     if (x.kind === "practice" && x.summary) t.standings = x.summary;
     if (x.kind !== "practice" && x.players > 2) { t.table9 = true; if (x.summary?.tournaments) t.places = x.summary.tournaments.map(y => y.place); }
     const d = await api(`/v1/sessions/${x.id}`);
@@ -916,6 +918,10 @@ async function resetTable(id) {
   tables.delete(id); current = r.id; setView("screen"); toast(`Reset: table #${r.id}`);
 }
 // only HTTP and WebSocket study platforms restart; the server says which (desktop, VNC and real-money tables never)
+// hands written to the files but not to the database (it failed after retries): Results and history will miss them
+function dbWarn(t) {
+  return t.dbErrors > 0 ? `<div class="engine mono loss" style="margin:10px 0 0" title="These hands are in the session's hands.jsonl but missing from the database (see the server's log)">⚠ ${t.dbErrors} database write${t.dbErrors > 1 ? "s" : ""} failed · hands missing from Results</div>` : "";
+}
 function restartButton(t) {
   const c = connectors.find(x => x.name === t.connector);
   return c && c.restart ? `<button class="btn ghost" onclick="restartTable(${t.id})" title="Stop this session and start a new one with the same venue, model, solver and hands (its hands so far are kept)">Restart</button>` : "";
