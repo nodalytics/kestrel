@@ -15,6 +15,7 @@ every model (`docs/design.md`). Items 1 to 5 are being worked on; 6 waits. Item 
 | 7 | Speed: the 9-max search, the river buckets, the network's multiply | 1–3 done 2026-12-20 (a search 4.6× faster, the same bits); 4–7 to do |
 | 8 | Closing table screens and sessions from the web app | to do (requested 2026-12-20) |
 | 9 | What a connector file can and cannot describe (limits, 2026-12-23) | known limits, no work started |
+| 10 | The `real_money` field on connector files: keep it or drop it | kept for now (decided 2026-12-24) |
 | — | Calibrated hand ranges (conformal) | done, 2026-12-20: `POST /v1/ranges`, `GET /v1/gossip/calibration?ranges=0.2` |
 
 ## 1. Re-solving before the river
@@ -276,4 +277,16 @@ Adding a bot platform is meant to be a YAML file in `connectors/`, with no code.
 
 **Test, when a platform needs either:** its connector file plus the extension plays a full test-platform session
 with no fallbacks or errors, and the existing connectors' tests still pass.
+
+## 10. The `real_money` field on connector files (2026-12-24)
+
+Session restart (`POST /v1/sessions/{id}/restart`) refuses any connector whose file sets `real_money` to anything but
+`false` (`server.rs`, the restart check). No connector declared this before, so the field is new with restart.
+
+It is a second guard, not the main one: the real-money connectors in the repo are all desktop or VNC transports, which
+restart already refuses by transport. **Decision (2026-12-24): keep it.** Dropping it is one check in `server.rs` and
+its test cases.
+
+**Open:** whether other features (or the connector loader itself) should read `real_money` too, and whether the
+real-money connector files should set it explicitly.
 

@@ -8,6 +8,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::json_util::{contains, get_i64, pairs, parse, size, value_i64, value_int, value_str};
+use super::model_fetch::url_host;
 use super::yaml::from_yaml;
 use crate::core::random::std_sort;
 
@@ -230,6 +231,17 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
             } else {
                 "desktop: this computer's screen, mouse and keyboard".to_string()
             });
+        // a card model named by URL is downloaded from there: disclose that host too
+        if let Some(url) = tr
+            .get("cards")
+            .and_then(|cards| cards.get("model"))
+            .and_then(|model| model.get("url"))
+            .and_then(Value::as_str)
+        {
+            c.hosts.push(
+                url_host(url).unwrap_or_else(|| "a card model url that cannot be read".into()),
+            );
+        }
     } else {
         let ws = value_str(tr, "websocket", "")?; // default worked out first, as the C++ argument is
         let base = value_str(tr, "base_url", &ws)?;
@@ -1396,6 +1408,25 @@ fields:
             !disclosure(r#""false""#).contains("insecure"),
             "string false"
         );
+    }
+
+    /// A card model named by URL is downloaded from there, so `kestreld check` names that host:
+    /// without the URL's credentials, path or query. A local model file adds nothing.
+    #[test]
+    fn a_card_model_url_is_disclosed_as_a_host() {
+        let hosts = |model: &str| {
+            let cards = format!("type: desktop\n  cards: {{engine: neural, model: {model}}}");
+            let yaml = DESKTOP_YAML.replace("type: desktop", &cards);
+            assert_ne!(yaml, DESKTOP_YAML);
+            load_yaml(&yaml).unwrap().hosts
+        };
+        let local = hosts(r#""cards.onnx""#);
+        assert_eq!(local.len(), 1, "{local:?}");
+        let remote = hosts(
+            r#"{url: "https://user:s3cret@models.example:8443/m.onnx?sig=s3cret", sha256: "00"}"#,
+        );
+        assert_eq!(remote[0], local[0]);
+        assert_eq!(remote[1..], ["models.example:8443".to_string()]);
     }
 
     /// `observe_only` is rejected on a transport that cannot enforce it (HTTP), so it can never give

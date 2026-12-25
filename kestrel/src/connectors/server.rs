@@ -24,7 +24,7 @@ use super::json_util::{
 use super::observe_score::PaperTrade;
 use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
-use super::store::Store;
+use super::store::{Store, WriteErrors};
 use crate::core::buckets::buckets_init;
 use crate::core::headsup::{card_str, HUAction, HUAnswer, HUBlueprint, HUSpot};
 use crate::core::hu_hand::{play_hand, STACK as HU_STACK};
@@ -461,6 +461,8 @@ struct TableState {
     done: i32,
     total_bb: f64,
     summary: Value,
+    /// database writes that failed after their retries: hands in the files but missing from the database
+    db_errors: u64,
     luck: Vec<LuckHand>,
     /// observe (paper-trading) sessions only: the running scorer and its latest snapshot
     scorer: Option<PaperTrade>,
@@ -492,6 +494,10 @@ struct TableRun {
     wait: Mutex<Wait>,
     wait_cv: Condvar,
     th: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// the request body a table was started with, so a reset or a restart starts the same table again
+    config: Mutex<Value>,
+    /// claimed by the one reset or restart that replaces this table: a second at the same time gets 409, not a twin
+    replacing: AtomicBool,
 }
 
 impl TableRun {
@@ -529,7 +535,15 @@ impl TableRun {
             }),
             wait_cv: Condvar::new(),
             th: Mutex::new(None),
+            config: Mutex::new(Value::Null),
+            replacing: AtomicBool::new(false),
         }
+    }
+    /// the first caller wins the right to replace this table; every other caller until it is released loses
+    fn claim_replace(&self) -> bool {
+        self.replacing
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
@@ -538,6 +552,14 @@ impl TableRun {
         self.stop.store(true, Ordering::Relaxed);
         let _g = lock(&self.wait);
         self.wait_cv.notify_all();
+    }
+    /// a practice table's pace between moves, cut short by a stop: the hand still ends, at once, so a reset that
+    /// waits for it does not wait a slow table's whole hand
+    fn pause(&self, ms: u64) {
+        let g = lock(&self.wait);
+        let _ = self
+            .wait_cv
+            .wait_timeout_while(g, Duration::from_millis(ms), |_| !self.stopped());
     }
 }
 
@@ -831,7 +853,7 @@ fn table_json(t: &TableRun, s: &TableState) -> Value {
     };
     let mut j = json!({"id": t.id, "kind": t.kind, "players": t.players, "human": t.human, "connector": t.spec.name,
                        "status": s.status, "model": t.model, "solver": t.solver, "hands_target": t.hands,
-                       "hands": s.done, "bb100": bb100, "won_bb": s.total_bb});
+                       "hands": s.done, "bb100": bb100, "won_bb": s.total_bb, "db_errors": s.db_errors});
     if !s.summary.is_null() {
         j["summary"] = s.summary.clone();
     }
@@ -1447,7 +1469,8 @@ fn list_connectors(c: &Ctx, _: &Arc<Ctx>, _: &mut Request, res: &mut Response) -
         let mine =
             !c.o.connectors_mine.is_empty() && path_eq(parent_path(&s.path), &c.o.connectors_mine);
         a.push(json!({"name": s.name, "codec": s.codec, "players": s.players, "path": s.path, "hosts": s.hosts,
-                      "env": s.env, "big": s.big, "stack": s.stack, "mine": mine}));
+                      "env": s.env, "big": s.big, "stack": s.stack, "mine": mine,
+                      "restart": restartable(&s).is_ok()}));
     }
     reply(
         res,
@@ -1560,6 +1583,12 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
         reply(res, json!({"error": "need connector (a name)"}), 400);
         return Ok(());
     };
+    session_from(c, ctx, &body, res)
+}
+
+/// a platform session from its request body: start_session, and a restart replaying the body it kept
+fn session_from(c: &Ctx, ctx: &Arc<Ctx>, body: &Value, res: &mut Response) -> Res {
+    let body = body.clone();
     for k in ["model", "solver"] {
         if obj_get(&body, k).is_some_and(|v| !v.is_string()) {
             reply(res, json!({"error": format!("{k} must be a string")}), 400);
@@ -1677,6 +1706,7 @@ fn start_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response)
             observe,
         )
     });
+    *lock(&t.config) = body.clone();
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": name, "status": "starting", "model": model,
                          "solver": solver, "players": t.players}));
     let (ctx, t2) = (ctx.clone(), t.clone());
@@ -1747,6 +1777,9 @@ fn table_thread(
                 }
                 ev["hands"] = json!(s.done);
                 ev["bb100"] = json!(s.total_bb / s.done as f64 * 100.0);
+                if let Some(n) = e["db_errors"].as_u64() {
+                    s.db_errors = n;
+                }
                 ev["won_bb"] = json!(s.total_bb);
                 if s.luck.len() >= 20 {
                     ev["luck"] = luck_estimate(&s.luck, 1).to_json();
@@ -1784,6 +1817,12 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
         reply(res, json!({"error": "bad JSON"}), 400);
         return Ok(());
     };
+    practice_from(c, ctx, &body, res)
+}
+
+/// a practice table from its request body: start_practice, and a reset replaying the body it kept
+fn practice_from(c: &Ctx, ctx: &Arc<Ctx>, body: &Value, res: &mut Response) -> Res {
+    let body = body.clone();
     let mut names: Vec<String> = vec![]; // "" is the user's seat
     let by_seat = contains(&body, "seats");
     if by_seat || contains(&body, "models") {
@@ -1976,6 +2015,7 @@ fn start_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response
             id, "practice", spec, &model, "none", hands, pc.players, pc.human, false,
         )
     });
+    *lock(&t.config) = body.clone();
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
                          "status": "playing", "model": model, "solver": "none", "players": pc.players,
                          "human": pc.human, "heads_up": hu}));
@@ -2090,6 +2130,7 @@ fn start_hu_practice(
     let t = c
         .hub
         .add(|id| TableRun::new(id, "practice", spec, &model, "none", hands, 2, human, false));
+    *lock(&t.config) = body.clone();
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
                          "status": "playing", "model": model, "solver": "none", "players": 2, "human": human,
                          "headsup": true}));
@@ -2139,6 +2180,7 @@ fn practice_thread(
             .begin_session("practice", "practice", model, "none", logdir)
             .unwrap_or(0); // a copy: never stops play
     }
+    let mut db_errs = WriteErrors::default();
     let mut round: u64 = 0;
     let mut score: BTreeMap<String, Score> = BTreeMap::new();
     let mut finished = 0;
@@ -2283,19 +2325,17 @@ fn practice_thread(
                     if let Some(f) = log.as_mut() {
                         let _ = writeln!(f, "{ev}");
                     }
-                    if sid != 0 {
+                    if db.is_some() {
                         let mut row = ev.clone();
                         if let Some(o) = row.as_object_mut() {
                             o.remove("private"); // the database is served (/v1/hands): the hidden cards stay in the file
                         }
                         row["model"] = json!(model);
-                        if let Some(db) = &db {
-                            let _ = db.add_hand(sid, &row);
-                        }
+                        practice_row(c, t, &db, sid, &row, &mut db_errs);
                     }
                 }
                 if pace > 0 && e["type"] == "practice_decision" {
-                    std::thread::sleep(Duration::from_millis(pace));
+                    t.pause(pace);
                 }
             };
             let r = if pc.human {
@@ -2308,7 +2348,7 @@ fn practice_thread(
                 break 'tables;
             }
             if pace > 0 {
-                std::thread::sleep(Duration::from_millis(pace * 2));
+                t.pause(pace * 2);
             }
         }
     }
@@ -2326,6 +2366,44 @@ fn practice_thread(
         }
     }
     c.hub.publish(json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice", "status": status}));
+}
+
+/// a practice hand into the database. A write that still fails after its retries (or has no session row to go to) is
+/// counted on the table and published, so the dashboard shows that the database is missing hands
+fn practice_row(
+    c: &Ctx,
+    t: &TableRun,
+    db: &Option<Arc<Store>>,
+    sid: i64,
+    row: &Value,
+    errs: &mut WriteErrors,
+) {
+    if store_practice_hand(t, db, sid, row, errs) {
+        let n = errs.count;
+        let ev = json!({"type": "db_errors", "table": t.id, "connector": "practice", "kind": "practice",
+                        "db_errors": n});
+        c.hub.publish(ev);
+    }
+}
+
+/// true when the hand did not reach the database (then counted on the table)
+fn store_practice_hand(
+    t: &TableRun,
+    db: &Option<Arc<Store>>,
+    sid: i64,
+    row: &Value,
+    errs: &mut WriteErrors,
+) -> bool {
+    let Some(st) = db else { return false };
+    let r = if sid == 0 {
+        Err("database: no session row, hand not stored".to_string())
+    } else {
+        st.add_hand(sid, row).map(|_| ())
+    };
+    let Err(e) = r else { return false };
+    errs.note(&format!("kestreld: practice table {}", t.id), &e);
+    lock(&t.st).db_errors = errs.count;
+    true
 }
 
 /// chips (big blind 100) as big blinds, for labels
@@ -2443,6 +2521,7 @@ fn hu_practice_thread(
         db.begin_session("practice", "practice", &stored.join(" vs "), "none", logdir)
             .unwrap_or(0)
     });
+    let mut db_errs = WriteErrors::default();
     let mut rng = Mt64::new((t.id as u64).wrapping_mul(7919) ^ 0x5EED ^ seed_salt());
     let (mut sum, mut sum2, mut n) = (0.0f64, 0.0f64, 0i64); // player 0's result per hand, bb
     let publish = |ev: &mut Value| {
@@ -2606,7 +2685,7 @@ fn hu_practice_thread(
             lock(&t.st).state = ev.clone();
             c.hub.publish(ev);
             if pace > 0 && !names[p].is_empty() {
-                std::thread::sleep(Duration::from_millis(pace));
+                t.pause(pace);
             }
         };
         let Some(end) = play_hand(&deck, HU_STACK, &mut decide, &mut acted) else {
@@ -2676,15 +2755,13 @@ fn hu_practice_thread(
         if let Some(f) = log_file.as_mut() {
             let _ = writeln!(f, "{ev}");
         }
-        if sid != 0 {
+        if db.is_some() {
             let mut row = shown;
             row["model"] = json!(model);
-            if let Some(db) = &db {
-                let _ = db.add_hand(sid, &row);
-            }
+            practice_row(c, t, &db, sid, &row, &mut db_errs);
         }
         if pace > 0 {
-            std::thread::sleep(Duration::from_millis(pace * 2));
+            t.pause(pace * 2);
         }
     }
     let status = if t.stopped() { "stopped" } else { "finished" };
@@ -2998,6 +3075,150 @@ fn stop_session(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) ->
     Ok(())
 }
 
+/// a practice table started again with the same body: the old one stops (its hands stay in the database and its
+/// folder), and a new id means a new seed, so fresh stacks from the first level. The old table leaves the dashboard
+/// only once the new one has started, so a refused restart keeps it there
+fn reset_practice(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let id = table_id(&req.matches[1]);
+    if id < 0 {
+        reply(res, json!({"error": "table id out of range"}), 400);
+        return Ok(());
+    }
+    let Some(t) = lock(&c.hub.m).tables.get(&id).cloned() else {
+        reply(res, json!({"error": "no such table"}), 404);
+        return Ok(());
+    };
+    let cfg = lock(&t.config).clone();
+    if t.kind != "practice" || cfg.is_null() {
+        reply(res, json!({"error": "only practice tables reset"}), 400);
+        return Ok(());
+    }
+    if !t.claim_replace() {
+        reply(
+            res,
+            json!({"error": "this table is being reset already"}),
+            409,
+        );
+        return Ok(());
+    }
+    t.set_stop();
+    if let Some(h) = lock(&t.th).take() {
+        let _ = h.join(); // its last hand is written and its database session ended before the new one starts
+    }
+    let r = practice_from(c, ctx, &cfg, res);
+    if r.is_err() || res.status != 201 {
+        t.replacing.store(false, Ordering::SeqCst); // refused: the stopped table stays, and may be reset again
+        return r;
+    }
+    let new: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+    lock(&c.hub.m).tables.remove(&id);
+    c.hub
+        .publish(json!({"type": "table", "table": id, "status": "closed"}));
+    reply(
+        res,
+        json!({"id": new["id"], "reset": id, "config": cfg}),
+        201,
+    );
+    Ok(())
+}
+
+/// whether a platform session may restart: only a study or bot platform reached over HTTP or WebSocket. A desktop or
+/// VNC table is a real client on someone's screen, and a connector that says it plays for real money is never
+/// restarted unattended; anything this does not recognise is refused (it fails closed)
+fn restartable(spec: &ConnectorSpec) -> Result<(), String> {
+    let tr = &spec.raw["transport"];
+    let ty = tr.get("type").filter(|v| !v.is_null());
+    if ty.is_some_and(|v| !matches!(v.as_str(), Some("http" | "websocket"))) {
+        return Err(format!(
+            "{}: restart is for HTTP and WebSocket platforms, not a desktop or VNC table",
+            spec.name
+        ));
+    }
+    if !contains(tr, "base_url") && !contains(tr, "websocket") {
+        return Err(format!(
+            "{}: restart is for HTTP and WebSocket platforms",
+            spec.name
+        ));
+    }
+    if spec
+        .raw
+        .get("real_money")
+        .is_some_and(|v| !v.is_null() && *v != Value::Bool(false))
+    {
+        return Err(format!(
+            "{}: a real-money connector is not restarted",
+            spec.name
+        ));
+    }
+    Ok(())
+}
+
+/// a platform session started again with the same body: the old one stops (its hands stay in the database and its
+/// folder, its session row ended) and a new session gets its own id, count and row. The connector is checked both as
+/// the old session loaded it and as its file reads now, since the new session loads it again by name
+fn restart_session(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
+    let id = table_id(&req.matches[1]);
+    if id < 0 {
+        reply(res, json!({"error": "table id out of range"}), 400);
+        return Ok(());
+    }
+    let Some(t) = lock(&c.hub.m).tables.get(&id).cloned() else {
+        reply(res, json!({"error": "no such table"}), 404);
+        return Ok(());
+    };
+    if t.kind == "practice" {
+        reply(
+            res,
+            json!({"error": format!("a practice table resets: POST /v1/practice/{id}/reset")}),
+            400,
+        );
+        return Ok(());
+    }
+    let cfg = lock(&t.config).clone();
+    if t.kind != "session" || cfg.is_null() {
+        reply(res, json!({"error": "this table cannot restart"}), 400);
+        return Ok(());
+    }
+    let now = all_connectors(&c.o, None)
+        .into_iter()
+        .find(|s| s.name == t.spec.name);
+    let check = match &now {
+        None => Err(format!("no connector {} now", t.spec.name)),
+        Some(s) => restartable(&t.spec).and_then(|_| restartable(s)),
+    };
+    if let Err(e) = check {
+        reply(res, json!({"error": e}), 400);
+        return Ok(());
+    }
+    if !t.claim_replace() {
+        reply(
+            res,
+            json!({"error": "this session is being restarted already"}),
+            409,
+        );
+        return Ok(());
+    }
+    t.set_stop();
+    if let Some(h) = lock(&t.th).take() {
+        let _ = h.join(); // its last hand is written and its database session ended before the new one starts
+    }
+    let r = session_from(c, ctx, &cfg, res);
+    if r.is_err() || res.status != 201 {
+        t.replacing.store(false, Ordering::SeqCst); // refused: the stopped session stays, and may be restarted again
+        return r;
+    }
+    let new: Value = serde_json::from_slice(&res.body).unwrap_or(Value::Null);
+    lock(&c.hub.m).tables.remove(&id);
+    c.hub
+        .publish(json!({"type": "table", "table": id, "status": "closed"}));
+    reply(
+        res,
+        json!({"id": new["id"], "restart": id, "config": cfg}),
+        201,
+    );
+    Ok(())
+}
+
 fn events(c: &Ctx, ctx: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let number = |v: &str| {
         cpp_stol(v, i64::MIN, i64::MAX)
@@ -3297,6 +3518,14 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         "/act",
         route(&ctx, practice_act),
     );
+    srv.route_capture(
+        "POST",
+        "/v1/practice/",
+        digits,
+        (1, usize::MAX),
+        "/reset",
+        route(&ctx, reset_practice),
+    );
     srv.route("POST", "/v1/icm", route(&ctx, icm_route));
     srv.route("POST", "/v1/decide", route(&ctx, decide));
     srv.route("GET", "/v1/sessions", route(&ctx, sessions));
@@ -3315,6 +3544,14 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
         (1, usize::MAX),
         "",
         route(&ctx, stop_session),
+    );
+    srv.route_capture(
+        "POST",
+        "/v1/sessions/",
+        digits,
+        (1, usize::MAX),
+        "/restart",
+        route(&ctx, restart_session),
     );
     srv.route("GET", "/v1/events", route(&ctx, events));
 
@@ -3431,6 +3668,133 @@ pub fn serve(o: &ServeOptions) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_practice_table_counts_and_shows_every_hand_its_database_lost() {
+        use super::super::store::{Store, WriteErrors};
+        use super::{lock, store_practice_hand, table_json, ConnectorSpec, TableRun};
+        use serde_json::json;
+        use std::sync::Arc;
+        let dir = std::env::temp_dir().join(format!("kserver-dberr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = Arc::new(Store::open(dir.join("t.db").to_str().unwrap()).unwrap());
+        let sid = st
+            .begin_session("practice", "practice", "m", "none", dir.to_str().unwrap())
+            .unwrap();
+        let t = TableRun::new(
+            7,
+            "practice",
+            ConnectorSpec::default(),
+            "m",
+            "none",
+            10,
+            2,
+            false,
+            false,
+        );
+        let (db, mut errs) = (Some(st.clone()), WriteErrors::default());
+        assert!(!store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 1}),
+            &mut errs
+        ));
+        assert_eq!(table_json(&t, &lock(&t.st))["db_errors"], 0);
+        st.fail_next_hands(100);
+        assert!(store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 2}),
+            &mut errs
+        ));
+        assert!(store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 3}),
+            &mut errs
+        ));
+        st.fail_next_hands(0);
+        assert!(!store_practice_hand(
+            &t,
+            &db,
+            sid,
+            &json!({"hand": 4}),
+            &mut errs
+        ));
+        assert_eq!(table_json(&t, &lock(&t.st))["db_errors"], 2);
+        // no session row: the hand is lost all the same, and counted
+        assert!(store_practice_hand(
+            &t,
+            &db,
+            0,
+            &json!({"hand": 5}),
+            &mut errs
+        ));
+        assert_eq!(errs.count, 3);
+        assert!(!store_practice_hand(
+            &t,
+            &None,
+            0,
+            &json!({"hand": 6}),
+            &mut errs
+        ));
+    }
+
+    /// restart is for HTTP and WebSocket study platforms only: the shipped desktop and VNC connectors, a declared
+    /// real-money one and an unknown transport type are refused
+    #[test]
+    fn only_http_and_websocket_platforms_restart() {
+        use super::super::connector::load_connector;
+        use super::{restartable, ConnectorSpec};
+        use serde_json::json;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../connectors");
+        for f in [
+            "slumbot",
+            "testplatform",
+            "testplatform-ws",
+            "testplatform-mtt-ws",
+            "pokerpi",
+        ] {
+            let c = load_connector(&format!("{dir}/{f}.yaml")).unwrap();
+            assert!(restartable(&c).is_ok(), "{f} restarts");
+        }
+        let mut desktop = 0;
+        for e in std::fs::read_dir(format!("{dir}/acr-desktop")).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "yaml") {
+                // a desktop file has no codec, so it is read as written rather than loaded as a session connector
+                let raw =
+                    super::super::yaml::from_yaml(&std::fs::read_to_string(&p).unwrap()).unwrap();
+                let c = ConnectorSpec {
+                    raw,
+                    ..Default::default()
+                };
+                assert!(restartable(&c).is_err(), "{} is refused", p.display());
+                desktop += 1;
+            }
+        }
+        assert!(desktop > 0, "the desktop connectors were read");
+        let spec = |raw| ConnectorSpec {
+            name: "x".into(),
+            raw,
+            ..Default::default()
+        };
+        let http = json!({"base_url": "http://127.0.0.1:1/"});
+        assert!(restartable(&spec(json!({"transport": http}))).is_ok());
+        for raw in [
+            json!({"transport": http, "real_money": true}),
+            json!({"transport": http, "real_money": "yes"}),
+            json!({"transport": {"type": "vnc", "host": "h", "base_url": "http://h/"}}),
+            json!({"transport": {"type": "desktop"}}),
+            json!({"transport": {"type": "tcp", "base_url": "http://h/"}}),
+            json!({"transport": {"tcp": "h:1"}}),
+        ] {
+            assert!(restartable(&spec(raw.clone())).is_err(), "{raw} is refused");
+        }
+    }
 
     #[test]
     fn table_ids_continue_after_the_session_folders() {

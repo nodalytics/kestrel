@@ -65,6 +65,8 @@ enum Then {
     NewToken,
     SaveAfterLan,
     Restart,
+    ResetTable(i64),
+    RestartSession(i64),
 }
 
 /// message boxes always show plain text: output from kestreld, connector files or the server is never markup
@@ -434,6 +436,16 @@ impl App {
                 }
                 self.refresh_tables();
             }
+            Tag::ResetTable | Tag::RestartSession => {
+                if !r.err.is_empty() {
+                    self.warn(r.err.clone());
+                } else {
+                    // the old table has left the server's list: show the new one in its place
+                    self.selected = Some(int(&r.body, "id", 0));
+                    self.grid = false;
+                }
+                self.refresh_tables();
+            }
             Tag::NewPractice { human } => {
                 if !r.err.is_empty() {
                     self.warn(r.err.clone());
@@ -472,7 +484,7 @@ impl App {
             return;
         };
         let kind = string(&e, "type");
-        if kind == "table" {
+        if kind == "table" || kind == "db_errors" {
             return self.refresh_tables();
         }
         if kind == "observe_score" {
@@ -482,7 +494,7 @@ impl App {
         }
         if matches!(kind.as_str(), "hand" | "practice_hand" | "tournament") {
             if let Some(Value::Object(t)) = self.tables.get_mut(&id) {
-                for k in ["hands", "bb100"] {
+                for k in ["hands", "bb100", "db_errors"] {
                     if let Some(v) = e.get(k) {
                         t.insert(k.into(), v.clone());
                     }
@@ -557,6 +569,16 @@ impl App {
             }
             Then::SaveAfterLan => self.save_settings(true),
             Then::Restart => self.client.restart_server(),
+            Then::ResetTable(id) => self.client.post(
+                format!("/v1/practice/{id}/reset"),
+                json!({}),
+                Tag::ResetTable,
+            ),
+            Then::RestartSession(id) => self.client.post(
+                format!("/v1/sessions/{id}/restart"),
+                json!({}),
+                Tag::RestartSession,
+            ),
         }
     }
 
@@ -732,6 +754,43 @@ impl App {
                     if let Some(id) = self.selected {
                         self.client
                             .del(format!("/v1/sessions/{id}"), Tag::StopTable);
+                    }
+                }
+                let practice = self
+                    .selected
+                    .and_then(|id| self.tables.get(&id))
+                    .is_some_and(|t| string(t, "kind") == "practice");
+                let reset = ui
+                    .add_enabled(practice, egui::Button::new("Reset table"))
+                    .on_hover_text("Start this practice table again: same settings, fresh stacks; its hands are kept");
+                if reset.clicked() {
+                    if let Some(id) = self.selected {
+                        self.ask(
+                            format!("Reset practice table #{id}? It stops and starts again with the same settings and fresh stacks. Its hands so far stay in Results."),
+                            Then::ResetTable(id),
+                        );
+                    }
+                }
+                // the server says which connectors restart: HTTP and WebSocket study platforms, never desktop or VNC
+                let restartable = self
+                    .selected
+                    .and_then(|id| self.tables.get(&id))
+                    .filter(|t| string(t, "kind") == "session")
+                    .is_some_and(|t| {
+                        let name = string(t, "connector");
+                        self.connectors.iter().any(|c| {
+                            string(c, "name") == name && c.get("restart").and_then(Value::as_bool) == Some(true)
+                        })
+                    });
+                let restart = ui
+                    .add_enabled(restartable, egui::Button::new("Restart session"))
+                    .on_hover_text("Stop this session and start a new one with the same venue, model, solver and hands; its hands are kept");
+                if restart.clicked() {
+                    if let Some(id) = self.selected {
+                        self.ask(
+                            format!("Restart session #{id}? It stops and a new session starts with the same venue, model, solver and number of hands. Its hands so far stay in Results."),
+                            Then::RestartSession(id),
+                        );
                     }
                 }
             });
@@ -999,6 +1058,15 @@ impl App {
                     .size(18.0)
                     .strong()
                     .color(if b >= 0.0 { p.win } else { p.loss }),
+            );
+        }
+        let lost = int(t, "db_errors", 0);
+        if lost > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "⚠ {lost} database writes failed · hands missing from Results"
+                ))
+                .color(p.loss),
             );
         }
         let hidden = boolean(e, "hidden", false);
