@@ -1898,7 +1898,7 @@ impl StateReader {
             doc["hole"] = hole;
         }
         if !self.board_slots.is_empty() {
-            let board = shape_card_group(doc.get("cards").unwrap_or(&null), &self.board_slots);
+            let board = shape_board(doc.get("cards").unwrap_or(&null), &self.board_slots);
             doc["board"] = board;
         }
         // frame-based UI state (button/to_act/finished): emitted ONLY for a spec with a `ui:`
@@ -1973,18 +1973,32 @@ fn shape_players(numbers: &Value, seats: &[SeatCfg]) -> Value {
 fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
     let arr: Vec<Value> = slots
         .iter()
-        .filter_map(|slot| {
-            let c = cards.get(slot)?;
-            let rank_ok = c.get("rank").is_some_and(|v| !v.is_null());
-            let suit_ok = c.get("suit").is_some_and(|v| !v.is_null());
-            if rank_ok && suit_ok {
-                c.get("code").filter(|v| v.is_string()).cloned()
-            } else {
-                None
-            }
-        })
+        .filter_map(|slot| slot_code(cards, slot))
         .collect();
     Value::Array(arr)
+}
+
+/// A slot's card code, when both rank and suit were read.
+fn slot_code(cards: &Value, slot: &str) -> Option<Value> {
+    let c = cards.get(slot)?;
+    let read = |key: &str| c.get(key).is_some_and(|v| !v.is_null());
+    if read("rank") && read("suit") {
+        c.get("code").filter(|v| v.is_string()).cloned()
+    } else {
+        None
+    }
+}
+
+/// The board's codes, or `null` (unknown) when a slot was read after an unread one: cards are dealt
+/// left to right, so compacting the gap would report an earlier street than the one on the table.
+fn shape_board(cards: &Value, slots: &[String]) -> Value {
+    let mut codes = slots.iter().map(|slot| slot_code(cards, slot));
+    let prefix: Vec<Value> = codes.by_ref().map_while(|code| code).collect();
+    if codes.any(|code| code.is_some()) {
+        Value::Null
+    } else {
+        Value::Array(prefix)
+    }
 }
 
 // ---- action-log synthesis bridge (Phase 1b-ii, M2) -----------------------
@@ -2088,11 +2102,13 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    with the felt, the hand/actions are WITHHELD (null `hand`, empty `actions`) so the session
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
-    let fs = FrameState::parse(doc);
-    if matches!(
-        tracker.observe(&fs),
-        FrameOutcome::NewHand | FrameOutcome::Reconciled
-    ) {
+    // an unknown board would parse as an empty one, i.e. pre-flop: the tracker does not see it
+    let outcome = if board_unknown(doc) {
+        tracker.skip_frame()
+    } else {
+        tracker.observe(&FrameState::parse(doc))
+    };
+    if matches!(outcome, FrameOutcome::NewHand | FrameOutcome::Reconciled) {
         // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
         // hand/actions the session may act on.
         doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
@@ -2658,10 +2674,17 @@ fn finished_flag(doc: &Value) -> Option<bool> {
     doc.get("finished").and_then(Value::as_bool)
 }
 
+/// the reader could not tell which street is on the table ([`shape_board`]).
+fn board_unknown(doc: &Value) -> bool {
+    doc.get("board").is_some_and(Value::is_null)
+}
+
 /// refuse to act when we can SEE it is not hero's turn. When the turn signal is absent (the spec
 /// does not read it yet) we cannot tell, so we proceed — the verify-after-act still gates success.
 fn can_act_now(before: &Value) -> Result<(), String> {
-    if to_act_flag(before) == Some(false) {
+    if board_unknown(before) {
+        Err("the board did not read in full (a card is missing before one that read)".into())
+    } else if to_act_flag(before) == Some(false) {
         Err("not hero's turn (the action bar is not shown)".into())
     } else {
         Ok(())
@@ -3521,6 +3544,27 @@ mod operate_tests {
     }
 
     #[test]
+    fn an_unknown_board_is_never_acted_on_or_tracked() {
+        assert!(can_act_now(&json!({"to_act": true, "board": null})).is_err());
+        assert!(can_act_now(&json!({"to_act": true, "board": []})).is_ok());
+        let mut tracker = HandTracker::default();
+        let preflop = shaped_preflop(100.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        let mut first = preflop.clone();
+        emit_tracker(&mut first, &mut tracker);
+        assert_eq!(first["hand"], json!("1"));
+        let mut gapped = preflop.clone();
+        gapped["board"] = Value::Null;
+        emit_tracker(&mut gapped, &mut tracker);
+        assert_eq!(gapped["hand"], Value::Null);
+        assert_eq!(gapped["actions"], json!([]));
+        assert!(!act_outcome_ok(tracker.last_outcome()));
+        // the hand is still there once the board reads again
+        let mut again = preflop.clone();
+        emit_tracker(&mut again, &mut tracker);
+        assert_eq!(again["hand"], json!("1"));
+    }
+
+    #[test]
     fn can_act_now_refuses_only_a_visible_not_our_turn() {
         assert!(can_act_now(&json!({"to_act": false})).is_err());
         assert!(can_act_now(&json!({"to_act": true})).is_ok());
@@ -4275,6 +4319,41 @@ mod neural_engine_tests {
         let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
         assert_eq!(doc["board"], json!([]));
+    }
+
+    /// Any read after a gap: compacting it would report an earlier street than the one on the
+    /// table, so the board is unknown.
+    #[test]
+    fn a_board_with_a_gap_is_unknown_not_a_shorter_street() {
+        let slots: Vec<String> = (1..=5).map(|i| format!("board{i}")).collect();
+        let board = |codes: [Option<&str>; 5]| {
+            let mut cards = json!({});
+            for (slot, code) in slots.iter().zip(codes) {
+                if let Some(code) = code {
+                    cards[slot] = json!({"rank": "A", "suit": "s", "code": code});
+                }
+            }
+            shape_board(&cards, &slots)
+        };
+        let (a, b, c, d) = (Some("2c"), Some("7d"), Some("9h"), Some("Ks"));
+        for gap in [
+            [a, None, c, d, None],
+            [None, b, c, d, None],
+            [a, b, c, None, d],
+            [None, None, None, None, d],
+        ] {
+            assert_eq!(board(gap), Value::Null, "{gap:?}");
+        }
+        assert_eq!(board([None; 5]), json!([]));
+        assert_eq!(board([a, b, c, None, None]), json!(["2c", "7d", "9h"]));
+        assert_eq!(board([a, b, c, d, None]), json!(["2c", "7d", "9h", "Ks"]));
+    }
+
+    #[test]
+    fn a_gapped_board_read_off_a_frame_is_null() {
+        let f = frame(&[("board2", BLACK)]);
+        let doc = reader(CardsEngine::Template).read_from_rgb(&f);
+        assert_eq!(doc["board"], Value::Null);
     }
 
     #[test]

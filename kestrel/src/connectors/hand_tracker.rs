@@ -453,6 +453,12 @@ impl HandTracker {
             .any(|a| a.kind == ActKind::Fold && !self.corroborated_out.contains(&a.player))
     }
 
+    /// A frame that cannot be read at all: nothing is tracked from it, and it is not actionable.
+    pub(crate) fn skip_frame(&mut self) -> FrameOutcome {
+        self.last_outcome = FrameOutcome::Inconclusive;
+        self.last_outcome
+    }
+
     /// The tracker's verdict on the most recently observed frame (see [`FrameOutcome`]). The act
     /// path reads this to proceed only on a positively-reconciled frame.
     pub fn last_outcome(&self) -> FrameOutcome {
