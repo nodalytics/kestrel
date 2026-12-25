@@ -46,6 +46,8 @@
 //!                                    #   Cards in a second row above or below the board's (run
 //!                                    #   it twice) leave the whole board unknown, so no band
 //!                                    #   should reach another player's shown cards
+//!                                    #   The template engine does the same when a card face
+//!                                    #   shows about half a card above or below a `board` slot
 //!     corroboration: rank_gate       # neural only. `rank_gate` (default): a card is read only if
 //!                                    #   the template reads the same rank; the suit is the
 //!                                    #   detector's, if it has the colour of the pip on screen.
@@ -1990,6 +1992,27 @@ impl StateReader {
         }
     }
 
+    /// Whether a card face shows just above or below a board slot, as when a run-it-twice hand
+    /// stacks a second row of cards about half a card from the board's. The strips are measured
+    /// in slot heights and keep clear of a single row: above, from 0.45 to 0.15 of a slot over
+    /// it; below, from 0.02 to 0.14 under it.
+    fn second_runout(&self, frame: &GrayImage, color: Option<&RgbImage>) -> bool {
+        let slots = self.card_slots.iter();
+        slots
+            .filter(|(name, _)| self.board_slots.contains(name))
+            .any(|(_, slot)| {
+                let part = |percent: u32| slot.h * percent / 100;
+                let above = (
+                    slot.y.saturating_sub(part(45)),
+                    slot.y.saturating_sub(part(15)),
+                );
+                let below = (slot.y + slot.h + part(2), slot.y + slot.h + part(14));
+                [above, below]
+                    .iter()
+                    .any(|&rows| shows_card_face(frame, color, (slot.x, slot.x + slot.w), rows))
+            })
+    }
+
     /// turn a captured frame into the state doc. `frame` is grayscale (ranks, numbers, UI); `color`,
     /// when present, is the SAME frame in colour and gates the suit read by pip colour. A slot
     /// outside the frame reads `{error}`; an unreliable read stays `null` — a wrong value is never
@@ -2051,8 +2074,12 @@ impl StateReader {
                 };
             }
         }
-        // on a run-it-twice hand a board slot's template can read either runout
-        if mixed_board {
+        // on a run-it-twice hand a board slot's template can read either runout. The detector sees
+        // the second row for itself; the templates only look where the slots are
+        if mixed_board
+            || (matches!(self.cards_engine, CardsEngine::Template)
+                && self.second_runout(frame, color))
+        {
             for slot in &self.board_slots {
                 unread_card(&mut doc, slot);
             }
@@ -2166,6 +2193,32 @@ impl StateReader {
         }
         doc
     }
+}
+
+/// every channel of a card face's white is above this; felt and table furniture are not
+const CARD_FACE_LEVEL: u8 = 200;
+/// The share of a probe strip that must be card face. On a recorded run-it-twice hand a card
+/// covers 0.6 of a strip or more; anything else seen over 30 minutes of play, 0.3 at most.
+const CARD_FACE_SHARE: f64 = 0.5;
+
+/// Whether the part of the strip `x0..x1` by `y0..y1` inside the frame is mostly card-face white.
+fn shows_card_face(
+    frame: &GrayImage,
+    color: Option<&RgbImage>,
+    (x0, x1): (u32, u32),
+    (y0, y1): (u32, u32),
+) -> bool {
+    let xs = x0.min(frame.width())..x1.min(frame.width());
+    let ys = y0.min(frame.height())..y1.min(frame.height());
+    let area = xs.len() * ys.len();
+    let white = ys
+        .flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|&(x, y)| match color {
+            Some(c) => c.get_pixel(x, y).0.iter().all(|&v| v > CARD_FACE_LEVEL),
+            None => frame.get_pixel(x, y).0[0] > CARD_FACE_LEVEL,
+        })
+        .count();
+    area > 0 && white as f64 >= CARD_FACE_SHARE * area as f64
 }
 
 // ---- semantic shaping of the raw state doc (Phase 1b-ii, M1) --------------
@@ -4514,6 +4567,10 @@ mod neural_engine_tests {
     /// A white frame with a card (rank and suit ink) drawn in each named slot.
     fn frame(cards: &[(&str, [u8; 3])]) -> RgbImage {
         let mut f = RgbImage::from_pixel(200, 300, image::Rgb([255, 255, 255]));
+        // felt between the board slots and hero's: white there would be a second row of cards
+        for (x, y) in (0..200).flat_map(|x| (100..200).map(move |y| (x, y))) {
+            f.put_pixel(x, y, image::Rgb([30, 90, 50]));
+        }
         for &(name, ink) in cards {
             let &(_, x, y) = SLOTS.iter().find(|s| s.0 == name).unwrap();
             for (dx, dy, w, h) in [(6, 4, 10, 18), (8, 28, 18, 18)] {
@@ -5372,5 +5429,148 @@ mod neural_engine_tests {
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod template_runout_tests {
+    use super::*;
+    use crate::connectors::card_vision::{fit_to_canvas, SuitProfile};
+
+    const FELT: image::Rgb<u8> = image::Rgb([30, 90, 50]);
+    const WHITE: image::Rgb<u8> = image::Rgb([250, 250, 250]);
+
+    /// The board slots of the spin and of the 6-max connectors, as (x, y, w, h).
+    const SPIN: [[u32; 4]; 5] = [
+        [432, 320, 76, 110],
+        [516, 320, 76, 110],
+        [600, 320, 76, 110],
+        [684, 320, 76, 110],
+        [768, 320, 76, 110],
+    ];
+    const SIX_MAX: [[u32; 4]; 5] = [
+        [428, 314, 86, 116],
+        [518, 314, 88, 116],
+        [610, 314, 90, 116],
+        [683, 314, 84, 116],
+        [768, 314, 84, 116],
+    ];
+    const HOLE: [u32; 4] = [594, 550, 66, 70];
+
+    /// Card tops as recorded on a run-it-twice hand: the board's row, and the two runouts.
+    const ROW: u32 = 314;
+    const UPPER: u32 = 255;
+    const LOWER: u32 = 373;
+
+    /// A reader whose templates accept anything inked, so only a guard can hold a slot back.
+    fn reader(slots: [[u32; 4]; 5]) -> StateReader {
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let cfg = CardConfig {
+            rank_threshold: 0.0,
+            rank_margin: 0.0,
+            rank_floor: 0.0,
+            rank_clear_margin: 0.0,
+            suit_threshold: 0.0,
+            suit_margin: 0.0,
+            profile: SuitProfile::Simulator,
+        };
+        let board = ["board1", "board2", "board3", "board4", "board5"];
+        let m = json!({"hole": ["hole1"], "board": board});
+        let mut r = StateReader::from_transport(m.as_object().unwrap(), "t").unwrap();
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("A".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            cfg,
+        ));
+        r.card_slots = board
+            .iter()
+            .zip(slots)
+            .chain([(&"hole1", HOLE)])
+            .map(|(name, [x, y, w, h])| (name.to_string(), RegionInfo { x, y, w, h }))
+            .collect();
+        r
+    }
+
+    /// A card face 115 tall with red rank and suit ink, its left edge at column `col` of the board.
+    fn card(f: &mut RgbImage, x: u32, y: u32) {
+        let fill = |f: &mut RgbImage, x, y, w, h, ink| {
+            for px in x..x + w {
+                for py in y..y + h {
+                    f.put_pixel(px, py, ink);
+                }
+            }
+        };
+        fill(f, x, y, 76, 115, WHITE);
+        let red = image::Rgb([200, 20, 20]);
+        fill(f, x + 8, y + 10, 10, 18, red);
+        fill(f, x + 8, y + 36, 18, 18, red);
+    }
+
+    /// A felt table with hero's card and a card at each (board column, top).
+    fn table(cards: &[(usize, u32)]) -> RgbImage {
+        let mut f = RgbImage::from_pixel(1280, 800, FELT);
+        card(&mut f, HOLE[0], HOLE[1]);
+        for &(col, top) in cards {
+            card(&mut f, SPIN[col][0], top);
+        }
+        f
+    }
+
+    /// The flop, with the given further cards.
+    fn flop_and(more: &[(usize, u32)]) -> RgbImage {
+        let mut cards = vec![(0, ROW), (1, ROW), (2, ROW)];
+        cards.extend_from_slice(more);
+        table(&cards)
+    }
+
+    fn assert_board_unknown(f: &RgbImage, what: &str) {
+        for slots in [SPIN, SIX_MAX] {
+            let r = reader(slots);
+            let gray = DynamicImage::ImageRgb8(f.clone()).to_luma8();
+            for doc in [r.read_from_rgb(f), r.read_from(&gray)] {
+                assert_eq!(doc["board"], Value::Null, "{what}");
+                for n in 1..=5 {
+                    let card = &doc["cards"][format!("board{n}")];
+                    assert_eq!(card["code"], Value::Null, "{what} board{n}");
+                    assert_eq!(card["abstained"], json!(true), "{what} board{n}");
+                }
+                assert_eq!(doc["hole"].as_array().map(Vec::len), Some(1), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_runouts_leave_the_board_unknown() {
+        let f = flop_and(&[(3, UPPER), (3, LOWER), (4, UPPER), (4, LOWER)]);
+        assert_board_unknown(&f, "both runouts");
+    }
+
+    #[test]
+    fn the_first_runout_alone_is_not_read_as_the_flop() {
+        assert_board_unknown(&flop_and(&[(3, UPPER)]), "upper row");
+    }
+
+    #[test]
+    fn a_lower_row_alone_is_not_read_as_the_board() {
+        let f = table(&[(0, LOWER), (1, LOWER), (2, LOWER), (3, LOWER), (4, LOWER)]);
+        assert_board_unknown(&f, "lower row");
+    }
+
+    #[test]
+    fn a_single_row_board_still_reads() {
+        for slots in [SPIN, SIX_MAX] {
+            for n in [0, 3, 4, 5] {
+                let cards: Vec<_> = (0..n).map(|col| (col, ROW)).collect();
+                let doc = reader(slots).read_from_rgb(&table(&cards));
+                assert_eq!(doc["board"].as_array().map(Vec::len), Some(n), "{n} cards");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shown_hand_well_under_the_board_does_not_hide_it() {
+        // where another seat's shown card was recorded
+        let doc = reader(SPIN).read_from_rgb(&flop_and(&[(0, 444)]));
+        assert_eq!(doc["board"].as_array().map(Vec::len), Some(3));
     }
 }
