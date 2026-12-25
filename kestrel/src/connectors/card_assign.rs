@@ -125,7 +125,7 @@ fn position(d: &Detection, [x, y, w, h]: Rect, n: usize) -> Option<f32> {
     let [x1, y1, x2, y2] = d.bbox;
     let (dx, dy) = ((x1 + x2) / 2.0 - x as f32, (y1 + y2) / 2.0 - y as f32);
     let inside = dx >= 0.0 && dx < w as f32 && dy >= 0.0 && dy < h as f32;
-    (inside && n > 0).then(|| dx * n as f32 / w as f32)
+    (inside && n > 0).then_some(dx * n as f32 / w as f32)
 }
 
 /// Which of `n` equal columns of the band holds the centre of the box, if it is in the band.
