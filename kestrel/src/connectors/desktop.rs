@@ -45,7 +45,8 @@
 //!                                    #   overlap or leave the frame, 24 px a column or more
 //!     corroboration: rank_gate       # neural only. `rank_gate` (default): a card is read only if
 //!                                    #   the template reads the same rank; the suit is the
-//!                                    #   detector's. `full_agree`: rank and suit must match.
+//!                                    #   detector's, if it has the colour of the pip on screen.
+//!                                    #   `full_agree`: rank and suit must match.
 //!                                    #   `off`: the detector alone, templates fill what it leaves
 //!                                    #   (it makes confident rank errors; not for live play)
 //!   numbers:
@@ -97,7 +98,7 @@ use super::card_assign::Rect;
 use super::card_assign::{assign, BandCfg};
 #[cfg(feature = "neural-reader")]
 use super::card_detect::{CardDetector, Device};
-use super::card_vision::{CardConfig, CardRecognizer, RecognizedCard};
+use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
@@ -543,7 +544,7 @@ enum CardsEngine {
 /// emitted.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Corroboration {
-    /// the template reads the same rank; the suit is the detector's
+    /// the template reads the same rank; the suit is the detector's, of the pip's colour
     #[default]
     RankGate,
     /// the template reads the same rank and suit
@@ -685,15 +686,23 @@ fn card_json(card: &RecognizedCard) -> Value {
 }
 
 /// The `cards.<slot>` entry under corroboration: the detector's card if the template confirms it,
-/// otherwise unread. The template's own card is never emitted. A slot that either reader saw
+/// otherwise unread. `off_colour` says the pip on screen is not of the detector's suit colour, which
+/// rejects the card too: under the rank gate nothing else checks the suit. The template's own card is never emitted. A slot that either reader saw
 /// something in is marked `abstained`, so that it is not taken for an empty place.
 fn corroborated_json(
     mode: Corroboration,
     neural: Option<&RecognizedCard>,
     template: &RecognizedCard,
+    off_colour: bool,
 ) -> Value {
+    let color = |card: &RecognizedCard| card.suit.as_deref().and_then(suit_color_of);
     let confirmed = neural.filter(|card| match mode {
-        Corroboration::RankGate => template.rank.is_some() && template.rank == card.rank,
+        Corroboration::RankGate => {
+            template.rank.is_some()
+                && template.rank == card.rank
+                && !off_colour
+                && (template.suit.is_none() || color(template) == color(card))
+        }
         Corroboration::FullAgree => template.code().is_some() && template.code() == card.code(),
         Corroboration::Off => true,
     });
@@ -1926,7 +1935,15 @@ impl StateReader {
                     rec.recognize_color(&crop, color_crop.as_ref())
                 };
                 doc["cards"][name] = match gate {
-                    Some(mode) => corroborated_json(mode, seen, &card),
+                    Some(mode) => {
+                        let hero = self.hero_card_slots.contains(name);
+                        let off_colour = seen.and_then(|n| n.suit.as_deref()).is_some_and(|suit| {
+                            color_crop
+                                .as_ref()
+                                .is_some_and(|c| rec.contradicts_suit_color(c, hero, suit))
+                        });
+                        corroborated_json(mode, seen, &card, off_colour)
+                    }
                     None => card_json(&card),
                 };
             }
@@ -2005,6 +2022,11 @@ impl StateReader {
                 }
             }
             doc["players"] = players;
+        }
+        // tells verify-after-act that an empty hole may only be an unread one
+        let unsure = |slot: &String| doc["cards"][slot].get("abstained").is_some();
+        if self.hole_slots.iter().any(unsure) {
+            doc["hole_abstained"] = json!(true);
         }
         if !self.hole_slots.is_empty() {
             let hole = shape_card_group(doc.get("cards").unwrap_or(&null), &self.hole_slots);
@@ -2802,13 +2824,6 @@ fn board_unknown(doc: &Value) -> bool {
     doc.get("board").is_some_and(Value::is_null)
 }
 
-/// some card slot holds something the reader would not vouch for.
-fn any_card_abstained(doc: &Value) -> bool {
-    doc.get("cards")
-        .and_then(Value::as_object)
-        .is_some_and(|cards| cards.values().any(|c| c.get("abstained").is_some()))
-}
-
 /// refuse to act when we can SEE it is not hero's turn. When the turn signal is absent (the spec
 /// does not read it yet) we cannot tell, so we proceed — the verify-after-act still gates success.
 fn can_act_now(before: &Value) -> Result<(), String> {
@@ -2830,7 +2845,8 @@ fn can_act_now(before: &Value) -> Result<(), String> {
 ///   or at least have grown toward it — an unreadable bet is NotAdvanced.
 /// - call: the hero's bet grew, or the street advanced (a board card appeared), or the turn passed.
 /// - check: the turn passed or the street advanced.
-/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table.
+/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table (with no hole
+///   slot abstained, which would make an empty hole just an unread one).
 ///
 /// The turn/finished signals come from UI templates the spin spec does not read yet (frame-blocked),
 /// so until those land, check/fold fall back to the board/hole signals and otherwise fail closed.
@@ -2898,7 +2914,7 @@ fn verify_advanced(
         Move::Fold => {
             let hole_gone = arr_len(before, "hole") > 0
                 && arr_len(after, "hole") == 0
-                && !any_card_abstained(after);
+                && after.get("hole_abstained").is_none();
             if turn_passed || hole_gone {
                 Advanced
             } else {
@@ -4414,11 +4430,11 @@ mod neural_engine_tests {
 
     #[test]
     fn rank_gate_emits_the_neural_suit_when_the_template_rank_agrees() {
-        // the template reads Ah off the red card; the detector says the ace of spades
+        // the template reads Ah off the red card and Ac off the black one
         let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
-        let dets = vec![det("hole1", "AS", 0.8), det("hole2", "AD", 0.9)];
+        let dets = vec![det("hole1", "AD", 0.8), det("hole2", "AS", 0.9)];
         let doc = neural(dets).0.read_from_rgb(&f);
-        assert_eq!(doc["hole"], json!(["As", "Ad"]));
+        assert_eq!(doc["hole"], json!(["Ad", "As"]));
         assert_eq!(
             doc["cards"]["hole1"]["suit_confidence"],
             json!(0.8f32 as f64)
@@ -4536,15 +4552,59 @@ mod neural_engine_tests {
         }
     }
 
-    /// Hole cards the reader would not vouch for have not left the table.
     #[test]
-    fn an_abstained_hole_does_not_confirm_a_fold() {
+    fn rank_gate_abstains_on_a_suit_of_the_wrong_colour() {
+        // a black suit on the red card and a red one on the black card
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AS", 0.99), det("hole2", "AH", 0.99)];
+        let doc = neural(dets).0.read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "hole2");
+        assert_eq!(doc["hole"], json!([]));
+    }
+
+    /// The template often reads no suit at all, so the colour has to come from the pip itself.
+    #[test]
+    fn rank_gate_takes_the_pip_colour_when_the_template_reads_no_suit() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        let dets = vec![det("hole1", "AC", 0.99), det("board1", "AD", 0.99)];
+        let (mut r, _) = neural(dets);
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("A".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            CardConfig {
+                rank_threshold: 0.0,
+                rank_margin: 0.0,
+                rank_floor: 0.0,
+                rank_clear_margin: 0.0,
+                // no suit ever scores this well
+                suit_threshold: 2.0,
+                ..CardConfig::default()
+            },
+        ));
+        let doc = r.read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+    }
+
+    /// Hole cards the reader would not vouch for have not left the table. The board says nothing
+    /// about them.
+    #[test]
+    fn only_an_abstained_hole_slot_blocks_the_empty_hole_fold_signal() {
         let before = json!({"hole": ["As", "Ad"]});
         let fold = |after: Value| verify_advanced(&before, &after, &Move::Fold, "1", 0.5);
-        let gone = json!({"hole": [], "cards": {"hole1": {"code": null}}});
-        assert!(matches!(fold(gone), VerifyOutcome::Advanced));
-        let unsure = json!({"hole": [], "cards": {"hole1": {"code": null, "abstained": true}}});
-        assert!(matches!(fold(unsure), VerifyOutcome::NotAdvanced(_)));
+        // a card too weak to emit, in a hole slot and then on the board
+        let unsure_hole = neural(vec![det("hole1", "AS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(unsure_hole["hole"], json!([]));
+        assert!(matches!(fold(unsure_hole), VerifyOutcome::NotAdvanced(_)));
+        let unsure_board = neural(vec![det("board1", "QS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(unsure_board["cards"]["board1"]["abstained"], json!(true));
+        assert!(matches!(fold(unsure_board), VerifyOutcome::Advanced));
     }
 
     #[test]

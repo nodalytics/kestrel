@@ -202,6 +202,26 @@ impl CardRecognizer {
         self.recognize_with(gray, color, suits, SuitProfile::SimulatorHero)
     }
 
+    /// Whether the ink on this colour card crop is of the other colour than `suit`. Looks at the
+    /// suit pip (the hero's corner pip when `hero`), or the whole card where no pip crop can tell.
+    /// `false` when no colour can be made out.
+    pub fn contradicts_suit_color(&self, card: &RgbImage, hero: bool, suit: &str) -> bool {
+        let profile = if hero {
+            SuitProfile::SimulatorHero
+        } else {
+            self.cfg.profile
+        };
+        let mut seen: Vec<SuitColor> = suit_candidate_crops_rgb(card, profile)
+            .iter()
+            .map(detect_suit_color)
+            .filter(|&c| c != SuitColor::Unknown)
+            .collect();
+        if seen.is_empty() {
+            seen.extend(Some(detect_suit_color(card)).filter(|&c| c != SuitColor::Unknown));
+        }
+        seen.iter().any(|&c| suit_color_of(suit) != Some(c))
+    }
+
     /// shared recognition core: the rank is always read from `self.ranks` with `self.cfg`; the two
     /// public entry points differ only in the suit template set and crop `profile` they pass.
     fn recognize_with(
