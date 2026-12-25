@@ -785,8 +785,12 @@ pub(crate) struct CardHistory(HashMap<String, (String, u32)>);
 
 impl CardHistory {
     /// Take in one frame's card slots, and unread those that have not read the same card on the
-    /// last `frames` frames. It only ever takes a card away.
+    /// last `frames` frames. It only ever takes a card away, and does nothing at all for one frame.
     fn hold_unstable(&mut self, doc: &mut Value, frames: u32) {
+        // `off`: not even a partial read, which has no code to count, is touched
+        if frames <= 1 {
+            return;
+        }
         let mut last = std::mem::take(&mut self.0);
         let mut held = Vec::new();
         for (slot, card) in doc
@@ -4816,6 +4820,39 @@ mod neural_engine_tests {
         let doc = r.read_next_from_rgb(&f, &mut CardHistory::default());
         assert_eq!(doc, r.read_from_rgb(&f));
         assert_eq!(doc["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn a_stability_of_one_leaves_partial_reads_as_they_were() {
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let cfg = CardConfig {
+            rank_threshold: 0.0,
+            rank_margin: 0.0,
+            rank_floor: 0.0,
+            rank_clear_margin: 0.0,
+            suit_threshold: 0.0,
+            suit_margin: 0.0,
+            profile: crate::connectors::card_vision::SuitProfile::Simulator,
+        };
+        let rank = vec![("A".into(), glyph.clone())];
+        let suit = vec![("hearts".into(), glyph)];
+        // with no templates for one half of the card, only the other half reads
+        for (ranks, suits, read, unread) in [
+            (rank, Vec::new(), "rank", "suit"),
+            (Vec::new(), suit, "suit", "rank"),
+        ] {
+            let mut r = reader(CardsEngine::Template);
+            r.card_recognizer = Some(CardRecognizer::from_templates(ranks, suits, cfg));
+            r.stability = 1;
+            let f = frame(&[("hole1", RED)]);
+            let ungated = r.read_from_rgb(&f);
+            assert!(!ungated["cards"]["hole1"][read].is_null(), "{read}");
+            assert!(ungated["cards"]["hole1"][unread].is_null(), "{unread}");
+            let mut seen = CardHistory::default();
+            for _ in 0..2 {
+                assert_eq!(r.read_next_from_rgb(&f, &mut seen), ungated, "{read} only");
+            }
+        }
     }
 
     #[test]
