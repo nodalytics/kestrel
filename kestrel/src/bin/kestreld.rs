@@ -49,7 +49,7 @@ fn usage() -> i32 {
        kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]
                      heads-up: --model hu-blueprint (the pack, the default) or hu-blueprint-NAME (packs/NAME)
                      [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]
-                     [--resolve-gadget br|blueprint|none]  (kestrel-river's gadget values)
+                     [--resolve-gadget br|blueprint|none]  (kestrel-river's gadget values; blueprint by default)
                      (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)
                      [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]
                      table connectors (codec structured): --model <9-max model folder> [--tournaments N]

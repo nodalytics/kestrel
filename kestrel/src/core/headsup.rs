@@ -136,7 +136,8 @@ pub struct HUBlueprint {
     resolve_floor: bool,
     last_history: Vec<Step>,
     // the re-solve's gadget values: 0 the opponent's best response to the blueprint, 1 the blueprint's own values
-    // (the opponent playing it), 2 none (unsafe)
+    // (the opponent playing it; the default: it beats its own blueprint and LBR wins less from it than from 0),
+    // 2 none (unsafe)
     pub(crate) gadget: u8,
 }
 
@@ -280,7 +281,7 @@ impl HUBlueprint {
             min_reach: 0.02,
             resolved: BTreeMap::new(),
             last_history: vec![],
-            gadget: 0,
+            gadget: 1,
             ts: TexasSolverConfig::default(),
             use_ts: false,
             ts_trees: BTreeMap::new(),
@@ -336,9 +337,12 @@ impl HUBlueprint {
         self.min_reach = keep;
         out
     }
-    /// the re-solve's gadget values (see the field): 0 best response, 1 the blueprint's own, 2 none
+    /// the re-solve's gadget values (see the field): 0 best response, 1 the blueprint's own (the default), 2 none
     pub fn set_resolve_gadget(&mut self, mode: u8) {
         self.gadget = mode;
+    }
+    pub fn resolve_gadget(&self) -> u8 {
+        self.gadget
     }
     pub fn resolve_floor(&self) -> bool {
         self.resolve_floor

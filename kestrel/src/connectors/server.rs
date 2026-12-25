@@ -154,7 +154,7 @@ fn solvers_json(o: &ServeOptions) -> Value {
     let why = usable.err().unwrap_or_default();
     json!([
         {"name": "none", "about": "the model's own policy", "available": true},
-        {"name": "kestrel-river", "about": "safe river re-solve (CFR+ with the gadget), heads-up. Loses as shipped: -27.6 bb/100 against Slumbot where the blueprint alone (none) reads +5.1, and -9.3 against its own blueprint; play with none", "available": true},
+        {"name": "kestrel-river", "about": "safe river re-solve (CFR+ with the gadget, valued by the blueprint), heads-up. Beats its own blueprint (+4.92 [+1.09, +8.74] bb/100 over 200,000 pairs) and LBR wins less from it than from the best-response gadget at both bet sizes tested (+68 against +131 bb/100, +96 against +162); not yet measured against Slumbot, where the earlier best-response gadget lost (-27.6 against +5.1 for none). Play heads-up with none until it is", "available": true},
         {"name": "texassolver",
          "about": format!("{}. UNSAFE re-solve, for study only: no safety gadget, so an opponent who deviates exploits it \
                            (LBR's edge measured +996, against +105 for kestrel-river); keep it off for play",

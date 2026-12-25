@@ -3,7 +3,8 @@
 //!  2. the TexasSolver spot's effective stack is the smaller of the two players' (a stand-in console_solver records
 //!     the input script Kestrel writes; unix only);
 //!  3. the defence floor on re-solved river spots can be switched off (set_resolve_floor), and is on by default;
-//!  4. the re-solve's gadget values decide whether it gives back value to the blueprint it re-solves.
+//!  4. the re-solve's gadget values decide whether it gives back value to the blueprint it re-solves, and a new
+//!     engine uses the blueprint's own (mode 1).
 
 mod common;
 
@@ -275,6 +276,12 @@ fn blueprint_gadget_values_beat_best_response_values_against_the_blueprint() -> 
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let mut bp = HUBlueprint::new(pack.as_path(), 0.05, 0.9, None)?;
+    c.check(
+        bp.resolve_gadget() == 1,
+        "a new engine values the gadget by the blueprint (mode 1)",
+    );
+    // a fixed salt: off-tree bets on the way to a river map by it, and a random one changed the roots valued
+    bp.set_salt(7);
     bp.set_resolve(200, 0.02);
     let (mut sum, mut n, mut seen) = ([0.0f64; 2], 0, BTreeSet::new());
     for cs in v["cases"].as_array().into_iter().flatten() {

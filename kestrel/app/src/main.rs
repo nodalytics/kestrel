@@ -1161,7 +1161,7 @@ impl App {
         if !solvers.contains(&f.solver) {
             f.solver = solvers.first().cloned().unwrap_or_default();
         }
-        // the chosen solver's own note: kestrel-river's says it loses as shipped, and it must not be picked unread
+        // the chosen solver's own note: kestrel-river's says it is unproven against Slumbot; read it before playing
         let solver_about = self
             .solvers
             .iter()
