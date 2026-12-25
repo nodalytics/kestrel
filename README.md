@@ -49,3 +49,7 @@ kestreld serve --pack pack --connectors connectors --web kestrel/web   # the web
 | [docs/deploy.md](docs/deploy.md) | the Docker image and the lab deployment |
 | [docs/build.md](docs/build.md) | building, the self-tests, the source layout |
 | [docs/design.md](docs/design.md) | the design, its boundary and the connector format |
+
+## License
+
+AGPL-3.0-only — see [LICENSE](LICENSE). Copyright (C) 2026 Nodalytics.
