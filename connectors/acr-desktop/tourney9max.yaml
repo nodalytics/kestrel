@@ -30,6 +30,10 @@ transport:
     ranks_dir: connectors/acr-desktop/templates/ranks
     suits_dir: connectors/acr-desktop/templates/suits
     profile: simulator          # ACR skin needs the simulator pip crop (PR #67)
+    # 0.85 like the -vnc siblings: the shared ranks/ J/Q/10 glyphs (PR #131) can cross the 0.80
+    # default on a 10 at offset rects; this layout is uncalibrated, so keep the stricter floor.
+    rank_threshold: 0.85
+    rank_floor: 0.85
     slots:
       # hero hole cards (ported from the 6-max mapping; verify on a 9-max frame)
       hole1: [594, 550, 66, 70]

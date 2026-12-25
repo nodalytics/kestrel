@@ -44,6 +44,10 @@ transport:
   cards:
     ranks_dir: connectors/acr-desktop/templates/ranks
     suits_dir: connectors/acr-desktop/templates/suits
+    # 0.85 like the -vnc siblings: the shared ranks/ J/Q/10 glyphs (PR #131) can cross the 0.80
+    # default on a 10 at offset rects; this layout is uncalibrated, so keep the stricter floor.
+    rank_threshold: 0.85
+    rank_floor: 0.85
     slots:
       # hero hole cards (glance my1 [594,550,660,620], my2 [656,548,728,620])
       hole1: [594, 550, 66, 70]

@@ -48,6 +48,13 @@ client skin, so the normalized glyphs match the 6-max set). Only `5 6 7` were
 taken from those frames — adding big-card copies of ranks that already had
 6-max templates caused `8`<->`9` cross-size confusion.
 
+`*_frames_*` and `*_spincap2_*` are `J Q 10` (board and hero) and `A 7` (hero) harvested
+from the maximized 1280x800 spin skin, at the spec's own slot rects, because the 6-max
+templates did not confirm those ranks there. They are not produced by `harvest_cards`:
+the source frames are private. A hero crop must be cut from the widest rank region
+(`0.65 x 0.65`); the region `harvest_rank` prefers truncates the glyph on the 70 px hero
+cards, and such a fragment must never become a template.
+
 ## Digits (`digits/`)
 
 Number-reader templates for ACR stack/bet/pot amounts (`digit_vision::DigitReader`),
