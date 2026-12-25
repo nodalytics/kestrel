@@ -3,7 +3,8 @@
 //!  2. the TexasSolver spot's effective stack is the smaller of the two players' (a stand-in console_solver records
 //!     the input script Kestrel writes; unix only);
 //!  3. the defence floor on re-solved river spots can be switched off (set_resolve_floor), and is on by default;
-//!  4. the re-solve's gadget values decide whether it gives back value to the blueprint it re-solves.
+//!  4. the re-solve's gadget values decide whether it gives back value to the blueprint it re-solves;
+//!  5. the defence floor answers alike however many spots and holdings one engine is asked in between (its memo).
 
 mod common;
 
@@ -322,6 +323,87 @@ fn blueprint_gadget_values_beat_best_response_values_against_the_blueprint() -> 
     c.check(
         blue > -0.05,
         &format!("blueprint values do not lose to the blueprint ({blue:+.3} bb a river)"),
+    );
+    c.finish();
+    Ok(())
+}
+
+/// check 5: one engine asked every holding at many facing spots in turn (so its floor memo fills and evicts) answers
+/// each as a new engine asked only that spot does
+#[test]
+fn defence_floor_memo_keeps_every_answer() -> Result<(), String> {
+    let mut c = Checks::new();
+    let g = Game::default();
+    let pack = common::pack();
+    let pack = pack.as_path();
+    let file = common::testdata().join("vectors_headsup_floor.json");
+    let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let mut spots = vec![];
+    for cs in v["cases"].as_array().into_iter().flatten() {
+        if cs["board"].as_array().map_or(0, Vec::len) < 3
+            || cs["legal"]["facing"] != Value::Bool(true)
+        {
+            continue;
+        }
+        let pos = cs["pos"].as_i64().unwrap_or(0) as i32;
+        let (action, board) = (cs["action"].as_str().unwrap_or(""), strings(&cs["board"]));
+        let holes: Vec<Vec<String>> = deck()
+            .iter()
+            .enumerate()
+            .flat_map(|(i, a)| {
+                deck()[i + 1..]
+                    .iter()
+                    .map(|b| vec![a.clone(), b.clone()])
+                    .collect::<Vec<_>>()
+            })
+            .filter(|h| !board.contains(&h[0]) && !board.contains(&h[1]))
+            .step_by(37)
+            .collect();
+        let mut sp = vec![];
+        for h in &holes {
+            if let Some(s) = spot(action, pos, h, &board, &g)? {
+                sp.push(s);
+            }
+        }
+        if !sp.is_empty() {
+            spots.push(sp);
+        }
+        if spots.len() >= 12 {
+            break;
+        }
+    }
+    let mut shared = HUBlueprint::new(pack, 0.05, 0.9, None)?;
+    let most = spots.iter().map(Vec::len).max().unwrap_or(0);
+    let mut got = vec![vec![String::new(); most]; spots.len()];
+    for k in 0..most {
+        for (j, sp) in spots.iter().enumerate() {
+            if let Some(s) = sp.get(k) {
+                got[j][k] = describe(&shared.decide(s, true, 50));
+            }
+        }
+    }
+    let (mut same, mut asked, mut floored) = (0, 0, 0);
+    for (j, sp) in spots.iter().enumerate() {
+        let mut fresh = HUBlueprint::new(pack, 0.05, 0.9, None)?;
+        for (k, s) in sp.iter().enumerate().rev() {
+            let a = fresh.decide(s, true, 50);
+            floored += i32::from(a.floored);
+            same += i32::from(describe(&a) == got[j][k]);
+            asked += 1;
+        }
+    }
+    c.check(
+        spots.len() > 8,
+        &format!("{} facing spots (more than the memo keeps)", spots.len()),
+    );
+    c.check(
+        floored > 0,
+        &format!("{floored} of {asked} answers floored"),
+    );
+    c.check(
+        same == asked,
+        &format!("{same} of {asked} answers as a new engine gives them"),
     );
     c.finish();
     Ok(())
