@@ -162,19 +162,24 @@ fn collapse(dets: &[Detection]) -> Vec<Spot<'_>> {
         .collect()
 }
 
-/// The confidently read cards as `(slot, card)`, hole slots first. A slot left out is unread.
+/// What [`assign`] made of a frame's detections. A slot in neither list had none.
+pub struct Assigned {
+    /// The confidently read cards as `(slot, card)`, hole slots first.
+    pub read: Vec<(String, RecognizedCard)>,
+    /// Slots that something was detected in, or near, and that were deliberately left unread.
+    pub abstained: Vec<String>,
+}
+
+/// Puts each detected card in its slot, or abstains.
 ///
 /// A card goes to the slot whose column holds its centre, so a missed card never moves another into
 /// its slot; a centre near a column edge leaves the slots on both sides unread. A slot with detections of different cards is left unread, however unsure some are. A
 /// card seen in two places is kept only where it is more confident. Pass detections from below
 /// `conf_accept` too, so that a weak second opinion can still veto a slot. An empty result means
 /// nothing was read, not that there are no cards.
-pub fn assign(
-    dets: &[Detection],
-    cfg: &BandCfg,
-    conf_accept: f32,
-) -> Vec<(String, RecognizedCard)> {
+pub fn assign(dets: &[Detection], cfg: &BandCfg, conf_accept: f32) -> Assigned {
     let spots = collapse(dets);
+    let mut abstained = Vec::new();
     let mut read: Vec<(&String, (&str, &str), f32)> = Vec::new();
     for (band, slots) in [
         (cfg.hole_band, &cfg.hole_slots),
@@ -196,29 +201,35 @@ pub fn assign(
                 here.iter()
                     .all(|s| s.card == Some(card) && s.clear(band, slots.len()))
             });
-            if let Some(card) = card.filter(|_| best.conf >= conf_accept) {
-                read.push((slot, card, best.conf));
+            match card.filter(|_| best.conf >= conf_accept) {
+                Some(card) => read.push((slot, card, best.conf)),
+                None => abstained.push(slot.clone()),
             }
         }
     }
-    read.iter()
-        .enumerate()
-        .filter(|&(i, &(_, card, conf))| {
-            // on an exact tie there is no telling which is right, so both go
-            read.iter()
-                .enumerate()
-                .all(|(j, other)| i == j || other.1 != card || other.2 < conf)
-        })
-        .map(|(_, &(slot, (rank, suit), conf))| {
-            let card = RecognizedCard {
-                rank: Some(rank.to_string()),
-                suit: Some(suit.to_string()),
-                rank_confidence: f64::from(conf),
-                suit_confidence: f64::from(conf),
-            };
-            (slot.clone(), card)
-        })
-        .collect()
+    let mut cards = Vec::new();
+    for (i, &(slot, (rank, suit), conf)) in read.iter().enumerate() {
+        // on an exact tie there is no telling which is right, so both go
+        let beaten = read
+            .iter()
+            .enumerate()
+            .any(|(j, other)| i != j && other.1 == (rank, suit) && other.2 >= conf);
+        if beaten {
+            abstained.push(slot.clone());
+            continue;
+        }
+        let card = RecognizedCard {
+            rank: Some(rank.to_string()),
+            suit: Some(suit.to_string()),
+            rank_confidence: f64::from(conf),
+            suit_confidence: f64::from(conf),
+        };
+        cards.push((slot.clone(), card));
+    }
+    Assigned {
+        read: cards,
+        abstained,
+    }
 }
 
 #[cfg(test)]
@@ -250,6 +261,7 @@ mod tests {
 
     fn codes(dets: &[Detection]) -> Vec<(String, String)> {
         assign(dets, &cfg(), ACCEPT)
+            .read
             .into_iter()
             .map(|(slot, card)| (slot, card.code().expect("an emitted card has a code")))
             .collect()
@@ -269,7 +281,7 @@ mod tests {
             det("JH", 0.80, 595.0, HOLE_Y),
         ];
         assert_eq!(codes(&dets), want(&[("hole1", "Jh"), ("hole2", "7d")]));
-        let (_, first) = &assign(&dets, &cfg(), ACCEPT)[0];
+        let (_, first) = &assign(&dets, &cfg(), ACCEPT).read[0];
         assert_eq!(first.rank_confidence, f64::from(0.80f32));
         assert_eq!(first.suit_confidence, f64::from(0.80f32));
     }
@@ -336,6 +348,24 @@ mod tests {
     }
 
     #[test]
+    fn every_abstention_is_reported() {
+        let abstained = |dets: &[Detection]| assign(dets, &cfg(), ACCEPT).abstained;
+        assert!(abstained(&[]).is_empty());
+        assert!(abstained(&[det("JH", 0.9, 595.0, HOLE_Y)]).is_empty());
+        // too weak, too close to an edge, and two places claiming one card
+        assert_eq!(abstained(&[det("JH", 0.3, 595.0, HOLE_Y)]), ["hole1"]);
+        assert_eq!(
+            abstained(&[det("JH", 0.9, 628.0, HOLE_Y)]),
+            ["hole1", "hole2"]
+        );
+        let twice = [
+            det("JH", 0.7, 595.0, HOLE_Y),
+            det("JH", 0.9, 440.0, BOARD_Y),
+        ];
+        assert_eq!(abstained(&twice), ["hole1"]);
+    }
+
+    #[test]
     fn insane_bands_are_refused() {
         assert_eq!(check_bands(&cfg()), Ok(()));
         for hole in [
@@ -395,7 +425,7 @@ mod tests {
         ];
         assert_eq!(codes(&dets), want(&[("hole1", "Jh"), ("hole2", "7d")]));
         assert_eq!(
-            assign(&dets, &cfg(), ACCEPT)[0].1.rank_confidence,
+            assign(&dets, &cfg(), ACCEPT).read[0].1.rank_confidence,
             f64::from(0.9f32)
         );
     }

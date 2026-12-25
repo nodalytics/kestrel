@@ -676,6 +676,7 @@ fn unread_duplicate_cards(doc: &mut Value, slots: &[String], neural: &[String]) 
         for key in ["rank", "suit", "code"] {
             doc["cards"][slot][key] = Value::Null;
         }
+        doc["cards"][slot]["abstained"] = json!(true);
     }
 }
 
@@ -1776,8 +1777,12 @@ impl StateReader {
     }
 
     /// With the neural engine and a colour frame, write the cards the detector is sure of into
-    /// `doc.cards` and return their slots.
-    fn read_cards_neural(&self, doc: &mut Value, color: Option<&RgbImage>) -> Vec<String> {
+    /// `doc.cards`. Returns their slots, then the slots it abstained on.
+    fn read_cards_neural(
+        &self,
+        doc: &mut Value,
+        color: Option<&RgbImage>,
+    ) -> (Vec<String>, Vec<String>) {
         match (&self.cards_engine, color) {
             #[cfg(any(feature = "neural-reader", test))]
             // bands that do not fit were not measured on this screen: the templates read it
@@ -1785,13 +1790,16 @@ impl StateReader {
                 if bands.fits(color.width(), color.height()) =>
             {
                 let dets = model.find(color, NEURAL_DETECT_FLOOR);
-                assign(&dets, bands, NEURAL_CONF_ACCEPT)
+                let assigned = assign(&dets, bands, NEURAL_CONF_ACCEPT);
+                let read = assigned
+                    .read
                     .into_iter()
                     .map(|(slot, card)| {
                         doc["cards"][&slot] = card_json(&card);
                         slot
                     })
-                    .collect()
+                    .collect();
+                (read, assigned.abstained)
             }
             _ => {
                 #[cfg(any(feature = "neural-reader", test))]
@@ -1806,7 +1814,7 @@ impl StateReader {
                 }
                 // only the neural engine uses these
                 let _ = (doc, color);
-                Vec::new()
+                (Vec::new(), Vec::new())
             }
         }
     }
@@ -1820,7 +1828,7 @@ impl StateReader {
         self.read_regions_into(&mut doc);
         // the slots the neural engine read; every other card slot goes to the templates. No
         // neural read means "unknown", never "no card there".
-        let neural = self.read_cards_neural(&mut doc, color);
+        let (neural, abstained) = self.read_cards_neural(&mut doc, color);
         if let Some(rec) = self.card_recognizer.as_ref() {
             for (name, slot) in &self.card_slots {
                 if neural.contains(name) {
@@ -1842,6 +1850,12 @@ impl StateReader {
                     rec.recognize_color(&crop, color_crop.as_ref())
                 };
                 doc["cards"][name] = card_json(&card);
+            }
+        }
+        // a slot the detector abstained on is not an empty one, whatever the template made of it
+        for slot in abstained {
+            if slot_code(&doc["cards"], &slot).is_none() {
+                doc["cards"][&slot]["abstained"] = json!(true);
             }
         }
         // the two readers have not seen each other's cards; templates alone stay as they were.
@@ -2008,12 +2022,22 @@ fn slot_code(cards: &Value, slot: &str) -> Option<Value> {
     }
 }
 
-/// The board's codes, or `null` (unknown) when a slot was read after an unread one: cards are dealt
-/// left to right, so compacting the gap would report an earlier street than the one on the table.
+/// The board's codes, or `null` (unknown) when the street on the table cannot be told: a slot after
+/// the fully read ones shows a card (a partial read, an error, an abstention), or only one or two
+/// read, which no street has. Cards are dealt left to right, so anything less than that would report
+/// an earlier street than the real one.
 fn shape_board(cards: &Value, slots: &[String]) -> Value {
-    let mut codes = slots.iter().map(|slot| slot_code(cards, slot));
-    let prefix: Vec<Value> = codes.by_ref().map_while(|code| code).collect();
-    if codes.any(|code| code.is_some()) {
+    let prefix: Vec<Value> = slots
+        .iter()
+        .map_while(|slot| slot_code(cards, slot))
+        .collect();
+    let occupied = |slot: &String| {
+        cards.get(slot).is_some_and(|c| {
+            let set = |key: &str| c.get(key).is_some_and(|v| !v.is_null());
+            set("rank") || set("suit") || set("error") || set("abstained")
+        })
+    };
+    if matches!(prefix.len(), 1 | 2) || slots[prefix.len()..].iter().any(occupied) {
         Value::Null
     } else {
         Value::Array(prefix)
@@ -2702,7 +2726,7 @@ fn board_unknown(doc: &Value) -> bool {
 /// does not read it yet) we cannot tell, so we proceed — the verify-after-act still gates success.
 fn can_act_now(before: &Value) -> Result<(), String> {
     if board_unknown(before) {
-        Err("the board did not read in full (a card is missing before one that read)".into())
+        Err("the board did not read in full, so the street is unknown".into())
     } else if to_act_flag(before) == Some(false) {
         Err("not hero's turn (the action bar is not shown)".into())
     } else {
@@ -4279,7 +4303,9 @@ mod neural_engine_tests {
         let f = frame(&[("hole1", RED), ("board1", BLACK)]);
         let template = reader(CardsEngine::Template).read_from_rgb(&f);
         assert_eq!(template["hole"], json!(["Ah"]));
-        assert_eq!(template["board"], json!(["Ac"]));
+        // the card reads, but one card is no street
+        assert_eq!(template["cards"]["board1"]["code"], json!("Ac"));
+        assert_eq!(template["board"], Value::Null);
         let (r, floors) = neural(vec![det("hole1", "AH", 0.8), det("board1", "AC", 0.9)]);
         let doc = r.read_from_rgb(&f);
         assert_eq!(keys(&doc), keys(&template));
@@ -4337,7 +4363,8 @@ mod neural_engine_tests {
         let f = frame(&[("board1", RED)]);
         let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
-        assert_eq!(doc["board"], json!([]));
+        assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
+        assert_eq!(doc["board"], Value::Null);
     }
 
     /// Any read after a gap: compacting it would report an earlier street than the one on the
@@ -4364,8 +4391,57 @@ mod neural_engine_tests {
             assert_eq!(board(gap), Value::Null, "{gap:?}");
         }
         assert_eq!(board([None; 5]), json!([]));
+        // no street has one or two board cards
+        assert_eq!(board([a, None, None, None, None]), Value::Null);
+        assert_eq!(board([a, b, None, None, None]), Value::Null);
+        assert_eq!(board([a, b, c, d, a]).as_array().map(Vec::len), Some(5));
         assert_eq!(board([a, b, c, None, None]), json!(["2c", "7d", "9h"]));
         assert_eq!(board([a, b, c, d, None]), json!(["2c", "7d", "9h", "Ks"]));
+    }
+
+    /// A slot after the flop that shows any sign of a card is a card that did not read, not an
+    /// empty place on the felt.
+    #[test]
+    fn a_later_slot_with_a_partial_read_or_an_abstention_is_unknown() {
+        let slots: Vec<String> = (1..=5).map(|i| format!("board{i}")).collect();
+        let flop = json!({"rank": "A", "suit": "s", "code": "As"});
+        let board = |later: &str, slot: Value| {
+            let mut cards = json!({"board1": flop, "board2": flop, "board3": flop});
+            cards[later] = slot;
+            shape_board(&cards, &slots)
+        };
+        let empty = json!({"rank": null, "suit": null, "code": null});
+        assert_eq!(board("board4", empty).as_array().map(Vec::len), Some(3));
+        for later in ["board4", "board5"] {
+            for sign in [
+                json!({"rank": "K", "suit": null, "code": null}),
+                json!({"rank": null, "suit": "hearts", "code": null}),
+                json!({"error": "slot out of frame bounds"}),
+                json!({"rank": null, "suit": null, "code": null, "abstained": true}),
+            ] {
+                assert_eq!(board(later, sign.clone()), Value::Null, "{later} {sign}");
+            }
+        }
+        // the same in the flop itself
+        assert_eq!(board("board2", json!({"abstained": true})), Value::Null);
+    }
+
+    #[cfg(any(feature = "neural-reader", test))]
+    #[test]
+    fn a_neural_abstention_is_recorded_in_the_slot() {
+        // too weak to emit, and nothing for the template to read
+        let doc = neural(vec![det("board1", "QS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
+        assert_eq!(doc["board"], Value::Null);
+        // a card centred on the edge between the hole columns
+        let mut edge = det("hole1", "QS", 0.9);
+        edge.bbox = [90.0, 210.0, 110.0, 250.0];
+        let doc = neural(vec![edge]).0.read_from_rgb(&frame(&[]));
+        for slot in ["hole1", "hole2"] {
+            assert_eq!(doc["cards"][slot]["abstained"], json!(true), "{slot}");
+        }
     }
 
     #[test]
