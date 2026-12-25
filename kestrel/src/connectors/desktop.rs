@@ -37,6 +37,8 @@
 //!     model: "cards.onnx"            # neural only: the YOLOv8 card detector, a local path, or
 //!                                    #   {url: "https://...", sha256: "..."}: fetched once, checked;
 //!                                    #   a public address and no redirects
+//!                                    # KESTREL_CARDS_ENGINE and KESTREL_CARDS_MODEL (a path),
+//!                                    #   when set, override `engine` and `model`
 //!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
 //!   numbers:
@@ -557,6 +559,24 @@ fn parse_neural_bands(
         Ok(rect)
     };
     Ok(Some((band("hole_band")?, band("board_band")?)))
+}
+
+/// The `cards` section with `KESTREL_CARDS_ENGINE` and `KESTREL_CARDS_MODEL` put over its `engine`
+/// and `model`. An unset or empty variable leaves the file's value.
+fn cards_with_env(
+    cards: &serde_json::Map<String, Value>,
+    var: impl Fn(&str) -> Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut cards = cards.clone();
+    for (key, name) in [
+        ("engine", "KESTREL_CARDS_ENGINE"),
+        ("model", "KESTREL_CARDS_MODEL"),
+    ] {
+        if let Some(value) = var(name).filter(|v| !v.is_empty()) {
+            cards.insert(key.into(), Value::String(value));
+        }
+    }
+    cards
 }
 
 /// The file `cards.model` names: a local path ([`check_local_path`]), or `{url, sha256}`, fetched into
@@ -1413,7 +1433,13 @@ impl StateReader {
         let mut card_slots = Vec::new();
         let mut hero_card_slots = std::collections::HashSet::new();
         let mut neural_bands = None;
-        if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
+        // the card engine and model may come from the environment
+        let cards_cfg = tr.get("cards").and_then(Value::as_object).map(|cards| {
+            cards_with_env(cards, |key| {
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            })
+        });
+        if let Some(cards) = cards_cfg.as_ref() {
             neural_bands = parse_neural_bands(cards, name)?;
             let ranks_dir = cards
                 .get("ranks_dir")
@@ -1669,7 +1695,7 @@ impl StateReader {
         let hole_slots = str_list("hole");
         let board_slots = str_list("board");
 
-        let cards_engine = match (neural_bands, tr.get("cards").and_then(Value::as_object)) {
+        let cards_engine = match (neural_bands, cards_cfg.as_ref()) {
             #[cfg(feature = "neural-reader")]
             (Some(bands), Some(cards)) => {
                 neural_engine(cards, bands, &hole_slots, &board_slots, name)?
@@ -4417,6 +4443,36 @@ mod neural_engine_tests {
                 card_model_path(cards.as_object().unwrap(), dir.path(), "t").is_err(),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn the_environment_supplies_the_cards_engine_and_model() {
+        let spec = json!({"hole_band": [1, 2, 300, 4], "board_band": [5, 6, 700, 8]});
+        let with = |spec: &Value, vars: &[(&str, &str)]| {
+            cards_with_env(spec.as_object().unwrap(), |key| {
+                vars.iter().find(|v| v.0 == key).map(|v| v.1.to_string())
+            })
+        };
+        let neural = with(&spec, &[("KESTREL_CARDS_ENGINE", "neural")]);
+        assert!(parse_neural_bands(&neural, "t").unwrap().is_some());
+        // it overrides the file, both ways
+        let mut yaml = spec.clone();
+        yaml["engine"] = json!("neural");
+        yaml["model"] = json!({"url": "https://models.example/m", "sha256": "0"});
+        let off = with(&yaml, &[("KESTREL_CARDS_ENGINE", "template")]);
+        assert_eq!(parse_neural_bands(&off, "t"), Ok(None));
+        let dir = tempfile::tempdir().unwrap();
+        let path = |model| {
+            let cards = with(&yaml, &[("KESTREL_CARDS_MODEL", model)]);
+            card_model_path(&cards, dir.path(), "t")
+        };
+        assert_eq!(path("mine.onnx"), Ok("mine.onnx".into()));
+        // the same rule as for a path in the file
+        assert!(path(r"\\attacker\share\model.onnx").is_err());
+        // unset or empty: the file stands
+        for vars in [&[][..], &[("KESTREL_CARDS_ENGINE", "")][..]] {
+            assert_eq!(Value::Object(with(&yaml, vars)), yaml);
         }
     }
 
