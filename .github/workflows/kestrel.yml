@@ -63,6 +63,16 @@ jobs:
         run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - name: build
         run: cargo build --release --locked --workspace
+      # the optional neural-reader feature is off by default, and its ort code (the detector, neural_engine,
+      # the card_read_eval example) compiles only with the feature on, so the default build above never checks
+      # it — feature-gated clippy/compile errors used to surface only on the lab. load-dynamic links no
+      # onnxruntime at build time, so this needs nothing extra. Linux only; the feature code is platform-agnostic.
+      - name: clippy (neural-reader feature)
+        if: runner.os == 'Linux'
+        run: cargo clippy --release --locked --workspace --all-targets --features neural-reader -- -D warnings
+      - name: build (neural-reader feature)
+        if: runner.os == 'Linux'
+        run: cargo build --release --locked --workspace --features neural-reader
       - name: test (the self-tests and server_check.sh included)
         run: cargo test --release --locked --workspace
       - name: the access token is its owner's only (Windows; server_check.sh covers the rest)
