@@ -49,6 +49,9 @@
 //!                                    #   `full_agree`: rank and suit must match.
 //!                                    #   `off`: the detector alone, templates fill what it leaves
 //!                                    #   (it makes confident rank errors; not for live play)
+//!     stability: 2                   # a card slot is read only once it has read the same card on
+//!                                    #   this many frames running (1 to 10; `off` is 1: each frame
+//!                                    #   alone). Default 2 with the neural engine, 1 without
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
@@ -478,6 +481,8 @@ pub struct DesktopTransport {
     actions: HashMap<String, ActionInfo>,
     /// the gui-free frame reader: regions + card/number recognition + semantic shaping
     reader: StateReader,
+    /// what each card slot read on the frames before this one (`cards.stability`)
+    card_history: CardHistory,
     /// optional dealer-puck template name whose position picks the button seat
     button_puck: Option<String>,
     /// seat anchors (seat id -> (x,y)) the button puck is matched against
@@ -745,11 +750,79 @@ fn unread_duplicate_cards(doc: &mut Value, slots: &[String], neural: &[String]) 
         .map(|read| read.0)
         .collect();
     for slot in beaten {
-        for key in ["rank", "suit", "code"] {
-            doc["cards"][slot][key] = Value::Null;
-        }
-        doc["cards"][slot]["abstained"] = json!(true);
+        unread_card(doc, slot);
     }
+}
+
+/// The most frames `cards.stability` may ask for: more would hold a card back for seconds.
+const MAX_STABILITY: u64 = 10;
+
+/// `cards.stability`: how many frames running a card slot must read the same card. A detector can
+/// be sure of a wrong card on a frame caught mid-flip, which this holds back.
+fn parse_stability(
+    cards: &serde_json::Map<String, Value>,
+    neural: bool,
+    name: &str,
+) -> Result<u32, String> {
+    let bad = || {
+        format!("{name}: cards.stability must be `off` or a whole number from 1 to {MAX_STABILITY}")
+    };
+    match cards.get("stability") {
+        None => Ok(if neural { 2 } else { 1 }),
+        Some(Value::String(s)) if s == "off" => Ok(1),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_STABILITY).contains(n))
+            .map(|n| n as u32)
+            .ok_or_else(bad),
+    }
+}
+
+/// The card each slot read on the last frame, and on how many frames running. A slot that read no
+/// card has no entry.
+#[derive(Debug, Default)]
+pub(crate) struct CardHistory(HashMap<String, (String, u32)>);
+
+impl CardHistory {
+    /// Take in one frame's card slots, and unread those that have not read the same card on the
+    /// last `frames` frames. It only ever takes a card away.
+    fn hold_unstable(&mut self, doc: &mut Value, frames: u32) {
+        let mut last = std::mem::take(&mut self.0);
+        let mut held = Vec::new();
+        for (slot, card) in doc
+            .get("cards")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let code = card.get("code").and_then(Value::as_str);
+            let run = code.map_or(0, |code| match last.remove(slot) {
+                Some((prev, run)) if prev == code => run.saturating_add(1),
+                _ => 1,
+            });
+            if let Some(code) = code {
+                self.0.insert(slot.clone(), (code.to_string(), run));
+            }
+            // a partial read is held too; a slot that shows nothing stays an empty place
+            let seen = ["rank", "suit"]
+                .iter()
+                .any(|key| card.get(key).is_some_and(|v| !v.is_null()));
+            if seen && run < frames {
+                held.push(slot.clone());
+            }
+        }
+        for slot in held {
+            unread_card(doc, &slot);
+        }
+    }
+}
+
+/// Take back `slot`'s card: something is there, but it did not read.
+fn unread_card(doc: &mut Value, slot: &str) {
+    for key in ["rank", "suit", "code"] {
+        doc["cards"][slot][key] = Value::Null;
+    }
+    doc["cards"][slot]["abstained"] = json!(true);
 }
 
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
@@ -787,6 +860,8 @@ pub struct StateReader {
     /// [`CardRecognizer::recognize_color_hero`], not the board/centre pip. Empty ⇒ every card slot
     /// reads the board way (unchanged behaviour for specs without `cards.hero_slots`).
     hero_card_slots: std::collections::HashSet<String>,
+    /// how many frames running a card slot must read the same before the card is emitted
+    stability: u32,
     /// optional frame-based UI matching for the `button`/`to_act`/`finished` keys. Produced off the
     /// SAME static frame as cards/numbers (so the offline gate grades them), unlike the live
     /// rustautogui template search. `None` ⇒ no UI section ⇒ those keys are never emitted.
@@ -1119,6 +1194,7 @@ impl DesktopTransport {
             templates,
             actions,
             reader,
+            card_history: CardHistory::default(),
             button_puck,
             seat_anchors,
             button_max_dist,
@@ -1172,16 +1248,19 @@ impl DesktopTransport {
 
     /// read all configured regions and templates, build a JSON document for the session
     fn read_state(&mut self) -> Result<Value, String> {
+        // put back only after a read: frames either side of a failed capture are not consecutive
+        let mut history = std::mem::take(&mut self.card_history);
         // frame-driven part (regions + cards + numbers + shaping) via the gui-free reader; one
         // capture serves it. A spec with no card/number slots needs no frame (templates only).
         let mut doc = if self.reader.needs_frame() {
             let frame = self.capture_rgb()?;
-            self.reader.read_from_rgb(&frame)
+            self.reader.read_next_from_rgb(&frame, &mut history)
         } else {
             let mut d = json!({});
             self.reader.read_regions_into(&mut d);
             d
         };
+        self.card_history = history;
         // template matching runs against the live screen (rustautogui), so it stays here.
         // clone template names so we can borrow self mutably for find_template
         let names: Vec<String> = self.templates.keys().cloned().collect();
@@ -1513,6 +1592,7 @@ impl StateReader {
         let mut hero_card_slots = std::collections::HashSet::new();
         let mut neural_bands = None;
         let mut corroboration = Corroboration::default();
+        let mut stability = 1;
         // the card engine and model may come from the environment
         let cards_cfg = tr.get("cards").and_then(Value::as_object).map(|cards| {
             cards_with_env(cards, |key| {
@@ -1522,6 +1602,9 @@ impl StateReader {
         if let Some(cards) = cards_cfg.as_ref() {
             neural_bands = parse_neural_bands(cards, name)?;
             corroboration = parse_corroboration(cards, name)?;
+            // a build without the neural engine reads with the templates, and defaults as they do
+            let neural = cfg!(feature = "neural-reader") && neural_bands.is_some();
+            stability = parse_stability(cards, neural, name)?;
             let ranks_dir = cards
                 .get("ranks_dir")
                 .and_then(Value::as_str)
@@ -1810,6 +1893,7 @@ impl StateReader {
             hole_slots,
             board_slots,
             hero_card_slots,
+            stability,
             ui,
         })
     }
@@ -1838,17 +1922,25 @@ impl StateReader {
     /// `players`/`hole`/`board`). Suits are matched on shape alone — no colour gating; use
     /// [`read_from_rgb`](Self::read_from_rgb) when the colour frame is available.
     pub fn read_from(&self, frame: &GrayImage) -> Value {
-        self.read_impl(frame, None)
+        self.read_impl(frame, None, None)
     }
 
     /// colour-aware read: suits are classified red vs black from `color` (the colour frame) and the
     /// shape match is restricted to that colour class (money-safe — a suit can never read the wrong
     /// colour). The grayscale frame the rest of the pipeline uses is derived from `color`, so the
     /// card/number/UI reads are otherwise identical to [`read_from`](Self::read_from). The offline
-    /// accuracy gate and the live transport both read through this, so the gate grades what runs.
+    /// accuracy gate reads through this, and grades each frame alone: `cards.stability` needs a
+    /// run of frames, which [`read_next_from_rgb`](Self::read_next_from_rgb) takes.
     pub fn read_from_rgb(&self, color: &RgbImage) -> Value {
         let gray = DynamicImage::ImageRgb8(color.clone()).to_luma8();
-        self.read_impl(&gray, Some(color))
+        self.read_impl(&gray, Some(color), None)
+    }
+
+    /// [`read_from_rgb`](Self::read_from_rgb) for the next frame of a live table: a card is emitted
+    /// only once `history` shows it on `cards.stability` frames running.
+    pub(crate) fn read_next_from_rgb(&self, color: &RgbImage, history: &mut CardHistory) -> Value {
+        let gray = DynamicImage::ImageRgb8(color.clone()).to_luma8();
+        self.read_impl(&gray, Some(color), Some(history))
     }
 
     /// With the neural engine and a colour frame, the cards the detector is sure of, as
@@ -1900,7 +1992,12 @@ impl StateReader {
     /// when present, is the SAME frame in colour and gates the suit read by pip colour. A slot
     /// outside the frame reads `{error}`; an unreliable read stays `null` — a wrong value is never
     /// emitted. Gui-free, so the offline accuracy gate calls it on a frame loaded from disk.
-    fn read_impl(&self, frame: &GrayImage, color: Option<&RgbImage>) -> Value {
+    fn read_impl(
+        &self,
+        frame: &GrayImage,
+        color: Option<&RgbImage>,
+        history: Option<&mut CardHistory>,
+    ) -> Value {
         let mut doc = json!({});
         self.read_regions_into(&mut doc);
         // under corroboration the templates read every card slot and only confirm; otherwise a
@@ -1960,6 +2057,11 @@ impl StateReader {
             let slots = [self.hole_slots.as_slice(), self.board_slots.as_slice()].concat();
             let detected: Vec<String> = neural.iter().map(|read| read.0.clone()).collect();
             unread_duplicate_cards(&mut doc, &slots, &detected);
+        }
+        // last of the card guards, so it counts only what they let through, and before the
+        // shaping, so `hole` and `board` see what it holds back
+        if let Some(history) = history {
+            history.hold_unstable(&mut doc, self.stability);
         }
         for (name, slot, style) in &self.number_slots {
             if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
@@ -3100,6 +3202,7 @@ mod shape_tests {
             board_slots: vec![],
             ui: None,
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
         };
         let frame = GrayImage::from_pixel(20, 20, image::Luma([200u8])); // card-bright
         let doc = reader.read_from(&frame);
@@ -3138,6 +3241,7 @@ mod shape_tests {
             hole_slots: vec!["hole1".into(), "hole2".into()],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(1, 1));
@@ -3231,6 +3335,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: Some(ui),
         }
     }
@@ -3323,6 +3428,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(4, 4));
@@ -3371,6 +3477,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = reader.read_from_rgb(&c);
@@ -3396,6 +3503,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = no_reader.read_from_rgb(&c);
@@ -3829,6 +3937,7 @@ mod operate_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         }
     }
@@ -4203,6 +4312,7 @@ impl DesktopTransport {
             templates: HashMap::new(),
             actions: HashMap::new(),
             reader,
+            card_history: CardHistory::default(),
             button_puck: None,
             seat_anchors: vec![],
             button_max_dist: 120,
@@ -4605,6 +4715,173 @@ mod neural_engine_tests {
             .read_from_rgb(&frame(&[]));
         assert_eq!(unsure_board["cards"]["board1"]["abstained"], json!(true));
         assert!(matches!(fold(unsure_board), VerifyOutcome::Advanced));
+    }
+
+    fn set_dets(r: &mut StateReader, dets: Vec<Detection>) {
+        if let CardsEngine::Neural { model, .. } = &mut r.cards_engine {
+            *model = Box::new(Stub {
+                dets,
+                floors: Default::default(),
+            });
+        }
+    }
+
+    /// A rank-gate reader that wants a card on `n` frames running, and a frame with one red card.
+    fn stable(n: u32, label: &str) -> (StateReader, RgbImage) {
+        let mut r = neural(vec![det("hole1", label, 0.9)]).0;
+        r.stability = n;
+        (r, frame(&[("hole1", RED)]))
+    }
+
+    #[test]
+    fn a_card_is_emitted_once_it_has_read_the_same_on_n_frames() {
+        for n in [2, 3] {
+            let (r, f) = stable(n, "AD");
+            let mut seen = CardHistory::default();
+            for _ in 1..n {
+                let doc = r.read_next_from_rgb(&f, &mut seen);
+                assert_unread(&doc, "hole1");
+                assert_eq!(doc["hole"], json!([]));
+                assert_eq!(doc["hole_abstained"], json!(true));
+            }
+            // and it stays emitted while it keeps reading the same
+            for _ in 0..3 {
+                let doc = r.read_next_from_rgb(&f, &mut seen);
+                assert_eq!(doc["hole"], json!(["Ad"]));
+                assert!(doc.get("hole_abstained").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_changing_card_abstains_until_it_settles() {
+        let (mut r, f) = stable(2, "AD");
+        let mut seen = CardHistory::default();
+        r.read_next_from_rgb(&f, &mut seen);
+        assert_eq!(r.read_next_from_rgb(&f, &mut seen)["hole"], json!(["Ad"]));
+        set_dets(&mut r, vec![det("hole1", "AH", 0.9)]);
+        assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        set_dets(&mut r, vec![det("hole1", "AD", 0.9)]);
+        assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        assert_eq!(r.read_next_from_rgb(&f, &mut seen)["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn an_abstained_or_empty_frame_restarts_the_count() {
+        let (mut r, f) = stable(2, "AD");
+        for (dets, gap) in [
+            // the detector reads nothing, though the slot is inked
+            (vec![], frame(&[("hole1", RED)])),
+            // and an empty place
+            (vec![], frame(&[])),
+        ] {
+            let mut seen = CardHistory::default();
+            set_dets(&mut r, vec![det("hole1", "AD", 0.9)]);
+            r.read_next_from_rgb(&f, &mut seen);
+            set_dets(&mut r, dets);
+            r.read_next_from_rgb(&gap, &mut seen);
+            set_dets(&mut r, vec![det("hole1", "AD", 0.9)]);
+            assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        }
+    }
+
+    #[test]
+    fn stability_never_overrides_the_rank_gate_or_a_guard() {
+        // a wrong-colour suit, however often it repeats
+        let (r, f) = stable(2, "AS");
+        let mut seen = CardHistory::default();
+        for _ in 0..4 {
+            assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        }
+        // and the template finds no rank on a blank slot
+        let (r, _) = stable(2, "AD");
+        let mut seen = CardHistory::default();
+        for _ in 0..4 {
+            assert_unread(&r.read_next_from_rgb(&frame(&[]), &mut seen), "hole1");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_board_card_leaves_the_street_unknown_not_preflop() {
+        let mut r = neural(vec![det("board1", "AS", 0.9)]).0;
+        r.stability = 2;
+        let f = frame(&[("board1", BLACK)]);
+        let doc = r.read_next_from_rgb(&f, &mut CardHistory::default());
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[test]
+    fn a_stability_of_one_reads_each_frame_alone() {
+        let (r, f) = stable(1, "AD");
+        let doc = r.read_next_from_rgb(&f, &mut CardHistory::default());
+        assert_eq!(doc, r.read_from_rgb(&f));
+        assert_eq!(doc["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn stability_defaults_by_engine_and_refuses_typos() {
+        let parse = |v: Value, neural| parse_stability(v.as_object().unwrap(), neural, "t");
+        assert_eq!(parse(json!({}), true), Ok(2));
+        assert_eq!(parse(json!({}), false), Ok(1));
+        for neural in [true, false] {
+            assert_eq!(parse(json!({"stability": "off"}), neural), Ok(1));
+            assert_eq!(parse(json!({"stability": 1}), neural), Ok(1));
+            assert_eq!(parse(json!({"stability": 3}), neural), Ok(3));
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(2.5),
+            json!("2"),
+            json!("of"),
+            json!(false),
+            json!(11),
+            Value::Null,
+        ] {
+            assert!(parse(json!({"stability": bad}), true).is_err(), "{bad}");
+        }
+    }
+
+    /// A screen that always shows the same frame.
+    struct Still(RgbImage);
+
+    impl GuiBackend for Still {
+        fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+            Ok(self.0.clone())
+        }
+        fn save_debug_capture(&mut self) -> Result<String, String> {
+            unimplemented!()
+        }
+        fn click_at(&mut self, _: u32, _: u32, _: MouseButton) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn type_text(&mut self, _: &str) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn scroll(&mut self, _: ScrollDir, _: u32) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn prepare_template(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<(u32, u32, u32, u32)>,
+            _: MatchMode,
+        ) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn find_template(&mut self, _: f32, _: &str) -> Result<Option<(u32, u32, f32)>, String> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn the_state_op_carries_the_card_history_from_poll_to_poll() {
+        let (r, f) = stable(2, "AD");
+        let mut t = DesktopTransport::for_test(Box::new(Still(f)), r, None, "1".into(), 0.5);
+        let mut read = || t.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        assert_eq!(read()["hole"], json!([]));
+        assert_eq!(read()["hole"], json!(["Ad"]));
     }
 
     #[test]
