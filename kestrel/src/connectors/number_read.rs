@@ -9,7 +9,6 @@ use std::collections::BTreeSet;
 use image::{imageops, GrayImage};
 
 #[cfg(feature = "neural-reader")]
-#[allow(unused_imports)] // until the reader is wired in
 pub use runtime::OrtLineReader;
 
 /// What a number slot shows. The connector spec declares it; it is never guessed from the text.
@@ -160,9 +159,8 @@ pub enum SlotState {
     Empty,
     AllIn,
     SittingOut,
-    /// The crop cuts the text off; the caller detects this, not [`classify_slot`].
-    // nothing builds it until that caller exists
-    #[cfg_attr(test, allow(dead_code))]
+    /// The crop cuts the text off; the caller detects this, not [`classify_slot`]. The neural
+    /// number loop constructs it from [`crop_is_clipped`].
     Obscured,
     /// Something is there, but it is neither a known label nor an amount.
     Unreadable,
@@ -182,6 +180,11 @@ pub fn classify_slot(text: &str, fmt: NumberFormat) -> SlotState {
 
 /// A slot's `(value, reliable)`. Only an amount has a value, plus a positively empty slot that
 /// reads as zero (`empty_is_zero`); a blind seat's posted chips are never fabricated as zero.
+/// [`SlotState::Empty`] must mean a POSITIVELY blank crop: the caller confirms the crop holds no
+/// ink (see [`crop_has_ink`]) before classifying, so a failed read on an inked crop is
+/// [`SlotState::Unreadable`] here, never `Empty` → 0. Precision is dropped: an abbreviated amount
+/// keeps `reliable: true` but the caller must carry [`Amount::precision`] on its output so a
+/// consumer cannot size a bet off an inexact value.
 pub fn resolve_slot_value(
     state: &SlotState,
     empty_is_zero: bool,
@@ -324,6 +327,13 @@ pub fn structure_witness(predicted_digits: usize, segmented: Option<usize>) -> W
 
 /// The luma from which a pixel counts as text: the client draws bright text on darker ground.
 const INK_LUMA: u8 = 160;
+
+/// Whether any pixel reaches the ink level: a positively-blank slot has none. An empty recognizer
+/// read on a crop that HAS ink is a failed read ([`SlotState::Unreadable`]), never an empty slot —
+/// which would later count as a fabricated zero. The sibling check to [`crop_is_clipped`].
+pub fn crop_has_ink(crop: &GrayImage) -> bool {
+    crop.pixels().any(|p| p.0[0] >= INK_LUMA)
+}
 
 /// Whether text touches the left or right edge of the crop, so that a digit may be cut off. A
 /// cut number reads as a confident wrong one.
@@ -550,9 +560,10 @@ pub fn check_charset(model: &dyn NumberFinder, formats: &[NumberFormat]) -> Resu
 mod tests {
     use super::NumberFormat::{Bb, Chips, Money};
     use super::{
-        check_charset, classify_slot, confidence_ok, crop_is_clipped, ctc_decode, parse_amount,
-        preprocess_line, required_charset, structure_witness, to_logits, vocab_from_dict, Amount,
-        LineRead, NumberFinder, NumberFormat, ParseReject, SlotState, StubFinder, Witness,
+        check_charset, classify_slot, confidence_ok, crop_has_ink, crop_is_clipped, ctc_decode,
+        parse_amount, preprocess_line, required_charset, structure_witness, to_logits,
+        vocab_from_dict, Amount, LineRead, NumberFinder, NumberFormat, ParseReject, SlotState,
+        StubFinder, Witness,
     };
     use super::{conservation_ok, resolve_slot_value};
     use image::{GrayImage, Luma};
@@ -910,6 +921,20 @@ mod tests {
         assert!(crop_is_clipped(&crop_with_ink(0, 0, 3, 20)));
         assert!(crop_is_clipped(&crop_with_ink(29, 8, 1, 1)));
         assert!(crop_is_clipped(&GrayImage::new(0, 0)));
+    }
+
+    #[test]
+    fn ink_presence_tells_a_blank_crop_from_an_inked_one() {
+        // a positively-blank crop has no ink; any glyph (even one not touching an edge) does. This
+        // is what keeps an empty recognizer read on an INKED crop from being taken for an empty slot
+        // (which would count as a fabricated zero).
+        let dark = GrayImage::from_pixel(30, 20, Luma([40]));
+        assert!(!crop_has_ink(&dark));
+        assert!(crop_has_ink(&crop_with_ink(12, 4, 6, 12)));
+        // ink on a side edge still counts as ink (clipped, but not blank)
+        assert!(crop_has_ink(&crop_with_ink(0, 0, 3, 20)));
+        // an empty crop holds no ink
+        assert!(!crop_has_ink(&GrayImage::new(0, 0)));
     }
 
     #[test]

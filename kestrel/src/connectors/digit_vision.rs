@@ -438,8 +438,9 @@ fn components(binary: &GrayImage) -> (Vec<Comp>, f64) {
 /// holds, counted without classifying them. `None` when the segmentation is not clean: no glyph, one
 /// wide enough to be several touching, or a glyph-sized chunk of ink dropped. `cfg` holds only
 /// classification thresholds, so it does not change the count.
-// only the neural number reader's structure witness needs it, and that is not wired in yet
-#[cfg_attr(not(test), allow(dead_code))]
+// only the neural number reader's structure witness calls it (the solo gate in desktop.rs); a build
+// with neither the feature nor tests has no caller.
+#[cfg_attr(not(any(feature = "neural-reader", test)), allow(dead_code))]
 pub(crate) fn segmented_glyph_count(region: &GrayImage, _cfg: &DigitConfig) -> Option<usize> {
     if region.width() == 0 || region.height() == 0 {
         return None;
