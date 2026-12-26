@@ -1,11 +1,11 @@
-//! One heads-up hand as the blueprint plays it: blinds 50/100, both seats `stack` deep (20000: 200bb), seat 0 the
+//! One heads-up hand as the blueprint plays it: blinds 50/100, both seats `stack` deep (a pack's `depth()`: 20000 for
+//! the 200bb pack, 2000 for a 20bb one), seat 0 the
 //! button and small blind. The caller decides each move, so a seat can be a pack or a person; used by the duel tool
 //! and the heads-up practice table.
 
 use crate::cards::eval::evaluate;
 use crate::core::headsup::{HUAction, HUSpot};
 
-pub const STACK: i64 = 20000;
 const BOARD_N: [usize; 4] = [0, 3, 4, 5];
 
 /// a hand's end: seat 0's winnings in chips, the actions per street, the cards dealt to the board, and whether it
@@ -142,6 +142,8 @@ pub fn showdown(hole: [[i32; 2]; 2], board: &[i32]) -> i64 {
 mod tests {
     use super::*;
     use crate::core::headsup::card_from;
+
+    const STACK: i64 = 20000;
 
     fn cards(s: &[&str]) -> Vec<i32> {
         s.iter().map(|c| card_from(c).unwrap()).collect()
