@@ -6,6 +6,12 @@
 
 use std::collections::BTreeSet;
 
+use image::{imageops, GrayImage};
+
+#[cfg(feature = "neural-reader")]
+#[allow(unused_imports)] // until the reader is wired in
+pub use runtime::OrtLineReader;
+
 /// What a number slot shows. The connector spec declares it; it is never guessed from the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumberFormat {
@@ -208,6 +214,223 @@ impl NumberFinder for StubFinder {
     }
 }
 
+/// Stands for a step the model emitted but that cannot be named. No amount contains it, so the
+/// read is rejected rather than shortened.
+const UNKNOWN_GLYPH: char = '\u{FFFD}';
+
+/// Greedy CTC decode: the best class of each timestep, repeats collapsed, `blank` dropped, the
+/// rest named by `vocab`. A character's confidence is the softmax of the best class at the
+/// timestep that emits it.
+pub fn ctc_decode(logits: &[Vec<f32>], vocab: &[char], blank: usize) -> LineRead {
+    let mut text = String::new();
+    let mut char_conf: Vec<f64> = Vec::new();
+    let mut previous = None;
+    for row in logits {
+        let best = (!row.iter().any(|v| v.is_nan()))
+            .then(|| (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b])))
+            .flatten();
+        let conf = best.map_or(0.0, |best| {
+            let max = f64::from(row[best]);
+            1.0 / row.iter().map(|&v| (f64::from(v) - max).exp()).sum::<f64>()
+        });
+        // a row with no best class (`None`) is always emitted, never merged or dropped
+        if best.is_none() || (best != previous && best != Some(blank)) {
+            let glyph = best.and_then(|i| vocab.get(i).copied());
+            text.push(glyph.unwrap_or(UNKNOWN_GLYPH));
+            char_conf.push(conf);
+        }
+        previous = best;
+    }
+    LineRead { text, char_conf }
+}
+
+/// The luma from which a pixel counts as text: the client draws bright text on darker ground.
+const INK_LUMA: u8 = 160;
+
+/// Whether text touches the left or right edge of the crop, so that a digit may be cut off. A
+/// cut number reads as a confident wrong one.
+pub fn crop_is_clipped(crop: &GrayImage) -> bool {
+    let Some(right) = crop.width().checked_sub(1) else {
+        return true;
+    };
+    (0..crop.height()).any(|y| {
+        [0, right]
+            .iter()
+            .any(|&x| crop.get_pixel(x, y).0[0] >= INK_LUMA)
+    })
+}
+
+/// The input height of a PP-OCR recognition model.
+const LINE_HEIGHT: u32 = 48;
+/// Narrower lines are padded to this width, as in training.
+const MIN_LINE_WIDTH: u32 = 320;
+/// Wider than any amount; a crop that scales past it is not a number slot.
+const MAX_LINE_WIDTH: u32 = 3200;
+
+/// The model input for a crop, `3 x 48 x width` values in `-1..=1`, and that width: the crop
+/// scaled to the line height, aligned left and padded with zeros. `None` for an unusable crop.
+#[cfg(any(feature = "neural-reader", test))]
+fn preprocess_line(crop: &GrayImage) -> Option<(Vec<f32>, usize)> {
+    if crop.width() == 0 || crop.height() == 0 {
+        return None;
+    }
+    let scaled =
+        (u64::from(crop.width()) * u64::from(LINE_HEIGHT)).div_ceil(u64::from(crop.height()));
+    let scaled = u32::try_from(scaled)
+        .ok()
+        .filter(|&w| w <= MAX_LINE_WIDTH)?;
+    let resized = imageops::resize(crop, scaled, LINE_HEIGHT, imageops::FilterType::Triangle);
+    let (width, height) = (scaled.max(MIN_LINE_WIDTH) as usize, LINE_HEIGHT as usize);
+    let mut data = vec![0.0; 3 * height * width];
+    for (x, y, pixel) in resized.enumerate_pixels() {
+        let value = f32::from(pixel.0[0]) / 127.5 - 1.0;
+        for channel in 0..3 {
+            data[(channel * height + y as usize) * width + x as usize] = value;
+        }
+    }
+    Some((data, width))
+}
+
+/// A model output of `classes` values per timestep, as logits. PP-OCR exports end in a softmax, so
+/// rows that are already probabilities are turned back: softmax of their logarithm is themselves.
+#[cfg(any(feature = "neural-reader", test))]
+fn to_logits(out: &[f32], classes: usize) -> Vec<Vec<f32>> {
+    let probabilities = out.chunks(classes).all(|row| {
+        row.iter().all(|v| (0.0..=1.0).contains(v)) && (row.iter().sum::<f32>() - 1.0).abs() < 1e-3
+    });
+    out.chunks(classes)
+        .map(|row| {
+            row.iter()
+                .map(|&v| if probabilities { v.ln() } else { v })
+                .collect()
+        })
+        .collect()
+}
+
+/// The glyph of each model class, from a PP-OCR dictionary (one entry per line): class 0 is the
+/// CTC blank, then the dictionary, then a space in the exports that have one class more.
+#[cfg(any(feature = "neural-reader", test))]
+fn vocab_from_dict(dict: &str, classes: usize) -> Result<Vec<char>, String> {
+    // class 0 is never emitted
+    let mut vocab = vec![UNKNOWN_GLYPH];
+    vocab.extend(dict.lines().map(|entry| {
+        let mut chars = entry.chars();
+        match (chars.next(), chars.next()) {
+            (Some(glyph), None) => glyph,
+            _ => UNKNOWN_GLYPH,
+        }
+    }));
+    if classes == vocab.len() + 1 {
+        vocab.push(' ');
+    }
+    if classes != vocab.len() {
+        return Err(format!(
+            "the model has {classes} classes, but its dictionary has {} entries",
+            dict.lines().count()
+        ));
+    }
+    Ok(vocab)
+}
+
+#[cfg(feature = "neural-reader")]
+// as for the module: nothing loads a model until the reader is wired in
+#[cfg_attr(test, allow(dead_code))]
+mod runtime {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::sync::{Mutex, PoisonError};
+
+    use ort::session::Session;
+    use ort::value::TensorRef;
+
+    use super::{
+        ctc_decode, preprocess_line, to_logits, vocab_from_dict, GrayImage, LineRead, NumberFinder,
+        LINE_HEIGHT, UNKNOWN_GLYPH,
+    };
+    use crate::connectors::card_detect::{open_session, Device};
+
+    /// The CTC blank's class in PP-OCR models.
+    const BLANK: usize = 0;
+
+    /// A loaded line recognition model (PP-OCR recognition layout).
+    pub struct OrtLineReader {
+        // running a session needs `&mut`
+        session: Mutex<Session>,
+        /// The glyph of each class; the blank's entry is a placeholder.
+        vocab: Vec<char>,
+    }
+
+    impl OrtLineReader {
+        /// Loads an ONNX recognizer that carries its dictionary in the `character` metadata entry.
+        pub fn load(path: &Path, device: Device) -> Result<Self, String> {
+            let fail = |e: String| format!("number model {}: {e}", path.display());
+            let session = open_session(path, device).map_err(fail)?;
+            let dict = session
+                .metadata()
+                .map_err(|e| fail(e.to_string()))?
+                .custom("character")
+                .ok_or_else(|| fail("no `character` dictionary in its metadata".into()))?;
+            // the class count is the last dimension of the output, `[1, timesteps, classes]`
+            let shape = session
+                .outputs()
+                .first()
+                .and_then(|o| o.dtype().tensor_shape());
+            let classes = shape
+                .filter(|shape| shape.len() == 3)
+                .and_then(|shape| usize::try_from(shape[2]).ok())
+                .ok_or_else(|| fail(format!("unexpected output shape {shape:?}")))?;
+            let vocab = vocab_from_dict(&dict, classes).map_err(fail)?;
+            Ok(OrtLineReader {
+                session: Mutex::new(session),
+                vocab,
+            })
+        }
+
+        fn infer(&self, crop: &GrayImage) -> Result<LineRead, String> {
+            let (data, width) = preprocess_line(crop).ok_or("unusable crop size")?;
+            let height = LINE_HEIGHT as usize;
+            let input = TensorRef::from_array_view(([1, 3, height, width], data.as_slice()))
+                .map_err(|e| e.to_string())?;
+            let mut session = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+            let outputs = session
+                .run(ort::inputs![input])
+                .map_err(|e| e.to_string())?;
+            let (shape, out) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| e.to_string())?;
+            let classes = self.vocab.len();
+            match shape[..] {
+                [1, steps, c] if steps > 0 && usize::try_from(c) == Ok(classes) => {}
+                _ => return Err(format!("model output has shape {shape:?}")),
+            }
+            Ok(ctc_decode(&to_logits(out, classes), &self.vocab, BLANK))
+        }
+    }
+
+    impl NumberFinder for OrtLineReader {
+        /// An inference error is reported on stderr and reads as an unknown glyph: empty text
+        /// would say the slot is empty.
+        fn recognize(&self, crop: &GrayImage) -> LineRead {
+            self.infer(crop).unwrap_or_else(|e| {
+                eprintln!("number reader: inference failed: {e}");
+                LineRead {
+                    text: UNKNOWN_GLYPH.to_string(),
+                    char_conf: vec![0.0],
+                }
+            })
+        }
+
+        fn charset(&self) -> BTreeSet<char> {
+            self.vocab
+                .iter()
+                .enumerate()
+                .filter(|&(class, &glyph)| class != BLANK && glyph != UNKNOWN_GLYPH)
+                .map(|(_, &glyph)| glyph)
+                .collect()
+        }
+    }
+}
+
 /// Every glyph [`parse_amount`] accepts for `fmt`, digits aside.
 fn format_glyphs(fmt: NumberFormat) -> &'static str {
     match fmt {
@@ -248,9 +471,11 @@ pub fn check_charset(model: &dyn NumberFinder, formats: &[NumberFormat]) -> Resu
 mod tests {
     use super::NumberFormat::{Bb, Chips, Money};
     use super::{
-        check_charset, classify_slot, parse_amount, required_charset, Amount, LineRead,
-        NumberFinder, NumberFormat, ParseReject, SlotState, StubFinder,
+        check_charset, classify_slot, crop_is_clipped, ctc_decode, parse_amount, preprocess_line,
+        required_charset, to_logits, vocab_from_dict, Amount, LineRead, NumberFinder, NumberFormat,
+        ParseReject, SlotState, StubFinder,
     };
+    use image::{GrayImage, Luma};
     use std::collections::BTreeSet;
 
     fn exact(value: f64) -> Result<Amount, ParseReject> {
@@ -505,5 +730,109 @@ mod tests {
         assert_eq!(read.text, "205");
         assert_eq!(read.char_conf.len(), read.text.chars().count());
         assert_eq!(finder.charset(), required_charset(&[Chips]));
+    }
+
+    /// Class 10 of [`decode_path`]'s logits.
+    const BLANK: usize = 10;
+
+    /// Decodes logits whose best class at each timestep is the given one.
+    fn decode_path(path: &[usize]) -> LineRead {
+        let logits: Vec<Vec<f32>> = path
+            .iter()
+            .map(|&best| {
+                let mut row = vec![0.0; BLANK + 1];
+                row[best] = 10.0;
+                row
+            })
+            .collect();
+        let vocab: Vec<char> = ('0'..='9').collect();
+        ctc_decode(&logits, &vocab, BLANK)
+    }
+
+    #[test]
+    fn ctc_collapses_repeats_and_drops_blanks() {
+        let read = decode_path(&[2, 2, BLANK, 0, 5]);
+        assert_eq!(read.text, "205");
+        assert_eq!(read.char_conf.len(), 3);
+        let softmax = 1.0 / (1.0 + 10.0 * (-10f64).exp());
+        assert!(read.char_conf.iter().all(|c| (c - softmax).abs() < 1e-9));
+    }
+
+    #[test]
+    fn ctc_keeps_a_digit_doubled_across_a_blank() {
+        assert_eq!(decode_path(&[2, BLANK, 2]).text, "22");
+    }
+
+    #[test]
+    fn ctc_never_drops_a_step_it_cannot_name() {
+        // a class outside the vocabulary and a NaN row: dropping either would shorten the amount
+        let vocab = ['1'];
+        for row in [vec![0.0, 0.0, 9.0], vec![f32::NAN, 1.0, 0.0]] {
+            let read = ctc_decode(&[vec![9.0, 0.0, 0.0], row], &vocab, 1);
+            assert_eq!(read.text, "1\u{FFFD}");
+            assert_eq!(read.char_conf.len(), 2);
+            assert_eq!(classify_slot(&read.text, Chips), SlotState::Unreadable);
+        }
+    }
+
+    #[test]
+    fn probability_rows_keep_their_confidence() {
+        // PP-OCR ends in a softmax: a second one would flatten every confidence
+        let logits = to_logits(&[0.9, 0.1, 0.0, 0.2, 0.8, 0.0], 3);
+        let read = ctc_decode(&logits, &['1', '2'], 2);
+        assert_eq!(read.text, "12");
+        assert!((read.char_conf[0] - 0.9).abs() < 1e-6, "{read:?}");
+        assert!((read.char_conf[1] - 0.8).abs() < 1e-6, "{read:?}");
+        // real logits stay as they are
+        assert_eq!(to_logits(&[3.0, -1.0], 2), [vec![3.0, -1.0]]);
+    }
+
+    #[test]
+    fn dictionary_lines_up_with_the_models_classes() {
+        // blank first, then the dictionary, then (in most PP-OCR exports) a space
+        assert_eq!(vocab_from_dict("0\n1\n", 3), Ok(vec!['\u{FFFD}', '0', '1']));
+        assert_eq!(
+            vocab_from_dict("0\nab\n", 4),
+            Ok(vec!['\u{FFFD}', '0', '\u{FFFD}', ' '])
+        );
+        assert!(vocab_from_dict("0\n1\n", 5).is_err());
+        assert!(vocab_from_dict("0\n1\n", 2).is_err());
+    }
+
+    #[test]
+    fn preprocess_scales_to_the_line_height_and_pads_on_the_right() {
+        let crop = GrayImage::from_pixel(20, 24, Luma([255]));
+        let (data, width) = preprocess_line(&crop).unwrap();
+        assert_eq!((width, data.len()), (320, 3 * 48 * 320));
+        assert_eq!([data[0], data[39], data[40]], [1.0, 1.0, 0.0]);
+        let wide = GrayImage::new(400, 24);
+        assert_eq!(preprocess_line(&wide).unwrap().1, 800);
+        assert!(preprocess_line(&GrayImage::new(0, 24)).is_none());
+        assert!(preprocess_line(&GrayImage::new(4000, 2)).is_none());
+    }
+
+    /// A dark crop with a bright block of `width` x `height` at `x`, `y`.
+    fn crop_with_ink(x: u32, y: u32, width: u32, height: u32) -> GrayImage {
+        let mut crop = GrayImage::from_pixel(30, 20, Luma([40]));
+        for dy in 0..height {
+            for dx in 0..width {
+                crop.put_pixel(x + dx, y + dy, Luma([230]));
+            }
+        }
+        crop
+    }
+
+    #[test]
+    fn a_glyph_on_a_side_edge_is_clipped() {
+        assert!(crop_is_clipped(&crop_with_ink(0, 0, 3, 20)));
+        assert!(crop_is_clipped(&crop_with_ink(29, 8, 1, 1)));
+        assert!(crop_is_clipped(&GrayImage::new(0, 0)));
+    }
+
+    #[test]
+    fn a_centered_glyph_is_not_clipped() {
+        assert!(!crop_is_clipped(&crop_with_ink(12, 4, 6, 12)));
+        // the top and bottom edges do not cut a digit off the amount
+        assert!(!crop_is_clipped(&crop_with_ink(12, 0, 6, 20)));
     }
 }
