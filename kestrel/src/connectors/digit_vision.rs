@@ -328,6 +328,8 @@ struct Comp {
     xc: i64,
     is_tall: bool,
     is_dot: bool,
+    /// Wider than tall, as glyphs that touch are.
+    is_wide: bool,
     glyph: GrayImage, // normalized 64×64
 }
 
@@ -419,6 +421,7 @@ fn components(binary: &GrayImage) -> (Vec<Comp>, f64) {
             xc: minx + cw / 2,
             is_tall,
             is_dot,
+            is_wide: cw > ch,
             glyph: fit_to_canvas(&mask),
         });
     }
@@ -429,6 +432,24 @@ fn components(binary: &GrayImage) -> (Vec<Comp>, f64) {
         0.0
     };
     (comps, dropped_frac)
+}
+
+/// How many tall glyphs (digits, `$`, letter suffixes; not points) an upright white-on-dark region
+/// holds, counted without classifying them. `None` when the segmentation is not clean: no glyph, one
+/// wide enough to be several touching, or a glyph-sized chunk of ink dropped. `cfg` holds only
+/// classification thresholds, so it does not change the count.
+// only the neural number reader's structure witness needs it, and that is not wired in yet
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn segmented_glyph_count(region: &GrayImage, _cfg: &DigitConfig) -> Option<usize> {
+    if region.width() == 0 || region.height() == 0 {
+        return None;
+    }
+    let (comps, dropped_frac) = segment(region);
+    let mut tall = comps.iter().filter(|c| c.is_tall).peekable();
+    if dropped_frac >= DROPPED_FG_FLOOR || tall.peek().is_none() {
+        return None;
+    }
+    tall.try_fold(0, |count, c| (!c.is_wide).then_some(count + 1))
 }
 
 /// best char + its score + the runner-up char's best score (best Dice per char).
@@ -554,6 +575,51 @@ mod tests {
         let b = otsu_bright(&r);
         assert_eq!(b.get_pixel(8, 8)[0], 255); // bright patch -> fg
         assert_eq!(b.get_pixel(0, 0)[0], 0); // dark -> bg
+    }
+
+    /// A dark 60x30 region with bright bars at `(x, y, width, height)`.
+    fn region_with(bars: &[(u32, u32, u32, u32)]) -> GrayImage {
+        let mut r = GrayImage::from_pixel(60, 30, Luma([0]));
+        for &(x, y, w, h) in bars {
+            bar(&mut r, x, y, w, h);
+        }
+        r
+    }
+
+    fn glyph_count(region: &GrayImage) -> Option<usize> {
+        segmented_glyph_count(region, &DigitConfig::default())
+    }
+
+    #[test]
+    fn glyph_count_is_the_tall_glyphs_not_the_dot() {
+        let r = region_with(&[(6, 4, 6, 22), (40, 4, 6, 22), (26, 22, 3, 3)]);
+        assert_eq!(glyph_count(&r), Some(2));
+    }
+
+    #[test]
+    fn glyph_count_is_unknown_when_glyphs_may_be_touching() {
+        // one component wider than it is tall
+        let r = region_with(&[(6, 4, 6, 22), (20, 4, 30, 22)]);
+        assert_eq!(glyph_count(&r), None);
+    }
+
+    #[test]
+    fn glyph_count_is_unknown_when_ink_is_dropped() {
+        // a short block high in the row is neither a glyph nor a decimal point
+        let r = region_with(&[(6, 4, 6, 22), (30, 2, 8, 8)]);
+        assert_eq!(glyph_count(&r), None);
+    }
+
+    #[test]
+    fn glyph_count_is_unknown_without_glyphs() {
+        for r in [
+            region_with(&[]),
+            GrayImage::from_pixel(60, 30, Luma([200])),
+            GrayImage::new(0, 30),
+            GrayImage::new(60, 0),
+        ] {
+            assert_eq!(glyph_count(&r), None, "{:?}", r.dimensions());
+        }
     }
 
     #[test]

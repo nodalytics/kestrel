@@ -186,6 +186,8 @@ pub struct LineRead {
     pub text: String,
     /// One confidence for each `char` of `text`.
     pub char_conf: Vec<f64>,
+    /// For each `char` of `text`, its probability less the runner-up's.
+    pub char_margin: Vec<f64>,
 }
 
 /// A model that reads the line of text in a crop.
@@ -220,28 +222,69 @@ const UNKNOWN_GLYPH: char = '\u{FFFD}';
 
 /// Greedy CTC decode: the best class of each timestep, repeats collapsed, `blank` dropped, the
 /// rest named by `vocab`. A character's confidence is the softmax of the best class at the
-/// timestep that emits it.
+/// timestep that emits it, and its margin is that less the second best's.
 pub fn ctc_decode(logits: &[Vec<f32>], vocab: &[char], blank: usize) -> LineRead {
     let mut text = String::new();
     let mut char_conf: Vec<f64> = Vec::new();
+    let mut char_margin: Vec<f64> = Vec::new();
     let mut previous = None;
     for row in logits {
         let best = (!row.iter().any(|v| v.is_nan()))
             .then(|| (0..row.len()).max_by(|&a, &b| row[a].total_cmp(&row[b])))
             .flatten();
-        let conf = best.map_or(0.0, |best| {
+        let (conf, margin) = best.map_or((0.0, 0.0), |best| {
             let max = f64::from(row[best]);
-            1.0 / row.iter().map(|&v| (f64::from(v) - max).exp()).sum::<f64>()
+            let relative = |v: f32| (f64::from(v) - max).exp();
+            let conf = 1.0 / row.iter().map(|&v| relative(v)).sum::<f64>();
+            let second = (0..row.len())
+                .filter(|&i| i != best)
+                .map(|i| row[i])
+                .max_by(f32::total_cmp);
+            (conf, conf - second.map_or(0.0, |v| conf * relative(v)))
         });
         // a row with no best class (`None`) is always emitted, never merged or dropped
         if best.is_none() || (best != previous && best != Some(blank)) {
             let glyph = best.and_then(|i| vocab.get(i).copied());
             text.push(glyph.unwrap_or(UNKNOWN_GLYPH));
             char_conf.push(conf);
+            char_margin.push(margin);
         }
         previous = best;
     }
-    LineRead { text, char_conf }
+    LineRead {
+        text,
+        char_conf,
+        char_margin,
+    }
+}
+
+/// Whether a read is sure enough to use: every character's confidence is at least `min_conf` and its
+/// margin at least `margin`. A non-finite value, a character without both, or no characters fail.
+pub fn confidence_ok(read: &LineRead, min_conf: f64, margin: f64) -> bool {
+    let chars = read.text.chars().count();
+    let clears = |values: &[f64], floor: f64| {
+        values.len() == chars && values.iter().all(|&v| v.is_finite() && v >= floor)
+    };
+    chars > 0 && clears(&read.char_conf, min_conf) && clears(&read.char_margin, margin)
+}
+
+/// Whether an independent glyph count agrees with the model's read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Witness {
+    Pass,
+    Fail,
+    /// The crop could not be segmented cleanly.
+    Unavailable,
+}
+
+/// Compares the tall glyphs the model read with those segmented in the crop, as counted by
+/// `digit_vision::segmented_glyph_count`: a difference means one was dropped or made up.
+pub fn structure_witness(predicted_digits: usize, segmented: Option<usize>) -> Witness {
+    match segmented {
+        Some(n) if n == predicted_digits => Witness::Pass,
+        Some(_) => Witness::Fail,
+        None => Witness::Unavailable,
+    }
 }
 
 /// The luma from which a pixel counts as text: the client draws bright text on darker ground.
@@ -416,6 +459,7 @@ mod runtime {
                 LineRead {
                     text: UNKNOWN_GLYPH.to_string(),
                     char_conf: vec![0.0],
+                    char_margin: vec![0.0],
                 }
             })
         }
@@ -471,9 +515,9 @@ pub fn check_charset(model: &dyn NumberFinder, formats: &[NumberFormat]) -> Resu
 mod tests {
     use super::NumberFormat::{Bb, Chips, Money};
     use super::{
-        check_charset, classify_slot, crop_is_clipped, ctc_decode, parse_amount, preprocess_line,
-        required_charset, to_logits, vocab_from_dict, Amount, LineRead, NumberFinder, NumberFormat,
-        ParseReject, SlotState, StubFinder,
+        check_charset, classify_slot, confidence_ok, crop_is_clipped, ctc_decode, parse_amount,
+        preprocess_line, required_charset, structure_witness, to_logits, vocab_from_dict, Amount,
+        LineRead, NumberFinder, NumberFormat, ParseReject, SlotState, StubFinder, Witness,
     };
     use image::{GrayImage, Luma};
     use std::collections::BTreeSet;
@@ -667,6 +711,7 @@ mod tests {
             read: LineRead {
                 text: "205".to_string(),
                 char_conf: vec![0.9, 0.8, 0.7],
+                char_margin: vec![0.8, 0.6, 0.4],
             },
             charset,
         }
@@ -729,6 +774,7 @@ mod tests {
         let read = finder.recognize(&image::GrayImage::new(1, 1));
         assert_eq!(read.text, "205");
         assert_eq!(read.char_conf.len(), read.text.chars().count());
+        assert_eq!(read.char_margin.len(), read.text.chars().count());
         assert_eq!(finder.charset(), required_charset(&[Chips]));
     }
 
@@ -771,6 +817,7 @@ mod tests {
             let read = ctc_decode(&[vec![9.0, 0.0, 0.0], row], &vocab, 1);
             assert_eq!(read.text, "1\u{FFFD}");
             assert_eq!(read.char_conf.len(), 2);
+            assert_eq!(read.char_margin.len(), 2);
             assert_eq!(classify_slot(&read.text, Chips), SlotState::Unreadable);
         }
     }
@@ -834,5 +881,89 @@ mod tests {
         assert!(!crop_is_clipped(&crop_with_ink(12, 4, 6, 12)));
         // the top and bottom edges do not cut a digit off the amount
         assert!(!crop_is_clipped(&crop_with_ink(12, 0, 6, 20)));
+    }
+
+    #[test]
+    fn ctc_margin_is_the_best_probability_less_the_runner_up() {
+        let logits = to_logits(&[0.7, 0.2, 0.1, 0.05, 0.5, 0.45], 3);
+        let read = ctc_decode(&logits, &['1', '2', '3'], 3);
+        assert_eq!(read.text, "12");
+        assert!((read.char_margin[0] - 0.5).abs() < 1e-6, "{read:?}");
+        assert!((read.char_margin[1] - 0.05).abs() < 1e-6, "{read:?}");
+        // with one class there is no runner-up
+        assert_eq!(ctc_decode(&[vec![2.0]], &['1'], 1).char_margin, [1.0]);
+    }
+
+    #[test]
+    fn ctc_infinite_logits_never_pass_the_gate() {
+        for row in [vec![f32::INFINITY, 0.0], vec![f32::NEG_INFINITY; 2]] {
+            let read = ctc_decode(&[row], &['1', '2'], 2);
+            assert!(!confidence_ok(&read, 0.0, 0.0), "{read:?}");
+        }
+    }
+
+    fn read_with(char_conf: &[f64], char_margin: &[f64]) -> LineRead {
+        LineRead {
+            text: "205".to_string(),
+            char_conf: char_conf.to_vec(),
+            char_margin: char_margin.to_vec(),
+        }
+    }
+
+    #[test]
+    fn confidence_is_the_minimum_not_the_mean() {
+        let margins = [0.9; 3];
+        let read = read_with(&[0.99, 0.99, 0.6], &margins);
+        assert!(!confidence_ok(&read, 0.8, 0.5));
+        // the floors themselves pass
+        assert!(confidence_ok(&read_with(&[0.8; 3], &[0.5; 3]), 0.8, 0.5));
+    }
+
+    #[test]
+    fn confidence_needs_every_margin() {
+        let read = read_with(&[0.99; 3], &[0.9, 0.4, 0.9]);
+        assert!(!confidence_ok(&read, 0.8, 0.5));
+    }
+
+    #[test]
+    fn confidence_rejects_non_finite_values() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let values = [0.9, bad, 0.9];
+            assert!(!confidence_ok(&read_with(&values, &[0.9; 3]), 0.8, 0.5));
+            assert!(!confidence_ok(&read_with(&[0.9; 3], &values), 0.8, 0.5));
+        }
+    }
+
+    #[test]
+    fn confidence_rejects_a_length_mismatch() {
+        let (full, short) = ([0.9; 3], [0.9; 2]);
+        let long = [0.9; 4];
+        for (conf, margin) in [
+            (&short[..], &short[..]),
+            (&short[..], &full[..]),
+            (&full[..], &short[..]),
+            (&long[..], &long[..]),
+        ] {
+            let read = read_with(conf, margin);
+            assert!(!confidence_ok(&read, 0.8, 0.5), "{read:?}");
+        }
+    }
+
+    #[test]
+    fn confidence_rejects_an_empty_read() {
+        let read = LineRead {
+            text: String::new(),
+            char_conf: Vec::new(),
+            char_margin: Vec::new(),
+        };
+        assert!(!confidence_ok(&read, 0.0, 0.0));
+    }
+
+    #[test]
+    fn structure_witness_compares_the_glyph_counts() {
+        assert_eq!(structure_witness(3, Some(3)), Witness::Pass);
+        // a dropped digit
+        assert_eq!(structure_witness(3, Some(2)), Witness::Fail);
+        assert_eq!(structure_witness(3, None), Witness::Unavailable);
     }
 }
