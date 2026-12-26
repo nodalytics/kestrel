@@ -208,12 +208,13 @@ impl NumberFinder for StubFinder {
     }
 }
 
-/// Every glyph a slot written as `fmt` can show, digits aside.
+/// Every glyph [`parse_amount`] accepts for `fmt`, digits aside.
 fn format_glyphs(fmt: NumberFormat) -> &'static str {
     match fmt {
-        NumberFormat::Chips => ",KkMmBb",
-        NumberFormat::Money => ".,$KkMmBb",
-        NumberFormat::Bb => ".Bb",
+        NumberFormat::Chips => ",.KMB",
+        NumberFormat::Money => ".,$KMB",
+        // `B` and `b` spell the unit, not a multiplier
+        NumberFormat::Bb => ".,Bb",
     }
 }
 
@@ -454,19 +455,25 @@ mod tests {
     }
 
     #[test]
-    fn required_charset_covers_each_format() {
-        assert_holds(Chips, "0123456789,KkMmBb");
-        assert_holds(Money, "0123456789.,$KkMmBb");
-        assert_holds(Bb, "0123456789.Bb");
-        // a space is structure, not a glyph
-        assert!(!required_charset(&[Chips, Money, Bb]).contains(&' '));
+    fn required_charset_is_exactly_what_each_format_accepts() {
+        for (fmt, glyphs) in [
+            (Chips, "0123456789,.KMB"),
+            (Money, "0123456789.,$KMB"),
+            (Bb, "0123456789.,Bb"),
+        ] {
+            assert_eq!(
+                required_charset(&[fmt]),
+                glyphs.chars().collect(),
+                "{fmt:?}"
+            );
+        }
     }
 
     #[test]
     fn required_charset_is_the_union_of_the_formats() {
         let both: BTreeSet<char> = &required_charset(&[Chips]) | &required_charset(&[Bb]);
         assert_eq!(required_charset(&[Chips, Bb]), both);
-        assert_holds(Bb, "0123456789");
+        assert_holds(Bb, "0123456789.,Bb");
         assert_eq!(required_charset(&[]), ('0'..='9').collect());
     }
 
