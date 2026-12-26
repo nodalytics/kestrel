@@ -434,23 +434,36 @@ fn components(binary: &GrayImage) -> (Vec<Comp>, f64) {
     (comps, dropped_frac)
 }
 
-/// How many tall glyphs (digits, `$`, letter suffixes; not points) an upright white-on-dark region
-/// holds, counted without classifying them. `None` when the segmentation is not clean: no glyph, one
-/// wide enough to be several touching, or a glyph-sized chunk of ink dropped. `cfg` holds only
-/// classification thresholds, so it does not change the count.
+/// The left-to-right glyph kinds an upright white-on-dark region segments into: `true` = a tall glyph
+/// (digit, `$`, `K`/`M`/`B` suffix), `false` = a baseline separator dot (`.`/`,`). This exposes the
+/// separator POSITIONS, not just a tall count, so the structure witness can catch a dropped or added
+/// decimal/thousands mark (a 10x/100x/1000x error that a bare count misses). `None` when the
+/// segmentation is not clean: no tall glyph, one wide enough to be several touching, or a glyph-sized
+/// chunk of ink dropped. `cfg` holds only classification thresholds, so it does not change the result.
 // only the neural number reader's structure witness calls it (the solo gate in desktop.rs); a build
 // with neither the feature nor tests has no caller.
 #[cfg_attr(not(any(feature = "neural-reader", test)), allow(dead_code))]
-pub(crate) fn segmented_glyph_count(region: &GrayImage, _cfg: &DigitConfig) -> Option<usize> {
+pub(crate) fn segmented_glyph_kinds(region: &GrayImage, _cfg: &DigitConfig) -> Option<Vec<bool>> {
     if region.width() == 0 || region.height() == 0 {
         return None;
     }
     let (comps, dropped_frac) = segment(region);
-    let mut tall = comps.iter().filter(|c| c.is_tall).peekable();
-    if dropped_frac >= DROPPED_FG_FLOOR || tall.peek().is_none() {
+    if dropped_frac >= DROPPED_FG_FLOOR {
         return None;
     }
-    tall.try_fold(0, |count, c| (!c.is_wide).then_some(count + 1))
+    // `comps` is already x-sorted, and holds only tall glyphs and baseline dots (noise is dropped)
+    let mut kinds = Vec::new();
+    for c in &comps {
+        if c.is_tall {
+            if c.is_wide {
+                return None; // a glyph wide enough to be several touching: not a clean count
+            }
+            kinds.push(true);
+        } else {
+            kinds.push(false); // a baseline separator dot
+        }
+    }
+    kinds.iter().any(|&tall| tall).then_some(kinds)
 }
 
 /// best char + its score + the runner-up char's best score (best Dice per char).
@@ -587,14 +600,28 @@ mod tests {
         r
     }
 
+    fn kinds(region: &GrayImage) -> Option<Vec<bool>> {
+        segmented_glyph_kinds(region, &DigitConfig::default())
+    }
+
     fn glyph_count(region: &GrayImage) -> Option<usize> {
-        segmented_glyph_count(region, &DigitConfig::default())
+        kinds(region).map(|k| k.iter().filter(|&&tall| tall).count())
     }
 
     #[test]
     fn glyph_count_is_the_tall_glyphs_not_the_dot() {
         let r = region_with(&[(6, 4, 6, 22), (40, 4, 6, 22), (26, 22, 3, 3)]);
         assert_eq!(glyph_count(&r), Some(2));
+    }
+
+    #[test]
+    fn glyph_kinds_place_the_separator_dot_among_the_glyphs() {
+        // two tall bars with a baseline dot between them → tall, separator, tall (in x order)
+        let r = region_with(&[(6, 4, 6, 22), (40, 4, 6, 22), (26, 22, 3, 3)]);
+        assert_eq!(kinds(&r), Some(vec![true, false, true]));
+        // no dot → just the two talls
+        let r = region_with(&[(6, 4, 6, 22), (40, 4, 6, 22)]);
+        assert_eq!(kinds(&r), Some(vec![true, true]));
     }
 
     #[test]

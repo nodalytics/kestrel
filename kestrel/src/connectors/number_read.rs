@@ -315,11 +315,14 @@ pub enum Witness {
     Unavailable,
 }
 
-/// Compares the tall glyphs the model read with those segmented in the crop, as counted by
-/// `digit_vision::segmented_glyph_count`: a difference means one was dropped or made up.
-pub fn structure_witness(predicted_digits: usize, segmented: Option<usize>) -> Witness {
+/// Compares the glyph-kind sequence the model read with the one segmented in the crop
+/// (`digit_vision::segmented_glyph_kinds`): `true` = a tall glyph, `false` = a separator dot. The
+/// sequences must match in LENGTH and in separator POSITION — a dropped or added decimal/thousands
+/// mark (a 10x/100x/1000x error) is a position difference a bare count would miss. An unclean
+/// segmentation (`None`) is `Unavailable`, which the caller must NOT treat as a pass.
+pub fn structure_witness(predicted: &[bool], segmented: Option<&[bool]>) -> Witness {
     match segmented {
-        Some(n) if n == predicted_digits => Witness::Pass,
+        Some(seg) if seg == predicted => Witness::Pass,
         Some(_) => Witness::Fail,
         None => Witness::Unavailable,
     }
@@ -1021,11 +1024,20 @@ mod tests {
     }
 
     #[test]
-    fn structure_witness_compares_the_glyph_counts() {
-        assert_eq!(structure_witness(3, Some(3)), Witness::Pass);
-        // a dropped digit
-        assert_eq!(structure_witness(3, Some(2)), Witness::Fail);
-        assert_eq!(structure_witness(3, None), Witness::Unavailable);
+    fn structure_witness_compares_the_glyph_sequences() {
+        let digits3 = [true, true, true];
+        assert_eq!(structure_witness(&digits3, Some(&digits3)), Witness::Pass);
+        // a dropped glyph
+        assert_eq!(
+            structure_witness(&digits3, Some(&[true, true])),
+            Witness::Fail
+        );
+        assert_eq!(structure_witness(&digits3, None), Witness::Unavailable);
+        // separator POSITION matters: "1250" (all tall) vs a crop that shows "12.50" (a dot inside)
+        let no_sep = [true, true, true, true];
+        let with_sep = [true, true, false, true, true];
+        assert_eq!(structure_witness(&no_sep, Some(&with_sep)), Witness::Fail);
+        assert_eq!(structure_witness(&with_sep, Some(&with_sep)), Witness::Pass);
     }
 
     #[test]

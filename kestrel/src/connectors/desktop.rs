@@ -127,7 +127,7 @@ use super::card_detect::{CardDetector, Device};
 use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
 #[cfg(any(feature = "neural-reader", test))]
-use super::digit_vision::segmented_glyph_count;
+use super::digit_vision::segmented_glyph_kinds;
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep, NumberReading};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
@@ -737,13 +737,13 @@ enum Trust {
     Solo,
 }
 
-/// Per number slot, its declared amount `format` and whether a positively-empty slot reads as 0.
-/// Only consulted on the neural path; the template reader is format-agnostic.
+/// Per number slot, its declared amount `format`. Only consulted on the neural path; the template
+/// reader is format-agnostic. (`empty_is_zero` is deliberately NOT carried here: until Phase-2 threads
+/// blind status and calibrates the ink floor, the neural path fails closed and never fabricates a 0.)
 #[cfg(any(feature = "neural-reader", test))]
 #[derive(Clone, Copy, Debug)]
 struct SlotNum {
     format: number_read::NumberFormat,
-    empty_is_zero: bool,
 }
 
 #[cfg(any(feature = "neural-reader", test))]
@@ -751,7 +751,6 @@ impl Default for SlotNum {
     fn default() -> Self {
         SlotNum {
             format: number_read::NumberFormat::Chips,
-            empty_is_zero: false,
         }
     }
 }
@@ -807,12 +806,13 @@ fn neural_amount_json(amount: number_read::Amount, text: &str) -> Value {
     })
 }
 
-/// Tall glyphs in a predicted string, counted the way [`segmented_glyph_count`] counts them: digits,
-/// `$`, `K`/`M`/`B` — NOT `.` or `,`. Fed to [`structure_witness`](number_read::structure_witness)
-/// so a dropped or invented glyph shows up as a count mismatch.
+/// The glyph-kind sequence of a predicted string, matching [`segmented_glyph_kinds`]: `true` = a tall
+/// glyph (digit, `$`, `K`/`M`/`B`), `false` = a separator (`.`/`,`). Fed to
+/// [`structure_witness`](number_read::structure_witness) so a dropped or added glyph OR a
+/// moved/missing separator shows up as a mismatch (a bare tall-count would miss a lost decimal point).
 #[cfg(any(feature = "neural-reader", test))]
-fn predicted_tall_glyphs(text: &str) -> usize {
-    text.chars().filter(|&c| c != '.' && c != ',').count()
+fn predicted_glyph_kinds(text: &str) -> Vec<bool> {
+    text.chars().map(|c| c != '.' && c != ',').collect()
 }
 
 /// Combine a neural read with the template read for one slot, per the trust level.
@@ -897,16 +897,22 @@ fn solo_number_json(
             if !number_read::confidence_ok(read, NEURAL_NUM_CONF_FLOOR, NEURAL_NUM_MARGIN_FLOOR) {
                 return null_number_json(&read.text);
             }
-            // L3: an independent glyph count must AGREE; Unavailable is "no corroboration", not a pass
-            let predicted = predicted_tall_glyphs(&read.text);
-            let seg = segmented_glyph_count(crop, &DigitConfig::default());
-            if number_read::structure_witness(predicted, seg) != number_read::Witness::Pass {
+            // L3: an independent glyph-kind sequence (incl. separator positions) must AGREE;
+            // Unavailable is "no corroboration", not a pass.
+            let predicted = predicted_glyph_kinds(&read.text);
+            let seg = segmented_glyph_kinds(crop, &DigitConfig::default());
+            if number_read::structure_witness(&predicted, seg.as_deref())
+                != number_read::Witness::Pass
+            {
                 return null_number_json(&read.text);
             }
             neural_amount_json(amount, &read.text)
         }
-        // a positively-empty zeroing slot is a legitimate 0; everything else is a safe null
-        other => match number_read::resolve_slot_value(&other, cfg.empty_is_zero, false) {
+        // FAIL CLOSED: an empty/unreadable/obscured/status slot resolves to null. `empty_is_zero` is
+        // forced off on the neural path — a positively-empty slot does NOT become 0 until Phase-2
+        // threads blind status (gap 1) and calibrates the ink floor (a dim real amount must not read
+        // as blank). So this never fabricates a 0 over a posted blind or a dim stack.
+        other => match number_read::resolve_slot_value(&other, false, false) {
             (Some(v), reliable) => {
                 json!({ "value": v, "text": read.text, "reliable": reliable, "precision": 0.0 })
             }
@@ -915,8 +921,9 @@ fn solo_number_json(
     }
 }
 
-/// Per number slot, its declared `format` (`chips`|`money`|`bb`, default `chips`) and `empty_is_zero`.
-/// A slot given as a bare `[x,y,w,h]` takes the defaults; the object form may add `format`/`empty_is_zero`.
+/// Per number slot, its declared `format` (`chips`|`money`|`bb`, default `chips`). A slot given as a
+/// bare `[x,y,w,h]` takes the default; the object form may add `format`. (`empty_is_zero` is accepted
+/// in the spec but NOT consumed yet — see [`SlotNum`]: the neural path fails closed until Phase-2.)
 #[cfg(feature = "neural-reader")]
 fn parse_number_slot_cfg(
     nums: &serde_json::Map<String, Value>,
@@ -939,9 +946,6 @@ fn parse_number_slot_cfg(
                     ))
                 }
             };
-            if let Some(b) = o.get("empty_is_zero").and_then(Value::as_bool) {
-                cfg.empty_is_zero = b;
-            }
         }
         out.insert(sname.clone(), cfg);
     }
@@ -2080,6 +2084,26 @@ impl StateReader {
                 std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
             });
             let neural_requested = numbers_engine_requested(&nums_env, name)?;
+            // ACT GUARD (feature-on reachable; feature-off already refused above): at `solo`/`agree`
+            // the neural reader sets the money value a consumer could size a bet from, and a `control`
+            // section lets this connector COMMIT that bet — with no act-level re-read/confirm yet
+            // (Phase-2). Refuse the pairing up front, before any folder is opened. `shadow` emits the
+            // TEMPLATE value (neural logged only), so it is always safe to pair with control.
+            #[cfg(feature = "neural-reader")]
+            if neural_requested {
+                let trust = nums_env
+                    .get("trust")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shadow");
+                if matches!(trust, "solo" | "agree") && tr.get("control").is_some() {
+                    return Err(format!(
+                        "{name}: numbers.trust {trust:?} lets the neural reader set a money value, \
+                         but this connector has a `control` section and could act on it — a neural \
+                         number must not drive an action until there is an act-level confirm; use \
+                         trust: shadow, or remove the control section"
+                    ));
+                }
+            }
             // a bad conservation tolerance is a config error, caught at load (the cross-check is Phase-2).
             parse_conservation_tol(&nums_env, name)?;
             // the conservation anchor, when given, is a slot name (consumed in Phase 2).
@@ -5894,7 +5918,7 @@ mod numbers_trust_tests {
     }
 
     /// A frame with one over-wide bright block: `segment` sees a tall-but-WIDE glyph, so
-    /// `segmented_glyph_count` returns `None` — an Unavailable structure witness.
+    /// `segmented_glyph_kinds` returns `None` — an Unavailable structure witness.
     fn wide_block() -> RgbImage {
         let mut f = RgbImage::from_pixel(80, 30, Rgb([30, 30, 30]));
         for x in 10..60 {
@@ -5905,14 +5929,45 @@ mod numbers_trust_tests {
         f
     }
 
+    /// A frame laid out to match `pattern`, left to right: each `.`/`,` is a short baseline dot,
+    /// every other char a tall bar. So `segmented_glyph_kinds` reproduces the pattern's tall/separator
+    /// sequence — lets a test corroborate separator POSITION, not just the tall count.
+    fn layout_crop(pattern: &str) -> RgbImage {
+        let n = pattern.chars().count() as u32;
+        let mut f = RgbImage::from_pixel(20 * n + 20, 30, Rgb([30, 30, 30]));
+        for (i, ch) in pattern.chars().enumerate() {
+            let x0 = 14 + 20 * i as u32;
+            let (w, ys) = if ch == '.' || ch == ',' {
+                (4, 20..24) // short dot, sitting on the baseline
+            } else {
+                (5, 5..25) // tall glyph
+            };
+            for x in x0..x0 + w {
+                for y in ys.clone() {
+                    f.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        f
+    }
+
     fn gray_of(f: &RgbImage) -> GrayImage {
         DynamicImage::ImageRgb8(f.clone()).to_luma8()
+    }
+
+    /// Read `frame`'s `numbers.n` with a reader sized to it.
+    fn read_on(engine: NumbersEngine, template: Option<DigitReader>, frame: &RgbImage) -> Value {
+        read_n(
+            &reader(engine, template, frame.width(), frame.height()),
+            frame,
+        )
     }
 
     /// A template `DigitReader` that reads every tall bar of `f` as a `1` (so `bars(n)` → "11..1").
     fn ones_reader(f: &RgbImage) -> DigitReader {
         let gray = gray_of(f);
-        let n = segmented_glyph_count(&gray, &DigitConfig::default()).unwrap_or(0);
+        let n = segmented_glyph_kinds(&gray, &DigitConfig::default())
+            .map_or(0, |k| k.iter().filter(|&&tall| tall).count());
         let mut tmpl = Vec::new();
         harvest_number(&gray, &"1".repeat(n), &mut tmpl);
         DigitReader::from_templates(tmpl, DigitConfig::default())
@@ -5961,11 +6016,8 @@ mod numbers_trust_tests {
         }
     }
 
-    fn slot(format: NumberFormat, empty_is_zero: bool) -> SlotNum {
-        SlotNum {
-            format,
-            empty_is_zero,
-        }
+    fn slot(format: NumberFormat) -> SlotNum {
+        SlotNum { format }
     }
 
     fn neural(trust: Trust, model: StubFinder, slot: SlotNum) -> NumbersEngine {
@@ -6011,7 +6063,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Shadow,
             stub("999", 0.9, 0.9),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let shadow = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
         assert_eq!(shadow, template);
@@ -6028,7 +6080,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Agree,
             stub("111", 0.9, 0.9),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
         assert_eq!(got["value"], json!(111.0));
@@ -6038,7 +6090,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Agree,
             stub("205", 0.9, 0.9),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
         assert_eq!(got["value"], Value::Null);
@@ -6047,7 +6099,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Agree,
             stub("111", 0.9, 0.9),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let got = read_n(&reader(engine, None, 80, 30), &f);
         assert_eq!(got["value"], Value::Null);
@@ -6061,7 +6113,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Solo,
             stub("205", 0.9, 0.5),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         // template silent: the solo value rests on L0-L3 alone
         let got = read_n(&reader(engine, None, 80, 30), &f);
@@ -6078,7 +6130,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Solo,
             stub("205", 0.9, 0.5),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
         assert_eq!(got["value"], Value::Null);
@@ -6093,33 +6145,25 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Solo,
             stub("111", 0.1, 0.5),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
         assert_eq!(got["value"], Value::Null, "{got}");
         assert_ne!(got["value"], json!(111.0));
     }
 
-    // ---- carry #1: positive-empty → 0, but an inked blank read → null -------
+    // ---- fix #4+5 (carry #1): an empty slot NEVER fabricates a 0 on the neural path --
 
     #[test]
-    fn solo_zeroes_a_positively_empty_slot_but_not_an_inked_blank_read() {
-        // positively blank crop + empty read + empty_is_zero → a legitimate 0
-        let engine = neural(
-            Trust::Solo,
-            stub("", 0.9, 0.9),
-            slot(NumberFormat::Chips, true),
-        );
+    fn solo_never_fabricates_a_zero_for_an_empty_slot() {
+        // FAIL CLOSED: `empty_is_zero` is NOT honored on the neural path (Phase-2 must first thread
+        // blind status and calibrate the ink floor) — a positively-blank read resolves to null, not 0.
+        let engine = neural(Trust::Solo, stub("", 0.9, 0.9), slot(NumberFormat::Chips));
         let got = read_n(&reader(engine, None, 80, 30), &blank());
-        assert_eq!(got["value"], json!(0.0));
-        assert_eq!(got["reliable"], json!(true));
+        assert_eq!(got["value"], Value::Null, "{got}");
 
-        // an empty read on an INKED crop is a failed read → null, NEVER a fabricated 0
-        let engine = neural(
-            Trust::Solo,
-            stub("", 0.9, 0.9),
-            slot(NumberFormat::Chips, true),
-        );
+        // an empty read on an INKED crop is also null (a failed read, Unreadable) — never a 0
+        let engine = neural(Trust::Solo, stub("", 0.9, 0.9), slot(NumberFormat::Chips));
         let got = read_n(&reader(engine, None, 80, 30), &bars(3));
         assert_eq!(got["value"], Value::Null, "{got}");
     }
@@ -6128,17 +6172,48 @@ mod numbers_trust_tests {
 
     #[test]
     fn solo_carries_precision_for_an_abbreviated_amount() {
-        let f = bars(3); // "1.2M" has three tall glyphs (1, 2, M); the dot is not counted
+        // "1.2M" segments to tall, separator, tall, tall — the layout matches the predicted kinds
+        let f = layout_crop("1.2M");
         let engine = neural(
             Trust::Solo,
             stub("1.2M", 0.9, 0.5),
-            slot(NumberFormat::Money, false),
+            slot(NumberFormat::Money),
         );
-        let got = read_n(&reader(engine, None, 80, 30), &f);
+        let got = read_on(engine, None, &f);
         assert_eq!(got["value"], json!(1_200_000.0));
         assert_eq!(got["reliable"], json!(true));
         // the imprecision is visible, so a consumer cannot size a raise off it
         assert_eq!(got["precision"], json!(50_000.0));
+    }
+
+    // ---- fix #1: a dropped/added decimal separator must not pass the gate ----
+
+    #[test]
+    fn solo_rejects_a_dropped_decimal_separator() {
+        // screen shows "12.50"; the neural read lost the point → "1250", a 100x error. The tall-glyph
+        // count matches (4 vs 4), so only a SEPARATOR-aware witness catches it.
+        let f = layout_crop("12.50");
+        let engine = neural(
+            Trust::Solo,
+            stub("1250", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    #[test]
+    fn solo_accepts_a_matching_decimal_separator() {
+        // the same crop, read correctly as "12.50" → the separator position agrees → emit
+        let f = layout_crop("12.50");
+        let engine = neural(
+            Trust::Solo,
+            stub("12.50", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], json!(12.50), "{got}");
+        assert_eq!(got["reliable"], json!(true));
     }
 
     // ---- carry #5: an Unavailable structure witness is not a pass -----------
@@ -6149,7 +6224,7 @@ mod numbers_trust_tests {
         let engine = neural(
             Trust::Solo,
             stub("205", 0.9, 0.5),
-            slot(NumberFormat::Chips, false),
+            slot(NumberFormat::Chips),
         );
         let got = read_n(&reader(engine, None, 80, 30), &wide_block());
         assert_eq!(got["value"], Value::Null, "{got}");
@@ -6199,6 +6274,37 @@ mod numbers_trust_tests {
             .err()
             .unwrap_or_default();
         assert!(why.contains("table_chips"), "{why}");
+    }
+
+    /// fix #3 (act guard): a neural reader at solo/agree trust sets the money value a consumer could
+    /// size a bet from; a connector that can ACT on it (a `control` section) must not pair with that
+    /// until there is an act-level confirm (Phase-2). Refused at LOAD, naming the conflict. shadow
+    /// emits the TEMPLATE value, so it may always pair with a control section.
+    #[cfg(feature = "neural-reader")]
+    #[test]
+    fn a_neural_reader_that_can_act_is_refused_at_load() {
+        let control = json!({"targets": {"fold": [0, 0, 1, 1]}});
+        let why = |trust: &str, with_control: bool| {
+            let mut m = json!({"numbers": {"engine": "neural", "trust": trust}});
+            if with_control {
+                m["control"] = control.clone();
+            }
+            StateReader::from_transport(m.as_object().unwrap(), "t")
+                .err()
+                .unwrap_or_default()
+        };
+        // solo/agree + a control section → refused up front, naming the act conflict
+        for trust in ["solo", "agree"] {
+            assert!(
+                why(trust, true).contains("must not drive an action"),
+                "{trust} + control should be refused, got {:?}",
+                why(trust, true)
+            );
+        }
+        // the SAME trust with no control section passes the guard (next error is the missing dir)
+        assert!(!why("solo", false).contains("must not drive an action"));
+        // shadow emits the template value, so it may pair with a control section
+        assert!(!why("shadow", true).contains("must not drive an action"));
     }
 
     /// Feature-off: a `neural` numbers spec refuses to load at EVERY trust level (no silent degrade
