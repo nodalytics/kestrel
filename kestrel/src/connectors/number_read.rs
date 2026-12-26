@@ -4,6 +4,8 @@
 // Nothing calls this outside tests until the reader is wired into the desktop connector.
 #![cfg_attr(not(test), allow(dead_code))]
 
+use std::collections::BTreeSet;
+
 /// What a number slot shows. The connector spec declares it; it is never guessed from the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumberFormat {
@@ -172,10 +174,83 @@ pub fn classify_slot(text: &str, fmt: NumberFormat) -> SlotState {
     }
 }
 
+/// What a recognizer read from a crop.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineRead {
+    pub text: String,
+    /// One confidence for each `char` of `text`.
+    pub char_conf: Vec<f64>,
+}
+
+/// A model that reads the line of text in a crop.
+pub trait NumberFinder {
+    fn recognize(&self, crop: &image::GrayImage) -> LineRead;
+
+    /// Every glyph the model can emit.
+    fn charset(&self) -> BTreeSet<char>;
+}
+
+/// A recognizer that replays a scripted read, whatever the crop.
+#[cfg(any(feature = "neural-reader", test))]
+pub struct StubFinder {
+    pub read: LineRead,
+    pub charset: BTreeSet<char>,
+}
+
+#[cfg(any(feature = "neural-reader", test))]
+impl NumberFinder for StubFinder {
+    fn recognize(&self, _crop: &image::GrayImage) -> LineRead {
+        self.read.clone()
+    }
+
+    fn charset(&self) -> BTreeSet<char> {
+        self.charset.clone()
+    }
+}
+
+/// Every glyph a slot written as `fmt` can show, digits aside.
+fn format_glyphs(fmt: NumberFormat) -> &'static str {
+    match fmt {
+        NumberFormat::Chips => ",KkMmBb",
+        NumberFormat::Money => ".,$KkMmBb",
+        NumberFormat::Bb => ".Bb",
+    }
+}
+
+/// The glyphs a model must be able to emit to read slots written as `formats`.
+pub fn required_charset(formats: &[NumberFormat]) -> BTreeSet<char> {
+    formats
+        .iter()
+        .flat_map(|&fmt| format_glyphs(fmt).chars())
+        .chain('0'..='9')
+        .collect()
+}
+
+/// Rejects a model that lacks a glyph of `formats`: it would read that glyph as some other one.
+pub fn check_charset(model: &dyn NumberFinder, formats: &[NumberFormat]) -> Result<(), String> {
+    let charset = model.charset();
+    let missing: Vec<String> = required_charset(formats)
+        .difference(&charset)
+        .map(|glyph| format!("{glyph:?}"))
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "number model cannot emit required glyphs: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::NumberFormat::{Bb, Chips, Money};
-    use super::{classify_slot, parse_amount, Amount, NumberFormat, ParseReject, SlotState};
+    use super::{
+        check_charset, classify_slot, parse_amount, required_charset, Amount, LineRead,
+        NumberFinder, NumberFormat, ParseReject, SlotState, StubFinder,
+    };
+    use std::collections::BTreeSet;
 
     fn exact(value: f64) -> Result<Amount, ParseReject> {
         Ok(Amount {
@@ -359,5 +434,69 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    fn stub(charset: BTreeSet<char>) -> StubFinder {
+        StubFinder {
+            read: LineRead {
+                text: "205".to_string(),
+                char_conf: vec![0.9, 0.8, 0.7],
+            },
+            charset,
+        }
+    }
+
+    fn assert_holds(fmt: NumberFormat, glyphs: &str) {
+        let required = required_charset(&[fmt]);
+        for glyph in glyphs.chars() {
+            assert!(required.contains(&glyph), "{fmt:?} lacks {glyph:?}");
+        }
+    }
+
+    #[test]
+    fn required_charset_covers_each_format() {
+        assert_holds(Chips, "0123456789,KkMmBb");
+        assert_holds(Money, "0123456789.,$KkMmBb");
+        assert_holds(Bb, "0123456789.Bb");
+        // a space is structure, not a glyph
+        assert!(!required_charset(&[Chips, Money, Bb]).contains(&' '));
+    }
+
+    #[test]
+    fn required_charset_is_the_union_of_the_formats() {
+        let both: BTreeSet<char> = &required_charset(&[Chips]) | &required_charset(&[Bb]);
+        assert_eq!(required_charset(&[Chips, Bb]), both);
+        assert_holds(Bb, "0123456789");
+        assert_eq!(required_charset(&[]), ('0'..='9').collect());
+    }
+
+    #[test]
+    fn check_charset_names_every_missing_glyph() {
+        let mut charset = required_charset(&[Chips]);
+        charset.remove(&'7');
+        let error = check_charset(&stub(charset.clone()), &[Chips]).unwrap_err();
+        assert!(error.contains("'7'"), "{error}");
+
+        charset.remove(&',');
+        let error = check_charset(&stub(charset), &[Chips]).unwrap_err();
+        assert!(error.contains("',', '7'"), "{error}");
+    }
+
+    #[test]
+    fn check_charset_accepts_a_complete_model() {
+        let formats = [Chips, Money, Bb];
+        let mut charset = required_charset(&formats);
+        assert_eq!(check_charset(&stub(charset.clone()), &formats), Ok(()));
+        charset.insert('€');
+        assert_eq!(check_charset(&stub(charset), &formats), Ok(()));
+    }
+
+    #[test]
+    fn stub_finder_replays_its_script() {
+        let finder = stub(required_charset(&[Chips]));
+        let read = finder.recognize(&image::GrayImage::new(1, 1));
+        assert_eq!(read.text, "205");
+        assert_eq!(read.char_conf.len(), read.text.chars().count());
+        assert_eq!(finder.charset(), required_charset(&[Chips]));
     }
 }
