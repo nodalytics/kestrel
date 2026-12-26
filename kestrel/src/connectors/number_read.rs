@@ -144,10 +144,38 @@ fn strip_bb_unit(text: &str) -> &str {
     }
 }
 
+/// What a number slot is showing. `Empty` and `Unreadable` stay distinct: a misread is never
+/// taken for an empty slot, which would later count as zero.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlotState {
+    Amount(Amount),
+    Empty,
+    AllIn,
+    SittingOut,
+    /// The crop cuts the text off; the caller detects this, not [`classify_slot`].
+    // nothing builds it until that caller exists
+    #[cfg_attr(test, allow(dead_code))]
+    Obscured,
+    /// Something is there, but it is neither a known label nor an amount.
+    Unreadable,
+}
+
+/// Classifies the text read from a slot whose amounts are written as `fmt`.
+pub fn classify_slot(text: &str, fmt: NumberFormat) -> SlotState {
+    // the known labels match whatever their case, spacing or hyphenation
+    let label = text.replace([' ', '-'], "").to_ascii_lowercase();
+    match label.as_str() {
+        "allin" => SlotState::AllIn,
+        "sittingout" => SlotState::SittingOut,
+        _ if text.trim().is_empty() => SlotState::Empty,
+        _ => parse_amount(text, fmt).map_or(SlotState::Unreadable, SlotState::Amount),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::NumberFormat::{Bb, Chips, Money};
-    use super::{parse_amount, Amount, NumberFormat, ParseReject};
+    use super::{classify_slot, parse_amount, Amount, NumberFormat, ParseReject, SlotState};
 
     fn exact(value: f64) -> Result<Amount, ParseReject> {
         Ok(Amount {
@@ -291,5 +319,45 @@ mod tests {
             &["2O5", "2 05", " 205", "-5", "١٢"],
         );
         assert_rejects(Money, ParseReject::UnknownChar, &["1.2m", "1K2", "1.2MK"]);
+    }
+
+    #[test]
+    fn classify_known_literals_ignoring_case_and_spacing() {
+        for text in ["All-In", "ALL IN", "allin"] {
+            assert_eq!(classify_slot(text, Chips), SlotState::AllIn, "{text:?}");
+        }
+        for text in ["Sitting Out", "SittingOut", "sitting out"] {
+            assert_eq!(
+                classify_slot(text, Chips),
+                SlotState::SittingOut,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_empty_and_amount() {
+        for text in ["", "   "] {
+            assert_eq!(classify_slot(text, Chips), SlotState::Empty, "{text:?}");
+        }
+        assert_eq!(
+            classify_slot("205", Chips),
+            SlotState::Amount(Amount {
+                value: 205.0,
+                precision: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn classify_a_garbled_read_as_unreadable_never_empty() {
+        // a misread taken for empty would later become a confidently wrong zero
+        for text in ["2O5", "-", "All"] {
+            assert_eq!(
+                classify_slot(text, Chips),
+                SlotState::Unreadable,
+                "{text:?}"
+            );
+        }
     }
 }
