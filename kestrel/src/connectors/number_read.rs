@@ -7,11 +7,11 @@
 /// What a number slot shows. The connector spec declares it; it is never guessed from the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumberFormat {
-    /// Whole chips, with optional thousands commas.
+    /// Chips: whole, with optional thousands commas, or abbreviated with `K`, `M` or `B` (`1.25M`).
     Chips,
-    /// An optional leading `$`, thousands commas, cents, and a `K`, `M` or `B` suffix.
+    /// An optional leading `$`, thousands commas, cents, or abbreviated with `K`, `M` or `B`.
     Money,
-    /// Big blinds: commas and a decimal point.
+    /// Big blinds: commas, a decimal point, and an optional `BB` unit.
     Bb,
 }
 
@@ -32,16 +32,25 @@ pub enum ParseReject {
     TwoPoints,
     BadCommaGroup,
     SuffixNotAllowed,
-    /// The format has no point, or this many decimals is more likely a misread comma.
+    /// No point allowed here, or this many decimals is more likely a misread comma.
     PointNotAllowed,
     CurrencyNotAllowed,
+    /// More digits than any amount has, or than an `f64` holds exactly.
+    TooLong,
 }
 
-/// The most decimals an unabbreviated amount shows: `1.250` is far more likely `1,250` misread.
+/// The most decimals an amount shows: `1.250` is far more likely `1,250` misread.
 const MAX_DECIMALS: usize = 2;
+
+/// The most digits an amount may have; every integer this long is exact in an `f64`.
+const MAX_DIGITS: usize = 15;
 
 /// Parses `text` exactly as the slot's format allows, or rejects it.
 pub fn parse_amount(text: &str, fmt: NumberFormat) -> Result<Amount, ParseReject> {
+    let text = match fmt {
+        NumberFormat::Bb => strip_bb_unit(text),
+        _ => text,
+    };
     let body = match text.strip_prefix('$') {
         Some(_) if fmt != NumberFormat::Money => return Err(ParseReject::CurrencyNotAllowed),
         Some(rest) => rest,
@@ -49,7 +58,7 @@ pub fn parse_amount(text: &str, fmt: NumberFormat) -> Result<Amount, ParseReject
     };
     let (body, multiplier) = match body.char_indices().next_back() {
         Some((end, suffix @ ('K' | 'M' | 'B'))) => {
-            if fmt != NumberFormat::Money {
+            if fmt == NumberFormat::Bb {
                 return Err(ParseReject::SuffixNotAllowed);
             }
             let multiplier = match suffix {
@@ -70,7 +79,9 @@ pub fn parse_amount(text: &str, fmt: NumberFormat) -> Result<Amount, ParseReject
 
     let (whole, decimals) = match body.split_once('.') {
         None => (body, ""),
-        Some(_) if fmt == NumberFormat::Chips => return Err(ParseReject::PointNotAllowed),
+        Some(_) if fmt == NumberFormat::Chips && multiplier.is_none() => {
+            return Err(ParseReject::PointNotAllowed)
+        }
         Some((_, decimals)) if decimals.contains('.') => return Err(ParseReject::TwoPoints),
         Some((whole, decimals)) if whole.is_empty() || decimals.is_empty() => {
             return Err(ParseReject::NoDigits)
@@ -80,10 +91,14 @@ pub fn parse_amount(text: &str, fmt: NumberFormat) -> Result<Amount, ParseReject
     if decimals.contains(',') {
         return Err(ParseReject::BadCommaGroup);
     }
-    if multiplier.is_none() && decimals.len() > MAX_DECIMALS {
+    if decimals.len() > MAX_DECIMALS {
         return Err(ParseReject::PointNotAllowed);
     }
 
+    // an abbreviated amount is never grouped: `1,25M` is `1.25M` misread
+    if multiplier.is_some() && whole.contains(',') {
+        return Err(ParseReject::BadCommaGroup);
+    }
     let mut groups = whole.split(',');
     let first = groups.next().unwrap_or_default();
     if whole.contains(',')
@@ -103,6 +118,9 @@ pub fn parse_amount(text: &str, fmt: NumberFormat) -> Result<Amount, ParseReject
         .chain(decimals.chars())
         .filter(char::is_ascii_digit)
         .collect();
+    if digits.len() > MAX_DIGITS {
+        return Err(ParseReject::TooLong);
+    }
     let digits: f64 = digits.parse().map_err(|_| ParseReject::NoDigits)?;
     let scale = 10f64.powf(decimals.len() as f64);
     let unit = multiplier.unwrap_or(1.0);
@@ -110,6 +128,20 @@ pub fn parse_amount(text: &str, fmt: NumberFormat) -> Result<Amount, ParseReject
         value: digits * unit / scale,
         precision: multiplier.map_or(0.0, |unit| unit / scale / 2.0),
     })
+}
+
+/// `text` without one trailing `BB` unit, in either case, and the space before it.
+fn strip_bb_unit(text: &str) -> &str {
+    let Some(end) = text.len().checked_sub(2) else {
+        return text;
+    };
+    match text.get(end..) {
+        Some(unit) if unit.eq_ignore_ascii_case("bb") => {
+            let rest = &text[..end];
+            rest.strip_suffix(' ').unwrap_or(rest)
+        }
+        _ => text,
+    }
 }
 
 #[cfg(test)]
@@ -181,7 +213,6 @@ mod tests {
             ("1.15M", 1_150_000.0, 5_000.0),
             ("$12K", 12_000.0, 500.0),
             ("2B", 2_000_000_000.0, 500_000_000.0),
-            ("1.250M", 1_250_000.0, 500.0),
         ] {
             assert_eq!(
                 parse_amount(text, Money),
@@ -189,8 +220,58 @@ mod tests {
                 "{text:?}"
             );
         }
-        assert_rejects(Chips, ParseReject::SuffixNotAllowed, &["1.2M", "5K"]);
-        assert_rejects(Bb, ParseReject::SuffixNotAllowed, &["5K", "37.5BB"]);
+        assert_rejects(Bb, ParseReject::SuffixNotAllowed, &["5K", "37.5BBB"]);
+    }
+
+    #[test]
+    fn parse_rejects_a_comma_with_a_suffix() {
+        // one point read as a comma would turn 1.25M into 1250M
+        for fmt in [Money, Chips] {
+            assert_rejects(fmt, ParseReject::BadCommaGroup, &["1,250M", "12,500K"]);
+            assert_rejects(fmt, ParseReject::PointNotAllowed, &["1.250M"]);
+        }
+    }
+
+    #[test]
+    fn parse_abbreviated_chip_counts() {
+        for (text, value, precision) in [
+            ("1.25M", 1_250_000.0, 5_000.0),
+            ("1.2M", 1_200_000.0, 50_000.0),
+            ("5K", 5_000.0, 500.0),
+        ] {
+            assert_eq!(
+                parse_amount(text, Chips),
+                Ok(Amount { value, precision }),
+                "{text:?}"
+            );
+        }
+        assert_rejects(Chips, ParseReject::PointNotAllowed, &["1.50"]);
+        assert_rejects(Chips, ParseReject::CurrencyNotAllowed, &["$1.25M"]);
+    }
+
+    #[test]
+    fn parse_bb_unit() {
+        for text in ["37.5", "37.5 BB", "37.5BB", "37.5 bb", "37.5bb", "37.5 Bb"] {
+            assert_eq!(parse_amount(text, Bb), exact(37.5), "{text:?}");
+        }
+        assert_rejects(Bb, ParseReject::UnknownChar, &["37.5  BB"]);
+        assert_rejects(Money, ParseReject::UnknownChar, &["37.5 BB", "37.5BB"]);
+        assert_rejects(Chips, ParseReject::UnknownChar, &["37 BB", "37BB"]);
+    }
+
+    #[test]
+    fn parse_rejects_an_over_long_digit_run() {
+        assert_eq!(
+            parse_amount("999999999999999", Chips),
+            exact(999_999_999_999_999.0)
+        );
+        let endless = "9".repeat(400);
+        assert_rejects(
+            Chips,
+            ParseReject::TooLong,
+            &["1000000000000000", "1,000,000,000,000,000", &endless],
+        );
+        assert_rejects(Money, ParseReject::TooLong, &["10000000000000.00"]);
     }
 
     #[test]
