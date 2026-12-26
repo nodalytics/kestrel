@@ -84,7 +84,9 @@
 //!         rect: [658, 290, 32, 19]
 //!         style: white_italic        # reads via italic_digits_dir + the white test
 //!         format: chips              # neural only: chips | money | bb (default chips)
-//!         empty_is_zero: false       # neural only: a positively-empty slot reads as 0
+//!         empty_is_zero: false       # accepted but INACTIVE until Phase-2 (needs blind-status +
+//!                                    # ink-floor calibration): the neural path currently reads a
+//!                                    # positively-empty slot as null, never 0, whatever this is set to
 //! ```
 //!
 //! Routes use an `op` field:
@@ -838,7 +840,7 @@ fn combine_neural(
             }
             template_number_json(template)
         }
-        Trust::Agree => agree_number_json(&read, template, cfg.format),
+        Trust::Agree => agree_number_json(&read, crop, template, cfg.format),
         Trust::Solo => solo_number_json(&read, crop, template, cfg),
     }
 }
@@ -848,9 +850,15 @@ fn combine_neural(
 #[cfg(any(feature = "neural-reader", test))]
 fn agree_number_json(
     read: &number_read::LineRead,
+    crop: &GrayImage,
     template: Option<&NumberReading>,
     fmt: number_read::NumberFormat,
 ) -> Value {
+    // L1: a clipped crop may have lost a digit — both readers can truncate it to the SAME wrong
+    // string and satisfy the match below, so abstain up front (as `solo` does). Fail-closed.
+    if number_read::crop_is_clipped(crop) {
+        return null_number_json(&read.text);
+    }
     let Some(t) = template.filter(|t| t.reliable && t.value.is_some()) else {
         return null_number_json(&read.text); // template silent → neural may not add
     };
@@ -5955,6 +5963,16 @@ mod numbers_trust_tests {
         DynamicImage::ImageRgb8(f.clone()).to_luma8()
     }
 
+    /// A dark gray crop with bright ink on the LEFT edge column, so a digit may be cut off:
+    /// `crop_is_clipped` is true.
+    fn clipped_gray() -> GrayImage {
+        let mut g = GrayImage::from_pixel(40, 20, image::Luma([30]));
+        for y in 0..20 {
+            g.put_pixel(0, y, image::Luma([255]));
+        }
+        g
+    }
+
     /// Read `frame`'s `numbers.n` with a reader sized to it.
     fn read_on(engine: NumbersEngine, template: Option<DigitReader>, frame: &RgbImage) -> Value {
         read_n(
@@ -6103,6 +6121,34 @@ mod numbers_trust_tests {
         );
         let got = read_n(&reader(engine, None, 80, 30), &f);
         assert_eq!(got["value"], Value::Null);
+    }
+
+    /// final-review fix: `agree` must also reject a CLIPPED crop (L1), like `solo`. A clipped number
+    /// can read as a confident wrong one, and both readers can truncate it to the SAME wrong string —
+    /// which would otherwise satisfy `agree`. The clip check makes `agree` abstain → null. Strictly
+    /// fail-closed: it only ever WITHHOLDS a value, never adds one.
+    #[test]
+    fn agree_abstains_on_a_clipped_crop_even_when_the_readers_match() {
+        let read = number_read::LineRead {
+            text: "99".to_string(),
+            char_conf: vec![0.9, 0.9],
+            char_margin: vec![0.5, 0.5],
+        };
+        let template = NumberReading {
+            value: Some(99.0),
+            text: "99".to_string(),
+            reliable: true,
+        };
+        // clipped crop → abstain, though neural and template agree on "99"
+        let clipped = clipped_gray();
+        assert!(number_read::crop_is_clipped(&clipped));
+        let got = agree_number_json(&read, &clipped, Some(&template), NumberFormat::Chips);
+        assert_eq!(got["value"], Value::Null, "clipped must abstain: {got}");
+        // control: the SAME matching readers on a CLEAN crop do agree → the clip is what withholds
+        let clean = gray_of(&blank());
+        assert!(!number_read::crop_is_clipped(&clean));
+        let got = agree_number_json(&read, &clean, Some(&template), NumberFormat::Chips);
+        assert_eq!(got["value"], json!(99.0), "clean must agree: {got}");
     }
 
     // ---- solo: neural value on a clean read; no silent template fallback -----
