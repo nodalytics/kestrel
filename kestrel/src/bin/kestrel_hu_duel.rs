@@ -1,5 +1,5 @@
 //! Two heads-up packs against each other through Kestrel's engine as it plays (random draws, defence floor on), on
-//! duplicate deals with the seats swapped; 200bb, blinds 50/100. Prints A's bb/100 with a 95% interval.
+//! duplicate deals with the seats swapped, at the packs' depth (both must have the same), blinds 50/100. Prints A's bb/100 with a 95% interval.
 //! Both packs must share one card abstraction: the bucket tables are loaded once per process.
 //! kestrel_hu_duel --a PACK --b PACK [--pairs 20000] [--threads 8] [--seed 0] [--solver none|kestrel-river]
 //!                 [--resolve-iters 500] [--solver-for both|a|b] [--resolve-gadget br|blueprint|none]
@@ -7,8 +7,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use kestrel::core::headsup::{HUBlueprint, HUSpot};
-use kestrel::core::hu_hand::{play_hand, STACK};
+use kestrel::core::headsup::{tree_depth, HUBlueprint, HUSpot};
+use kestrel::core::hu_hand::play_hand;
 use kestrel::core::random::Mt64;
 
 const GADGETS: [&str; 3] = ["br", "blueprint", "none"];
@@ -54,6 +54,7 @@ fn play(
     rng: &mut Mt64,
     t: &mut Tally,
 ) -> i64 {
+    let stack = engines[0].depth();
     let mut decide = |me: usize, spot: &HUSpot| -> Option<(u8, i64)> {
         let t0 = Instant::now();
         let ans = engines[me].decide(spot, false, 0);
@@ -76,7 +77,7 @@ fn play(
         }
         Some((pick.kind, pick.to))
     };
-    play_hand(cards, STACK, &mut decide, &mut |_, _, _| {}).map_or(0, |e| e.seat0)
+    play_hand(cards, stack, &mut decide, &mut |_, _, _| {}).map_or(0, |e| e.seat0)
 }
 
 fn worker(o: &Opts, idx: Vec<usize>, k: usize) -> Result<Tally, String> {
@@ -92,6 +93,13 @@ fn worker(o: &Opts, idx: Vec<usize>, k: usize) -> Result<Tally, String> {
         o.seed.wrapping_mul(1000).wrapping_add(2 * k as u64 + 2),
         "b",
     )?;
+    if ea.depth() != eb.depth() {
+        return Err(format!(
+            "the packs were trained at different depths ({} and {} chips)",
+            ea.depth(),
+            eb.depth()
+        ));
+    }
     let mut t = Tally::default();
     for i in idx {
         let mut deal = Mt64::new(o.seed ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
@@ -217,7 +225,7 @@ fn main() {
         "resolve_iters": if o.solver == "none" { serde_json::Value::Null } else { o.iters.into() },
         "solver_for": o.solver_for,
         "resolve_gadget": GADGETS[o.gadget as usize],
-        "stack_bb": STACK / 100,
+        "stack_bb": tree_depth(Path::new(&o.a)).map(|d| d / 100),
         "a_bb100": r2(mean * 100.0),
         "a_ci95": [r2((mean - half) * 100.0), r2((mean + half) * 100.0)],
         "a_bb100_by_seat": {"button": r2(all.seat[0] / n * 100.0), "big blind": r2(all.seat[1] / n * 100.0)},

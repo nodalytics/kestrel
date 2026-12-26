@@ -450,6 +450,7 @@ is set in Kestrel's settings, and a connector may name its own (`engine: {model:
 | Models | Game |
 |---|---|
 | `hu-blueprint` (the data pack, or a training run with `avg.f32`) | heads-up, 200bb |
+| `hu-blueprint-<name>` (a pack in `packs/<name>` beside the data pack, with its card abstraction), e.g. a 20bb pack in `packs/hu20` | heads-up, at the depth its tree was trained (read from `tree.tsv`). When `hu-blueprint` is asked for and the effective stack is at most `hu_short_bb` big blinds (default 40; `--hu-short-bb`, `0` off), the shallowest such pack trained no deeper plays instead, and the session is recorded under its name |
 | `nm25` (the default), `nm17` (`models/ninemax/<name>`) | 9-max tournaments, 10–25bb, ICM |
 | a 6-max cash network (to train) | 6-max cash, 50–250bb |
 

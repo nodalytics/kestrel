@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use common::{data, pack, s};
 use kestrel::core::buckets::buckets_init;
 use kestrel::core::headsup::HUBlueprint;
-use kestrel::core::hu_hand::{play_hand, STACK};
+use kestrel::core::hu_hand::play_hand;
 use kestrel::core::net::Net;
 use kestrel::core::practice::{Answer, HeadsUp, PracticeConfig, PracticeTournament};
 use serde_json::Value;
@@ -132,6 +132,7 @@ fn a_persons_own_sizes_are_clamped_and_played() {
 #[test]
 fn the_heads_up_model_maps_an_off_tree_bet() {
     let mut e = HUBlueprint::new(&pack(), 0.05, 0.9, None).expect("the heads-up pack");
+    let stack = e.depth();
     let (mut asked, mut on) = (0, 0);
     for h in 0..40u64 {
         let mut deck: Vec<i32> = (0..52).collect();
@@ -155,7 +156,7 @@ fn the_heads_up_model_maps_an_off_tree_bet() {
             let o = a.options.first().map_or((b'k', 0), |o| (o.kind, o.to));
             Some(if o.0 == b'b' { (b'k', 0) } else { o }) // calls and checks keep the hand going
         };
-        play_hand(&deck, STACK, &mut decide, &mut |_, _, _| {}).expect("a hand");
+        play_hand(&deck, stack, &mut decide, &mut |_, _, _| {}).expect("a hand");
     }
     println!("model decisions {asked}, on its tree {on}");
     assert!(

@@ -16,7 +16,7 @@ use kestrel::connectors::connector::{
 };
 use kestrel::connectors::json_util::dump_indent1;
 use kestrel::connectors::opponents::OpponentBook;
-use kestrel::connectors::server::{hu_packs, pack_label, serve, ServeOptions};
+use kestrel::connectors::server::{hu_model_for, hu_packs, pack_label, serve, ServeOptions};
 use kestrel::connectors::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use kestrel::connectors::store::Store;
 use kestrel::core::buckets::buckets_init;
@@ -49,6 +49,8 @@ fn usage() -> i32 {
        kestreld play CONNECTOR --hands N --out DIR [--pack DIR] [--model M]
                      heads-up: --model hu-blueprint (the pack, the default) or hu-blueprint-NAME (packs/NAME)
                      [--solver none|kestrel-river|texassolver] [--resolve-iters N] [--resolve-floor on|off]
+                     [--hu-short-bb 40]  (hu-blueprint at a stack this short or shorter plays the shallowest
+                     pack in packs/ trained no deeper, e.g. a 20bb one; 0: off)
                      [--resolve-gadget br|blueprint|none]  (kestrel-river's gadget values; blueprint by default)
                      (texassolver is the UNSAFE re-solve, LBR +996: for study, never for play)
                      [--texassolver BIN --texassolver-resources DIR] [--seed S] [--salt S] [--max-errors E]
@@ -68,6 +70,7 @@ fn usage() -> i32 {
        kestreld serve [--port P] [--lan on|off] [--pack DIR] [--models DIR] [--connectors DIR]...
                       [--web DIR] [--assets DIR] [--default-model nm51]
                       [--out DIR] [--resolve-iters N] [--resolve-floor on|off] [--search-samples N]
+                      [--hu-short-bb 40]   (the stack, in big blinds, at or below which a short pack plays)
                       [--collude none|concede]   (co-seat collusion model; docs/gossip.md)
                       [--db FILE|off] [--salt S]
                       [--texassolver BIN --texassolver-resources DIR]
@@ -469,6 +472,9 @@ fn defaults() -> Result<ServeOptions, String> {
         if let Some(Value::Bool(b)) = m.get("resolve_floor") {
             o.resolve_floor = *b;
         }
+        if let Some(x) = m.get("hu_short_bb").and_then(Value::as_i64) {
+            o.hu_short_bb = x.max(0);
+        }
     }
     Ok(o)
 }
@@ -661,6 +667,7 @@ fn serve_command(args: &[String]) -> Result<i32, String> {
             "--models" => o.extra_models.push(v),
             "--resolve-iters" => o.resolve_iters = stoi(&v)?,
             "--resolve-floor" => o.resolve_floor = on,
+            "--hu-short-bb" => o.hu_short_bb = stoi(&v)?.max(0) as i64,
             "--search-samples" => o.search_samples = stoi(&v)?.clamp(1024, 4096),
             "--collude" => {
                 if v != "none" && v != "concede" {
@@ -1094,6 +1101,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
         let mut db_path = s(&data_dir().join("kestrel.db"));
         let mut ts = TexasSolverConfig::default();
         let mut resolve_floor = true;
+        let mut short_bb = ServeOptions::default().hu_short_bb;
         let mut gadget: Option<u8> = None; // the engine's default unless given
         let mut salt: Option<u64> = None; // the off-tree mappings' salt: random unless fixed (to reproduce a session)
         let mut k = 3;
@@ -1111,6 +1119,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 "--solver" => plan.solver = v,
                 "--resolve-iters" => iters = stoi(&v)?,
                 "--resolve-floor" => resolve_floor = v == "on" || v == "1" || v == "true",
+                "--hu-short-bb" => short_bb = stoi(&v)?.max(0) as i64,
                 "--resolve-gadget" => {
                     gadget = Some(match v.as_str() {
                         "br" => 0,
@@ -1222,6 +1231,14 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
             println!("{}", sum.to_json());
             return Ok(0);
         }
+        // the connector's stack fixes the depth: at or below --hu-short-bb the default plays a short pack (recorded
+        // under that pack's name, so results never pool two depths under one name)
+        plan.model = hu_model_for(
+            &pack,
+            short_bb,
+            &plan.model,
+            spec.stack * 100 / spec.big.max(1),
+        );
         let Some((_, hu_dir, _)) = hu_packs(&pack)
             .into_iter()
             .find(|p| p.0 == plan.model && p.2)

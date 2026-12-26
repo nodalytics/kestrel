@@ -26,8 +26,10 @@ use super::opponents::{self, OpponentBook};
 use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
 use super::store::{Store, WriteErrors};
 use crate::core::buckets::buckets_init;
-use crate::core::headsup::{card_str, HUAction, HUAnswer, HUBlueprint, HUSpot};
-use crate::core::hu_hand::{play_hand, STACK as HU_STACK};
+use crate::core::headsup::{
+    card_str, pick_by_depth, tree_depth, HUAction, HUAnswer, HUBlueprint, HUSpot,
+};
+use crate::core::hu_hand::play_hand;
 use crate::core::icm::{icm, icm_mw};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::models::{default_models_dir, list_models, sha256_file, verify_model};
@@ -55,6 +57,9 @@ pub struct ServeOptions {
     pub resolve_iters: i32,
     /// the defence floor on kestrel-river's re-solved spots (off: purified re-solve only)
     pub resolve_floor: bool,
+    /// heads-up hands whose effective stack is at most this many big blinds play the shallowest extra pack trained no
+    /// deeper (packs/hu20, say) instead of the default 200bb pack, when the default is asked for; 0: never
+    pub hu_short_bb: i64,
     /// 9-max search: deals of the unknown cards a decision
     pub search_samples: i32,
     /// the co-seat collusion model a session starts with (none or concede; docs/gossip.md)
@@ -105,6 +110,7 @@ impl Default for ServeOptions {
             extra_models: vec![],
             resolve_iters: 500,
             resolve_floor: true,
+            hu_short_bb: 40,
             search_samples: 1024,
             collude: "none".into(),
             ts_bin: String::new(),
@@ -272,6 +278,39 @@ pub fn hu_packs(pack: &str) -> Vec<(String, PathBuf, bool)> {
     out
 }
 
+/// a pack's depth in chips (tree_depth), cached by its tree file's size and time: the 200bb tree is 24 MB
+pub fn pack_depth(dir: &Path) -> Option<i64> {
+    static SEEN: Mutex<BTreeMap<String, Option<i64>>> = Mutex::new(BTreeMap::new());
+    let f = dir.join("tree.tsv");
+    let m = std::fs::metadata(&f).ok()?;
+    let key = format!("{}|{}|{:?}", f.display(), m.len(), m.modified().ok());
+    if let Some(d) = lock(&SEEN).get(&key) {
+        return *d;
+    }
+    let d = tree_depth(dir);
+    lock(&SEEN).insert(key, d);
+    d
+}
+
+/// The heads-up model that plays a hand asked of `model` with this effective stack (chips, big blind 100): the
+/// default alias hu-blueprint becomes the shallowest usable extra pack trained at most `short_bb` deep when the stack
+/// is at most `short_bb` big blinds (pick_by_depth); any other name, or no such pack, plays as asked
+pub fn hu_model_for(pack: &str, short_bb: i64, model: &str, effective: i64) -> String {
+    if model != "hu-blueprint" || short_bb <= 0 || effective > short_bb * 100 {
+        return model.to_string();
+    }
+    let packs: Vec<(String, i64)> = hu_packs(pack)
+        .into_iter()
+        .filter(|p| p.2)
+        .filter_map(|p| pack_depth(&p.1).map(|d| (p.0, d)))
+        .collect();
+    let depths: Vec<i64> = packs.iter().map(|p| p.1).collect();
+    match pick_by_depth(&depths, effective, short_bb * 100) {
+        Some(k) if depths[k] <= short_bb * 100 => packs[k].0.clone(),
+        _ => model.to_string(),
+    }
+}
+
 // the released packs by their strategy file's SHA-256 (its first 16 digits)
 const KNOWN_PACKS: [(&str, &str); 2] =
     [("f1d52b3600639514", "run10"), ("6c4b247a52ad33f4", "run2")];
@@ -368,15 +407,16 @@ fn models_json(o: &ServeOptions) -> Result<Value, String> {
     let mut a = vec![];
     let pack = Path::new(&o.pack).join("tree.tsv").exists(); // the 9-max models need its buckets too
     for (name, dir, ok) in hu_packs(&o.pack) {
+        let bb = pack_depth(&dir).map_or(200, |d| d / 100);
         let about = if name == "hu-blueprint" && ok {
-            "heads-up blueprint, 200bb (the data pack; the default)".to_string()
+            format!("heads-up blueprint, {bb}bb (the data pack; the default)")
         } else if name == "hu-blueprint" {
             format!(
                 "heads-up blueprint: the data pack is not installed ({})",
                 o.pack
             )
         } else if ok {
-            format!("heads-up blueprint, 200bb ({})", dir.display())
+            format!("heads-up blueprint, {bb}bb ({})", dir.display())
         } else {
             format!(
                 "heads-up blueprint: {} needs the default pack's card abstraction",
@@ -385,7 +425,7 @@ fn models_json(o: &ServeOptions) -> Result<Value, String> {
         };
         a.push(
             json!({"name": name, "game": "heads-up", "players": 2, "available": ok, "practice": ok,
-                      "about": about}),
+                      "stack_bb": bb, "about": about}),
         );
     }
     for (name, dir) in nine_max_models(o) {
@@ -1673,6 +1713,17 @@ fn session_from(c: &Ctx, ctx: &Arc<Ctx>, body: &Value, res: &mut Response) -> Re
         reply(res, json!({"error": c.pack_problem}), 400);
         return Ok(());
     }
+    // the connector's game fixes the stack: a short one plays the short pack, and the session is recorded under it
+    let model = if table9 {
+        model
+    } else {
+        hu_model_for(
+            &c.o.pack,
+            c.o.hu_short_bb,
+            &model,
+            spec.stack * 100 / spec.big.max(1),
+        )
+    };
     let engine = if table9 {
         match buckets_init(Path::new(&c.o.pack)).and_then(|_| c.engines.net(&net_dir)) {
             Ok(n) => Err(n),
@@ -2002,6 +2053,17 @@ fn practice_from(c: &Ctx, ctx: &Arc<Ctx>, body: &Value, res: &mut Response) -> R
             Err(e) => {
                 reply(res, json!({"error": e}), 400);
                 return Ok(());
+            }
+        }
+        let max = c.o.hu_short_bb * 100;
+        let short = hu_model_for(&c.o.pack, c.o.hu_short_bb, &hu, max);
+        if short != hu {
+            match c.engines.get(&c.o, &short, "none") {
+                Ok(e) => pc.heads_up_short = Some((HeadsUp(e, short), max)),
+                Err(e) => {
+                    reply(res, json!({"error": e}), 400);
+                    return Ok(());
+                }
             }
         }
     }
@@ -2459,8 +2521,8 @@ fn hu_choices(ans: &HUAnswer, s: &HUSpot) -> Vec<(u8, i64, String, f64)> {
     out
 }
 
-/// a heads-up practice table: two seats (a person and a model, or two models), 200bb, stacks reset every hand, the
-/// button alternating. Events as the 9-max practice table's, so the screen draws it the same way; `headsup` marks it
+/// a heads-up practice table: two seats (a person and a model, or two models) at the models' depth (200bb for the
+/// default pack), stacks reset every hand, the button alternating. Events as the 9-max practice table's, so the screen draws it the same way; `headsup` marks it
 #[allow(clippy::too_many_arguments)]
 fn hu_practice_thread(
     c: &Arc<Ctx>,
@@ -2494,6 +2556,21 @@ fn hu_practice_thread(
             }
             None => engines.push(None),
         }
+    }
+    // the hand is dealt at the models' depth; two models trained at different depths cannot share a table
+    let depths: Vec<i64> = engines.iter().flatten().map(HUBlueprint::depth).collect();
+    let stack = depths.first().copied().unwrap_or(20000);
+    if depths.iter().any(|&d| d != stack) {
+        eprintln!(
+            "kestreld: practice table {}: the two models were trained at different depths",
+            t.id
+        );
+        lock(&t.st).status = "failed".into();
+        c.hub.publish(
+            json!({"type": "table", "table": t.id, "connector": "practice", "kind": "practice",
+                             "status": "failed"}),
+        );
+        return;
     }
     let human = names.iter().any(|n| n.is_empty());
     let shown_name = |p: usize| -> String {
@@ -2688,7 +2765,7 @@ fn hu_practice_thread(
                 t.pause(pace);
             }
         };
-        let Some(end) = play_hand(&deck, HU_STACK, &mut decide, &mut acted) else {
+        let Some(end) = play_hand(&deck, stack, &mut decide, &mut acted) else {
             break; // stopping
         };
         let r0 = end.seat0 as f64 / 100.0; // seat 0's result, bb
@@ -2972,12 +3049,18 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
                 400,
             ));
         }
-        let model = value_str(&b, "model", "hu-blueprint")?;
-        let eng = c.engines.get(&c.o, &model, &solver)?;
         let g = Game {
             big: value_int(&b, "big", 100)? as i64,
             stack: value_int(&b, "stack", 20000)? as i64,
         };
+        let asked = value_str(&b, "model", "hu-blueprint")?;
+        let model = hu_model_for(
+            &c.o.pack,
+            c.o.hu_short_bb,
+            &asked,
+            g.stack * 100 / g.big.max(1),
+        );
+        let eng = c.engines.get(&c.o, &model, &solver)?;
         let action = value_str(&b, "action", "")?;
         let pos = value_int(&b, "pos", 0)?;
         let (hole, board) = (str_vec(&b, "hole")?, str_vec(&b, "board")?);
@@ -3002,7 +3085,8 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
             })
             .collect();
         Ok((
-            json!({"on_tree": ans.on_tree, "resolved": ans.resolved, "floored": ans.floored, "options": opts}),
+            json!({"model": model, "on_tree": ans.on_tree, "resolved": ans.resolved, "floored": ans.floored,
+                   "options": opts}),
             200,
         ))
     })();
@@ -3840,6 +3924,58 @@ mod tests {
                 ("hu-blueprint-run2".to_string(), true)
             ]
         );
+    }
+    /// the default alias plays a 20bb pack at 40bb or less and the 200bb pack above; a named pack always plays itself
+    #[test]
+    fn a_short_stack_picks_the_short_pack() {
+        let root = std::env::temp_dir().join(format!("kestrel-short-{}", std::process::id()));
+        let write = |d: &std::path::Path, stack: i64| {
+            std::fs::create_dir_all(d).unwrap();
+            let tree = format!(
+                "id\tkind\tplayer\tstreet\tc0\tc1\toffset\tlabels\tchildren\n\
+                 0\t0\t0\t0\t50\t100\t0\tfold,allin\t1,2\n1\t1\t0\t0\t50\t100\t0\t\t\n\
+                 2\t0\t1\t0\t{stack}\t100\t2\tfold,call\t3,4\n"
+            );
+            for (f, b) in [
+                ("tree.tsv", tree.as_bytes()),
+                ("meta.txt", b"200"),
+                ("river_cuts.f32", b"r1"),
+                ("flop_buckets.u8", b"ab"),
+                ("turn_buckets.u8", b"cd"),
+            ] {
+                std::fs::write(d.join(f), b).unwrap();
+            }
+        };
+        write(&root.join("pack"), 20000);
+        write(&root.join("packs/hu20"), 2000);
+        write(&root.join("packs/run2"), 20000);
+        let pack = root.join("pack").to_string_lossy().into_owned();
+        let pick =
+            |model: &str, eff: i64, short: i64| super::hu_model_for(&pack, short, model, eff);
+        let got = [
+            pick("hu-blueprint", 20000, 40),
+            pick("hu-blueprint", 4100, 40),
+            pick("hu-blueprint", 4000, 40),
+            pick("hu-blueprint", 1500, 40),
+            pick("hu-blueprint", 1500, 0),
+            pick("hu-blueprint-run2", 1500, 40),
+            pick("hu-blueprint", 1500, 10), // the 20bb pack is deeper than a 10bb switch
+        ];
+        let depth = super::pack_depth(&root.join("packs/hu20"));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            got,
+            [
+                "hu-blueprint",
+                "hu-blueprint",
+                "hu-blueprint-hu20",
+                "hu-blueprint-hu20",
+                "hu-blueprint",
+                "hu-blueprint-run2",
+                "hu-blueprint"
+            ]
+        );
+        assert_eq!(depth, Some(2000));
     }
     /// a session on the default pack is stored under the pack it is, and a changed pack gets a new name
     #[test]
