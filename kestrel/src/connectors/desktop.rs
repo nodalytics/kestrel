@@ -60,6 +60,20 @@
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
+//!     engine: template               # or `neural` (needs the `neural-reader` build); default
+//!                                    #   template. A `neural` spec on a build WITHOUT the feature
+//!                                    #   REFUSES to load at ANY trust (no silent template fallback).
+//!     trust: shadow                  # neural only: shadow | agree | solo (default shadow).
+//!                                    #   shadow = emit the template value (neural logged only);
+//!                                    #   agree  = emit only when neural == template (neural may
+//!                                    #            veto to null, never add); solo = neural value when
+//!                                    #            L0-L3 pass and no reliable template disagrees (a
+//!                                    #            neural abstain → null, never the template value).
+//!     model: "numbers.onnx"          # neural only: the PP-OCR line recognizer, a local path or
+//!                                    #   {url, sha256}. KESTREL_NUMBERS_ENGINE / KESTREL_NUMBERS_MODEL
+//!                                    #   override `engine` / `model` when set.
+//!     table_chips: p_total           # optional conservation anchor (slot name); Phase-2 cross-check
+//!     conservation_tol: 0            # optional; must be finite and >= 0
 //!     # optional white-italic (pot) path: own italic template set + colour-frame white isolation.
 //!     italic_digits_dir: "templates/pot_digits"
 //!     italic_white_min: 240          # min(R,G,B) floor; isolates near-white glyph cores
@@ -69,12 +83,18 @@
 //!       pot:                         # the spin pot: white italic on a dark pill
 //!         rect: [658, 290, 32, 19]
 //!         style: white_italic        # reads via italic_digits_dir + the white test
+//!         format: chips              # neural only: chips | money | bb (default chips)
+//!         empty_is_zero: false       # accepted but INACTIVE until Phase-2 (needs blind-status +
+//!                                    # ink-floor calibration): the neural path currently reads a
+//!                                    # positively-empty slot as null, never 0, whatever this is set to
 //! ```
 //!
 //! Routes use an `op` field:
 //! - `{op: state}` — capture the table state from screen (regions + templates + recognised
 //!   `cards`, each `{rank, suit, code, rank_confidence, suit_confidence}`, + read `numbers`,
-//!   each `{value, text, reliable}`; `value` is null when the read is not reliable)
+//!   each `{value, text, reliable}`; `value` is null when the read is not reliable. The neural
+//!   engine adds `precision` to a value it emits (0.0 = exact; >0 = an abbreviated read a consumer
+//!   must not size a raise off); the template engine never adds it)
 //! - `{op: find, template: name}` — find a template on screen
 //! - `{op: click, template: name}` — click the best match of a template
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
@@ -108,12 +128,16 @@ use super::card_assign::{Assigned, Rect};
 use super::card_detect::{CardDetector, Device};
 use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
-use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
+#[cfg(any(feature = "neural-reader", test))]
+use super::digit_vision::segmented_glyph_kinds;
+use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep, NumberReading};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
 use super::model_fetch::check_transport_paths;
 #[cfg(any(feature = "neural-reader", test))]
 use super::model_fetch::{check_local_path, ensure_model};
+#[cfg(any(feature = "neural-reader", test))]
+use super::number_read;
 use super::ui_vision::UiMatcher;
 #[cfg(feature = "neural-reader")]
 use crate::core::models::default_models_dir;
@@ -628,6 +652,377 @@ fn cards_with_env(
     cards
 }
 
+// ---- numbers engine (parallel to the cards engine) -----------------------
+
+/// The `numbers` section with `KESTREL_NUMBERS_ENGINE` and `KESTREL_NUMBERS_MODEL` put over its
+/// `engine` and `model`. An unset or empty variable leaves the file's value (mirrors
+/// [`cards_with_env`]).
+fn numbers_with_env(
+    nums: &serde_json::Map<String, Value>,
+    var: impl Fn(&str) -> Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut nums = nums.clone();
+    for (key, name) in [
+        ("engine", "KESTREL_NUMBERS_ENGINE"),
+        ("model", "KESTREL_NUMBERS_MODEL"),
+    ] {
+        if let Some(value) = var(name).filter(|v| !v.is_empty()) {
+            nums.insert(key.into(), Value::String(value));
+        }
+    }
+    nums
+}
+
+/// Whether `numbers.engine` asks for the neural reader. A build WITHOUT the `neural-reader` feature
+/// REFUSES a neural spec at ANY trust level: a wrong amount is direct EV loss, so there is no silent
+/// degrade to the template reader (mirrors the card path's hard refuse). `template` or absent is the
+/// template engine.
+fn numbers_engine_requested(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<bool, String> {
+    match nums.get("engine").map(Value::as_str) {
+        None | Some(Some("template")) => Ok(false),
+        Some(Some("neural")) => {
+            #[cfg(feature = "neural-reader")]
+            {
+                Ok(true)
+            }
+            #[cfg(not(feature = "neural-reader"))]
+            {
+                Err(format!(
+                    "{name}: numbers.engine is neural but this build has no neural-reader; \
+                     rebuild with --features neural-reader (there is no silent template fallback — \
+                     a wrong amount costs money)"
+                ))
+            }
+        }
+        Some(_) => Err(format!(
+            "{name}: numbers.engine must be `template` or `neural`"
+        )),
+    }
+}
+
+/// `numbers.conservation_tol`, validated finite and non-negative. A bad tolerance is a config error
+/// caught at load, even though the conservation cross-check that consumes it is a Phase-2 act-loop
+/// concern (the per-slot read gate is L0-L3 only).
+fn parse_conservation_tol(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<f64, String> {
+    match nums.get("conservation_tol") {
+        None => Ok(0.0),
+        Some(v) => {
+            let tol = v
+                .as_f64()
+                .ok_or_else(|| format!("{name}: numbers.conservation_tol must be a number"))?;
+            if !tol.is_finite() || tol < 0.0 {
+                return Err(format!(
+                    "{name}: numbers.conservation_tol must be finite and >= 0"
+                ));
+            }
+            Ok(tol)
+        }
+    }
+}
+
+/// `numbers.trust`: how a neural read combines with the template read for each slot (design §3.4).
+#[cfg(any(feature = "neural-reader", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    /// emit the TEMPLATE value; the neural read runs only for logging (never changes the output)
+    Shadow,
+    /// emit only when the neural string equals the template text; neural may veto to null, never add
+    Agree,
+    /// emit the neural value when L0-L3 pass and no reliable template disagrees; a neural abstain or
+    /// a disagreeing template forces null — there is NO silent fallback to the template value
+    Solo,
+}
+
+/// Per number slot, its declared amount `format`. Only consulted on the neural path; the template
+/// reader is format-agnostic. (`empty_is_zero` is deliberately NOT carried here: until Phase-2 threads
+/// blind status and calibrates the ink floor, the neural path fails closed and never fabricates a 0.)
+#[cfg(any(feature = "neural-reader", test))]
+#[derive(Clone, Copy, Debug)]
+struct SlotNum {
+    format: number_read::NumberFormat,
+}
+
+#[cfg(any(feature = "neural-reader", test))]
+impl Default for SlotNum {
+    fn default() -> Self {
+        SlotNum {
+            format: number_read::NumberFormat::Chips,
+        }
+    }
+}
+
+/// How numbers are read (`numbers.engine`), parallel to [`CardsEngine`].
+enum NumbersEngine {
+    /// each number slot's crop is matched against digit glyph templates (the default, unchanged)
+    Template,
+    /// a line recognizer reads each slot; [`Trust`] says how its read combines with the template's
+    #[cfg(any(feature = "neural-reader", test))]
+    Neural {
+        model: Box<dyn number_read::NumberFinder + Send>,
+        trust: Trust,
+        /// per-slot format + empty_is_zero, keyed by slot name
+        slots: HashMap<String, SlotNum>,
+    },
+}
+
+/// L2 confidence floor and best-vs-runner-up margin for a solo neural number read. Placeholders for
+/// the Foundation increment; Phase 2 calibrates them per font style on real frames.
+#[cfg(any(feature = "neural-reader", test))]
+const NEURAL_NUM_CONF_FLOOR: f64 = 0.5;
+#[cfg(any(feature = "neural-reader", test))]
+const NEURAL_NUM_MARGIN_FLOOR: f64 = 0.1;
+
+/// The template reader's `{value, text, reliable}` entry — the exact shape the state doc has always
+/// had. The template engine and the `shadow` trust level both emit through this, so their `numbers`
+/// JSON stays byte-identical to `main` (no `precision` or engine field is added on this path).
+fn template_number_json(reading: Option<&NumberReading>) -> Value {
+    match reading {
+        Some(r) => json!({ "value": r.value, "text": r.text, "reliable": r.reliable }),
+        None => json!({ "value": Value::Null, "text": "", "reliable": false }),
+    }
+}
+
+/// A rejected neural read: null value, never a guess. Carries the recognizer text for the Phase-2
+/// shadow-run review; no `precision` (there is no value to mis-size).
+#[cfg(any(feature = "neural-reader", test))]
+fn null_number_json(text: &str) -> Value {
+    json!({ "value": Value::Null, "text": text, "reliable": false })
+}
+
+/// A neural amount, carrying `precision`: an abbreviated read (`precision > 0`, e.g. `1.25M`) is
+/// `reliable` but NOT exact, so a consumer must not size a raise off it (the act-loop guard is
+/// Phase 2). This is the only new field the neural path adds; the template path never carries it.
+#[cfg(any(feature = "neural-reader", test))]
+fn neural_amount_json(amount: number_read::Amount, text: &str) -> Value {
+    json!({
+        "value": amount.value,
+        "text": text,
+        "reliable": true,
+        "precision": amount.precision,
+    })
+}
+
+/// The glyph-kind sequence of a predicted string, matching [`segmented_glyph_kinds`]: `true` = a tall
+/// glyph (digit, `$`, `K`/`M`/`B`), `false` = a separator (`.`/`,`). Fed to
+/// [`structure_witness`](number_read::structure_witness) so a dropped or added glyph OR a
+/// moved/missing separator shows up as a mismatch (a bare tall-count would miss a lost decimal point).
+#[cfg(any(feature = "neural-reader", test))]
+fn predicted_glyph_kinds(text: &str) -> Vec<bool> {
+    text.chars().map(|c| c != '.' && c != ',').collect()
+}
+
+/// Combine a neural read with the template read for one slot, per the trust level.
+#[cfg(any(feature = "neural-reader", test))]
+fn combine_neural(
+    crop: &GrayImage,
+    template: Option<&NumberReading>,
+    model: &(dyn number_read::NumberFinder + Send),
+    trust: Trust,
+    cfg: SlotNum,
+) -> Value {
+    let read = model.recognize(crop);
+    match trust {
+        // the neural read runs for logging only; the emitted value is the template's, unchanged
+        Trust::Shadow => {
+            if let Some(t) = template {
+                if t.reliable && t.text != read.text {
+                    eprintln!(
+                        "number reader (shadow): neural {:?} disagrees with template {:?}",
+                        read.text, t.text
+                    );
+                }
+            }
+            template_number_json(template)
+        }
+        Trust::Agree => agree_number_json(&read, crop, template, cfg.format),
+        Trust::Solo => solo_number_json(&read, crop, template, cfg),
+    }
+}
+
+/// `agree`: emit only when the neural string equals the template text (and the template read a
+/// value). Neural may veto to null; it may NEVER add a value the template did not have.
+#[cfg(any(feature = "neural-reader", test))]
+fn agree_number_json(
+    read: &number_read::LineRead,
+    crop: &GrayImage,
+    template: Option<&NumberReading>,
+    fmt: number_read::NumberFormat,
+) -> Value {
+    // L1: a clipped crop may have lost a digit — both readers can truncate it to the SAME wrong
+    // string and satisfy the match below, so abstain up front (as `solo` does). Fail-closed.
+    if number_read::crop_is_clipped(crop) {
+        return null_number_json(&read.text);
+    }
+    let Some(t) = template.filter(|t| t.reliable && t.value.is_some()) else {
+        return null_number_json(&read.text); // template silent → neural may not add
+    };
+    if read.text != t.text {
+        return null_number_json(&read.text); // disagree / veto
+    }
+    match number_read::classify_slot(&read.text, fmt) {
+        number_read::SlotState::Amount(a) => neural_amount_json(a, &read.text),
+        _ => null_number_json(&read.text),
+    }
+}
+
+/// `solo`: the neural value when layers L0-L3 pass and no reliable template disagrees. A neural
+/// abstain, a gate failure, or a disagreeing template all force null — there is NO fallback to the
+/// template value (that would make the accepted-wrong rate the sum of both readers').
+#[cfg(any(feature = "neural-reader", test))]
+fn solo_number_json(
+    read: &number_read::LineRead,
+    crop: &GrayImage,
+    template: Option<&NumberReading>,
+    cfg: SlotNum,
+) -> Value {
+    // L1: a clipped crop may have lost a digit → Obscured
+    let state = if number_read::crop_is_clipped(crop) {
+        number_read::SlotState::Obscured
+    } else {
+        // L0 + the positive-empty rule: an empty read on an INKED crop is Unreadable, never Empty→0
+        let s = number_read::classify_slot(&read.text, cfg.format);
+        if s == number_read::SlotState::Empty && number_read::crop_has_ink(crop) {
+            number_read::SlotState::Unreadable
+        } else {
+            s
+        }
+    };
+    // a reliable template that disagrees forces null (never the template's own value)
+    if let Some(t) = template {
+        if t.reliable && t.value.is_some() && t.text != read.text {
+            return null_number_json(&read.text);
+        }
+    }
+    match state {
+        number_read::SlotState::Amount(amount) => {
+            // L2: every char confident enough and its margin wide enough
+            if !number_read::confidence_ok(read, NEURAL_NUM_CONF_FLOOR, NEURAL_NUM_MARGIN_FLOOR) {
+                return null_number_json(&read.text);
+            }
+            // L3: an independent glyph-kind sequence (incl. separator positions) must AGREE;
+            // Unavailable is "no corroboration", not a pass.
+            let predicted = predicted_glyph_kinds(&read.text);
+            let seg = segmented_glyph_kinds(crop, &DigitConfig::default());
+            if number_read::structure_witness(&predicted, seg.as_deref())
+                != number_read::Witness::Pass
+            {
+                return null_number_json(&read.text);
+            }
+            neural_amount_json(amount, &read.text)
+        }
+        // FAIL CLOSED: an empty/unreadable/obscured/status slot resolves to null. `empty_is_zero` is
+        // forced off on the neural path — a positively-empty slot does NOT become 0 until Phase-2
+        // threads blind status (gap 1) and calibrates the ink floor (a dim real amount must not read
+        // as blank). So this never fabricates a 0 over a posted blind or a dim stack.
+        other => match number_read::resolve_slot_value(&other, false, false) {
+            (Some(v), reliable) => {
+                json!({ "value": v, "text": read.text, "reliable": reliable, "precision": 0.0 })
+            }
+            (None, _) => null_number_json(&read.text),
+        },
+    }
+}
+
+/// Per number slot, its declared `format` (`chips`|`money`|`bb`, default `chips`). A slot given as a
+/// bare `[x,y,w,h]` takes the default; the object form may add `format`. (`empty_is_zero` is accepted
+/// in the spec but NOT consumed yet — see [`SlotNum`]: the neural path fails closed until Phase-2.)
+#[cfg(feature = "neural-reader")]
+fn parse_number_slot_cfg(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<HashMap<String, SlotNum>, String> {
+    let mut out = HashMap::new();
+    let Some(slots) = nums.get("slots").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for (sname, v) in slots {
+        let mut cfg = SlotNum::default();
+        if let Value::Object(o) = v {
+            cfg.format = match o.get("format").and_then(Value::as_str) {
+                None | Some("chips") => number_read::NumberFormat::Chips,
+                Some("money") => number_read::NumberFormat::Money,
+                Some("bb") => number_read::NumberFormat::Bb,
+                Some(other) => {
+                    return Err(format!(
+                        "{name}: number slot {sname} unknown format {other:?} (chips|money|bb)"
+                    ))
+                }
+            };
+        }
+        out.insert(sname.clone(), cfg);
+    }
+    Ok(out)
+}
+
+/// The file `numbers.model` names: a local path, or `{url, sha256}` fetched + hash-checked (mirrors
+/// [`card_model_path`]).
+#[cfg(feature = "neural-reader")]
+fn number_model_path(
+    nums: &serde_json::Map<String, Value>,
+    cache_dir: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let bad = || format!("{name}: numbers.model must be a path or {{url, sha256}}");
+    match nums.get("model") {
+        None => Err(format!(
+            "{name}: numbers.model missing (the neural reader needs a model)"
+        )),
+        Some(Value::String(path)) => {
+            check_local_path("numbers.model", path).map_err(|e| format!("{name}: {e}"))?;
+            Ok(PathBuf::from(path))
+        }
+        Some(model) => {
+            let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
+            ensure_model(field("url")?, field("sha256")?, cache_dir, false)
+                .map_err(|e| format!("{name}: {e}"))
+        }
+    }
+}
+
+/// Build the neural numbers engine: load the model, check its charset covers every configured
+/// format, and parse the trust level + per-slot config.
+#[cfg(feature = "neural-reader")]
+fn build_neural_numbers(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<NumbersEngine, String> {
+    let trust = match nums.get("trust").map(Value::as_str) {
+        None | Some(Some("shadow")) => Trust::Shadow,
+        Some(Some("agree")) => Trust::Agree,
+        Some(Some("solo")) => Trust::Solo,
+        Some(_) => {
+            return Err(format!(
+                "{name}: numbers.trust must be `shadow`, `agree` or `solo`"
+            ))
+        }
+    };
+    let slots = parse_number_slot_cfg(nums, name)?;
+    // beside the installed models, not among them (mirrors the card path)
+    let cache_dir = Path::new(&default_models_dir()).with_file_name("number-models");
+    let path = number_model_path(nums, &cache_dir, name)?;
+    let model = number_read::OrtLineReader::load(&path, Device::default())
+        .map_err(|e| format!("{name}: {e}"))?;
+    // completeness: the model must be able to emit every glyph each configured format needs.
+    let mut formats: Vec<number_read::NumberFormat> = Vec::new();
+    for cfg in slots.values() {
+        if !formats.contains(&cfg.format) {
+            formats.push(cfg.format);
+        }
+    }
+    number_read::check_charset(&model, &formats).map_err(|e| format!("{name}: {e}"))?;
+    Ok(NumbersEngine::Neural {
+        model: Box::new(model),
+        trust,
+        slots,
+    })
+}
+
 /// The file `cards.model` names: a local path ([`check_local_path`]), or `{url, sha256}`, fetched into
 /// `cache_dir` and checked against the hash.
 #[cfg(any(feature = "neural-reader", test))]
@@ -845,6 +1240,8 @@ pub struct StateReader {
     card_recognizer: Option<CardRecognizer>,
     card_slots: Vec<(String, RegionInfo)>,
     cards_engine: CardsEngine,
+    /// how numbers are read: template (default, unchanged) or the feature-gated neural reader
+    numbers_engine: NumbersEngine,
     number_reader: Option<DigitReader>,
     /// number slots, each with the preprocessing style selecting which reader reads it. A
     /// `WhiteItalic` slot (the pot) reads through `italic_number_reader`; all others through
@@ -1685,7 +2082,45 @@ impl StateReader {
         let mut italic_number_reader = None;
         let mut upright_number_reader = None;
         let mut italic_prep = ItalicPrep::default();
+        // only the feature-on build reassigns this (to the neural engine); feature-off stays Template.
+        #[cfg_attr(not(feature = "neural-reader"), allow(unused_mut))]
+        let mut numbers_engine = NumbersEngine::Template;
         if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
+            // engine/model may come from the environment; decide the engine FIRST so a feature-off
+            // `neural` spec refuses to load before any template folder is opened.
+            let nums_env = numbers_with_env(nums, |key| {
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            });
+            let neural_requested = numbers_engine_requested(&nums_env, name)?;
+            // ACT GUARD (feature-on reachable; feature-off already refused above): at `solo`/`agree`
+            // the neural reader sets the money value a consumer could size a bet from, and a `control`
+            // section lets this connector COMMIT that bet — with no act-level re-read/confirm yet
+            // (Phase-2). Refuse the pairing up front, before any folder is opened. `shadow` emits the
+            // TEMPLATE value (neural logged only), so it is always safe to pair with control.
+            #[cfg(feature = "neural-reader")]
+            if neural_requested {
+                let trust = nums_env
+                    .get("trust")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shadow");
+                if matches!(trust, "solo" | "agree") && tr.get("control").is_some() {
+                    return Err(format!(
+                        "{name}: numbers.trust {trust:?} lets the neural reader set a money value, \
+                         but this connector has a `control` section and could act on it — a neural \
+                         number must not drive an action until there is an act-level confirm; use \
+                         trust: shadow, or remove the control section"
+                    ));
+                }
+            }
+            // a bad conservation tolerance is a config error, caught at load (the cross-check is Phase-2).
+            parse_conservation_tol(&nums_env, name)?;
+            // the conservation anchor, when given, is a slot name (consumed in Phase 2).
+            if nums_env
+                .get("table_chips")
+                .is_some_and(|tc| tc.as_str().is_none())
+            {
+                return Err(format!("{name}: numbers.table_chips must be a slot name"));
+            }
             let digits_dir = nums
                 .get("digits_dir")
                 .and_then(Value::as_str)
@@ -1811,6 +2246,14 @@ impl StateReader {
                     "{name}: a white_upright number slot needs numbers.upright_white_digits_dir"
                 ));
             }
+            // build the neural engine (feature-on only; a feature-off `neural` spec already errored
+            // above). The template reader loaded above stays as the `shadow`/`agree`/`solo` witness.
+            #[cfg(feature = "neural-reader")]
+            if neural_requested {
+                numbers_engine = build_neural_numbers(&nums_env, name)?;
+            }
+            #[cfg(not(feature = "neural-reader"))]
+            let _ = neural_requested;
         }
 
         // optional semantic-shaping config: per-seat number slots -> players[], card-slot groups
@@ -1897,6 +2340,7 @@ impl StateReader {
             card_recognizer,
             card_slots,
             cards_engine,
+            numbers_engine,
             number_reader,
             number_slots,
             italic_number_reader,
@@ -2115,7 +2559,9 @@ impl StateReader {
             // pot) reads the COLOUR crop through the italic reader. A `WhiteItalic` slot with no colour
             // frame (the grayscale-only read path) or no italic reader yields null — a safe reject,
             // never a fabricated value.
-            let reading = match style {
+            // the template read: the default engine's output, and the witness the neural engine's
+            // `shadow`/`agree`/`solo` levels compare against.
+            let template = match style {
                 NumStyle::Bright => self.number_reader.as_ref().map(|rd| {
                     rd.read(&imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image())
                 }),
@@ -2136,9 +2582,21 @@ impl StateReader {
                     _ => None,
                 },
             };
-            doc["numbers"][name] = match reading {
-                Some(r) => json!({ "value": r.value, "text": r.text, "reliable": r.reliable }),
-                None => json!({ "value": Value::Null, "text": "", "reliable": false }),
+            doc["numbers"][name] = match &self.numbers_engine {
+                // byte-identical to the pre-neural output
+                NumbersEngine::Template => template_number_json(template.as_ref()),
+                #[cfg(any(feature = "neural-reader", test))]
+                NumbersEngine::Neural {
+                    model,
+                    trust,
+                    slots,
+                } => {
+                    let slot_cfg = slots.get(name).copied().unwrap_or_default();
+                    // the line recognizer always reads the grayscale crop (style selects only the
+                    // template witness's preprocessing)
+                    let crop = imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                    combine_neural(&crop, template.as_ref(), model.as_ref(), *trust, slot_cfg)
+                }
             };
         }
         // semantic shaping: each key is omitted when its config is empty (keeps non-poker specs
@@ -3281,6 +3739,7 @@ mod shape_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3326,6 +3785,7 @@ mod shape_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3433,6 +3893,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3526,6 +3987,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3575,6 +4037,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![slot.clone()],
             italic_number_reader: None,
@@ -3601,6 +4064,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![slot],
             italic_number_reader: None,
@@ -4030,6 +4494,7 @@ mod operate_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -5470,6 +5935,477 @@ mod neural_engine_tests {
             json!({"engine": "neural", "hole_band": [1, 2, 3], "board_band": [5, 6, 7, 8]}),
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod numbers_trust_tests {
+    use super::*;
+    use crate::connectors::digit_vision::harvest_number;
+    use crate::connectors::number_read::{required_charset, LineRead, NumberFormat, StubFinder};
+    use image::Rgb;
+
+    /// An RGB frame with `n` separated tall bright bars on dark felt (upright white-on-dark digits):
+    /// `digit_vision::segment` finds `n` tall, non-wide glyphs, none touching a side edge.
+    fn bars(n: u32) -> RgbImage {
+        let w = 20 * n + 20;
+        let mut f = RgbImage::from_pixel(w, 30, Rgb([30, 30, 30]));
+        for i in 0..n {
+            let x0 = 14 + 20 * i;
+            for x in x0..x0 + 5 {
+                for y in 5..25 {
+                    f.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        f
+    }
+
+    /// A positively-blank dark frame (no ink), the size of `bars(3)`.
+    fn blank() -> RgbImage {
+        RgbImage::from_pixel(80, 30, Rgb([30, 30, 30]))
+    }
+
+    /// A frame with one over-wide bright block: `segment` sees a tall-but-WIDE glyph, so
+    /// `segmented_glyph_kinds` returns `None` — an Unavailable structure witness.
+    fn wide_block() -> RgbImage {
+        let mut f = RgbImage::from_pixel(80, 30, Rgb([30, 30, 30]));
+        for x in 10..60 {
+            for y in 6..24 {
+                f.put_pixel(x, y, Rgb([240, 240, 240]));
+            }
+        }
+        f
+    }
+
+    /// A frame laid out to match `pattern`, left to right: each `.`/`,` is a short baseline dot,
+    /// every other char a tall bar. So `segmented_glyph_kinds` reproduces the pattern's tall/separator
+    /// sequence — lets a test corroborate separator POSITION, not just the tall count.
+    fn layout_crop(pattern: &str) -> RgbImage {
+        let n = pattern.chars().count() as u32;
+        let mut f = RgbImage::from_pixel(20 * n + 20, 30, Rgb([30, 30, 30]));
+        for (i, ch) in pattern.chars().enumerate() {
+            let x0 = 14 + 20 * i as u32;
+            let (w, ys) = if ch == '.' || ch == ',' {
+                (4, 20..24) // short dot, sitting on the baseline
+            } else {
+                (5, 5..25) // tall glyph
+            };
+            for x in x0..x0 + w {
+                for y in ys.clone() {
+                    f.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        f
+    }
+
+    fn gray_of(f: &RgbImage) -> GrayImage {
+        DynamicImage::ImageRgb8(f.clone()).to_luma8()
+    }
+
+    /// A dark gray crop with bright ink on the LEFT edge column, so a digit may be cut off:
+    /// `crop_is_clipped` is true.
+    fn clipped_gray() -> GrayImage {
+        let mut g = GrayImage::from_pixel(40, 20, image::Luma([30]));
+        for y in 0..20 {
+            g.put_pixel(0, y, image::Luma([255]));
+        }
+        g
+    }
+
+    /// Read `frame`'s `numbers.n` with a reader sized to it.
+    fn read_on(engine: NumbersEngine, template: Option<DigitReader>, frame: &RgbImage) -> Value {
+        read_n(
+            &reader(engine, template, frame.width(), frame.height()),
+            frame,
+        )
+    }
+
+    /// A template `DigitReader` that reads every tall bar of `f` as a `1` (so `bars(n)` → "11..1").
+    fn ones_reader(f: &RgbImage) -> DigitReader {
+        let gray = gray_of(f);
+        let n = segmented_glyph_kinds(&gray, &DigitConfig::default())
+            .map_or(0, |k| k.iter().filter(|&&tall| tall).count());
+        let mut tmpl = Vec::new();
+        harvest_number(&gray, &"1".repeat(n), &mut tmpl);
+        DigitReader::from_templates(tmpl, DigitConfig::default())
+    }
+
+    /// A stub line recognizer that always returns `text` with uniform per-char confidence and margin.
+    fn stub(text: &str, conf: f64, margin: f64) -> StubFinder {
+        let n = text.chars().count();
+        StubFinder {
+            read: LineRead {
+                text: text.to_string(),
+                char_conf: vec![conf; n],
+                char_margin: vec![margin; n],
+            },
+            charset: required_charset(&[
+                NumberFormat::Chips,
+                NumberFormat::Money,
+                NumberFormat::Bb,
+            ]),
+        }
+    }
+
+    /// A reader with one `Bright` number slot `n` covering the whole `w`×`h` frame.
+    fn reader(engine: NumbersEngine, template: Option<DigitReader>, w: u32, h: u32) -> StateReader {
+        StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            cards_engine: CardsEngine::Template,
+            numbers_engine: engine,
+            number_reader: template,
+            number_slots: vec![(
+                "n".to_string(),
+                RegionInfo { x: 0, y: 0, w, h },
+                NumStyle::Bright,
+            )],
+            italic_number_reader: None,
+            upright_number_reader: None,
+            italic_prep: ItalicPrep::default(),
+            seats: vec![],
+            hole_slots: vec![],
+            board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
+            ui: None,
+        }
+    }
+
+    fn slot(format: NumberFormat) -> SlotNum {
+        SlotNum { format }
+    }
+
+    fn neural(trust: Trust, model: StubFinder, slot: SlotNum) -> NumbersEngine {
+        let mut slots = HashMap::new();
+        slots.insert("n".to_string(), slot);
+        NumbersEngine::Neural {
+            model: Box::new(model),
+            trust,
+            slots,
+        }
+    }
+
+    /// The `numbers.n` entry of a read of `frame`.
+    fn read_n(r: &StateReader, frame: &RgbImage) -> Value {
+        r.read_from_rgb(frame)["numbers"]["n"].clone()
+    }
+
+    // ---- contract: the template engine is byte-identical --------------------
+
+    #[test]
+    fn the_template_engine_numbers_json_is_unchanged() {
+        let f = bars(3);
+        let r = reader(NumbersEngine::Template, Some(ones_reader(&f)), 80, 30);
+        let got = read_n(&r, &f);
+        // exact shape/value, with NO `precision` or engine field added on the template path
+        assert_eq!(
+            got,
+            json!({"value": 111.0, "text": "111", "reliable": true})
+        );
+        assert!(got.get("precision").is_none(), "{got}");
+    }
+
+    // ---- shadow: emit the template value, never the neural one --------------
+
+    #[test]
+    fn shadow_emits_the_template_value_despite_a_disagreeing_neural() {
+        let f = bars(3);
+        let template = read_n(
+            &reader(NumbersEngine::Template, Some(ones_reader(&f)), 80, 30),
+            &f,
+        );
+        // the neural read says something else, but shadow must emit the template value byte-for-byte
+        let engine = neural(
+            Trust::Shadow,
+            stub("999", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let shadow = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(shadow, template);
+        assert_eq!(shadow["value"], json!(111.0));
+        assert!(shadow.get("precision").is_none(), "{shadow}");
+    }
+
+    // ---- agree: value only on a match; veto, never add ----------------------
+
+    #[test]
+    fn agree_emits_only_when_the_readers_match() {
+        let f = bars(3);
+        // agree → the shared value
+        let engine = neural(
+            Trust::Agree,
+            stub("111", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], json!(111.0));
+        assert_eq!(got["reliable"], json!(true));
+
+        // disagree → null (neural vetoes)
+        let engine = neural(
+            Trust::Agree,
+            stub("205", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], Value::Null);
+
+        // template silent → null (neural may never ADD a value the template did not have)
+        let engine = neural(
+            Trust::Agree,
+            stub("111", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, None, 80, 30), &f);
+        assert_eq!(got["value"], Value::Null);
+    }
+
+    /// final-review fix: `agree` must also reject a CLIPPED crop (L1), like `solo`. A clipped number
+    /// can read as a confident wrong one, and both readers can truncate it to the SAME wrong string —
+    /// which would otherwise satisfy `agree`. The clip check makes `agree` abstain → null. Strictly
+    /// fail-closed: it only ever WITHHOLDS a value, never adds one.
+    #[test]
+    fn agree_abstains_on_a_clipped_crop_even_when_the_readers_match() {
+        let read = number_read::LineRead {
+            text: "99".to_string(),
+            char_conf: vec![0.9, 0.9],
+            char_margin: vec![0.5, 0.5],
+        };
+        let template = NumberReading {
+            value: Some(99.0),
+            text: "99".to_string(),
+            reliable: true,
+        };
+        // clipped crop → abstain, though neural and template agree on "99"
+        let clipped = clipped_gray();
+        assert!(number_read::crop_is_clipped(&clipped));
+        let got = agree_number_json(&read, &clipped, Some(&template), NumberFormat::Chips);
+        assert_eq!(got["value"], Value::Null, "clipped must abstain: {got}");
+        // control: the SAME matching readers on a CLEAN crop do agree → the clip is what withholds
+        let clean = gray_of(&blank());
+        assert!(!number_read::crop_is_clipped(&clean));
+        let got = agree_number_json(&read, &clean, Some(&template), NumberFormat::Chips);
+        assert_eq!(got["value"], json!(99.0), "clean must agree: {got}");
+    }
+
+    // ---- solo: neural value on a clean read; no silent template fallback -----
+
+    #[test]
+    fn solo_emits_the_neural_value_when_the_gate_passes() {
+        let f = bars(3);
+        let engine = neural(
+            Trust::Solo,
+            stub("205", 0.9, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        // template silent: the solo value rests on L0-L3 alone
+        let got = read_n(&reader(engine, None, 80, 30), &f);
+        assert_eq!(got["value"], json!(205.0));
+        assert_eq!(got["reliable"], json!(true));
+        assert_eq!(got["precision"], json!(0.0));
+    }
+
+    #[test]
+    fn solo_a_disagreeing_template_forces_null_with_no_fallback() {
+        let f = bars(3);
+        // the neural read is clean (and would pass the gate), but the template disagrees → null,
+        // and NOT the template's own 111 (no fallback).
+        let engine = neural(
+            Trust::Solo,
+            stub("205", 0.9, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], Value::Null);
+        assert_ne!(got["value"], json!(111.0));
+    }
+
+    #[test]
+    fn solo_a_neural_abstain_is_null_never_the_template() {
+        let f = bars(3);
+        // neural text matches the template (so the disagree-veto does NOT fire), but its confidence is
+        // below the floor → L2 abstain. The result is null, never the template's 111 (no fallback).
+        let engine = neural(
+            Trust::Solo,
+            stub("111", 0.1, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], Value::Null, "{got}");
+        assert_ne!(got["value"], json!(111.0));
+    }
+
+    // ---- fix #4+5 (carry #1): an empty slot NEVER fabricates a 0 on the neural path --
+
+    #[test]
+    fn solo_never_fabricates_a_zero_for_an_empty_slot() {
+        // FAIL CLOSED: `empty_is_zero` is NOT honored on the neural path (Phase-2 must first thread
+        // blind status and calibrate the ink floor) — a positively-blank read resolves to null, not 0.
+        let engine = neural(Trust::Solo, stub("", 0.9, 0.9), slot(NumberFormat::Chips));
+        let got = read_n(&reader(engine, None, 80, 30), &blank());
+        assert_eq!(got["value"], Value::Null, "{got}");
+
+        // an empty read on an INKED crop is also null (a failed read, Unreadable) — never a 0
+        let engine = neural(Trust::Solo, stub("", 0.9, 0.9), slot(NumberFormat::Chips));
+        let got = read_n(&reader(engine, None, 80, 30), &bars(3));
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    // ---- carry #2: an abbreviated amount keeps its precision on the neural path
+
+    #[test]
+    fn solo_carries_precision_for_an_abbreviated_amount() {
+        // "1.2M" segments to tall, separator, tall, tall — the layout matches the predicted kinds
+        let f = layout_crop("1.2M");
+        let engine = neural(
+            Trust::Solo,
+            stub("1.2M", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], json!(1_200_000.0));
+        assert_eq!(got["reliable"], json!(true));
+        // the imprecision is visible, so a consumer cannot size a raise off it
+        assert_eq!(got["precision"], json!(50_000.0));
+    }
+
+    // ---- fix #1: a dropped/added decimal separator must not pass the gate ----
+
+    #[test]
+    fn solo_rejects_a_dropped_decimal_separator() {
+        // screen shows "12.50"; the neural read lost the point → "1250", a 100x error. The tall-glyph
+        // count matches (4 vs 4), so only a SEPARATOR-aware witness catches it.
+        let f = layout_crop("12.50");
+        let engine = neural(
+            Trust::Solo,
+            stub("1250", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    #[test]
+    fn solo_accepts_a_matching_decimal_separator() {
+        // the same crop, read correctly as "12.50" → the separator position agrees → emit
+        let f = layout_crop("12.50");
+        let engine = neural(
+            Trust::Solo,
+            stub("12.50", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], json!(12.50), "{got}");
+        assert_eq!(got["reliable"], json!(true));
+    }
+
+    // ---- carry #5: an Unavailable structure witness is not a pass -----------
+
+    #[test]
+    fn solo_an_unavailable_structure_witness_does_not_pass() {
+        // L0-L2 pass, but the crop will not segment cleanly → L3 Unavailable (NOT a pass) → null
+        let engine = neural(
+            Trust::Solo,
+            stub("205", 0.9, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, None, 80, 30), &wide_block());
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    // ---- parsing: env override, conservation tol, table_chips ---------------
+
+    #[test]
+    fn the_environment_supplies_the_numbers_engine_and_model() {
+        let spec = json!({"digits_dir": "d"});
+        let with = |spec: &Value, vars: &[(&str, &str)]| {
+            numbers_with_env(spec.as_object().unwrap(), |k| {
+                vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string())
+            })
+        };
+        let neural = with(&spec, &[("KESTREL_NUMBERS_ENGINE", "neural")]);
+        assert_eq!(neural.get("engine").and_then(Value::as_str), Some("neural"));
+        // it overrides the file, both ways
+        let mut yaml = spec.clone();
+        yaml["engine"] = json!("neural");
+        yaml["model"] = json!("m.onnx");
+        let off = with(&yaml, &[("KESTREL_NUMBERS_ENGINE", "template")]);
+        assert_eq!(off.get("engine").and_then(Value::as_str), Some("template"));
+        let m = with(&yaml, &[("KESTREL_NUMBERS_MODEL", "mine.onnx")]);
+        assert_eq!(m.get("model").and_then(Value::as_str), Some("mine.onnx"));
+        // unset or empty: the file stands
+        for vars in [&[][..], &[("KESTREL_NUMBERS_ENGINE", "")][..]] {
+            assert_eq!(Value::Object(with(&yaml, vars)), yaml);
+        }
+    }
+
+    #[test]
+    fn a_bad_conservation_tol_is_refused_at_load() {
+        let m = json!({"numbers": {"conservation_tol": -0.5}});
+        let why = StateReader::from_transport(m.as_object().unwrap(), "t")
+            .err()
+            .unwrap_or_default();
+        assert!(why.contains("conservation_tol"), "{why}");
+        let m = json!({"numbers": {"conservation_tol": "x"}});
+        assert!(StateReader::from_transport(m.as_object().unwrap(), "t").is_err());
+    }
+
+    #[test]
+    fn table_chips_must_be_a_slot_name() {
+        let m = json!({"numbers": {"table_chips": 5}});
+        let why = StateReader::from_transport(m.as_object().unwrap(), "t")
+            .err()
+            .unwrap_or_default();
+        assert!(why.contains("table_chips"), "{why}");
+    }
+
+    /// fix #3 (act guard): a neural reader at solo/agree trust sets the money value a consumer could
+    /// size a bet from; a connector that can ACT on it (a `control` section) must not pair with that
+    /// until there is an act-level confirm (Phase-2). Refused at LOAD, naming the conflict. shadow
+    /// emits the TEMPLATE value, so it may always pair with a control section.
+    #[cfg(feature = "neural-reader")]
+    #[test]
+    fn a_neural_reader_that_can_act_is_refused_at_load() {
+        let control = json!({"targets": {"fold": [0, 0, 1, 1]}});
+        let why = |trust: &str, with_control: bool| {
+            let mut m = json!({"numbers": {"engine": "neural", "trust": trust}});
+            if with_control {
+                m["control"] = control.clone();
+            }
+            StateReader::from_transport(m.as_object().unwrap(), "t")
+                .err()
+                .unwrap_or_default()
+        };
+        // solo/agree + a control section → refused up front, naming the act conflict
+        for trust in ["solo", "agree"] {
+            assert!(
+                why(trust, true).contains("must not drive an action"),
+                "{trust} + control should be refused, got {:?}",
+                why(trust, true)
+            );
+        }
+        // the SAME trust with no control section passes the guard (next error is the missing dir)
+        assert!(!why("solo", false).contains("must not drive an action"));
+        // shadow emits the template value, so it may pair with a control section
+        assert!(!why("shadow", true).contains("must not drive an action"));
+    }
+
+    /// Feature-off: a `neural` numbers spec refuses to load at EVERY trust level (no silent degrade
+    /// to the template reader — a wrong amount is direct EV loss). Mirrors the card-path hard refuse.
+    #[cfg(not(feature = "neural-reader"))]
+    #[test]
+    fn a_feature_off_build_refuses_a_neural_numbers_spec() {
+        for trust in ["shadow", "agree", "solo"] {
+            let m = json!({"numbers": {"engine": "neural", "trust": trust}});
+            let why = StateReader::from_transport(m.as_object().unwrap(), "t")
+                .err()
+                .unwrap_or_default();
+            assert!(why.contains("neural-reader"), "{trust}: {why}");
         }
     }
 }

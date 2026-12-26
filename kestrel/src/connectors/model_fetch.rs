@@ -76,6 +76,7 @@ pub fn check_transport_paths(transport: &serde_json::Value) -> Result<(), String
         (
             "numbers",
             &[
+                "model",
                 "digits_dir",
                 "italic_digits_dir",
                 "upright_white_digits_dir",

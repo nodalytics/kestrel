@@ -243,6 +243,17 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
                 url_host(url).unwrap_or_else(|| "a card model url that cannot be read".into()),
             );
         }
+        // a NUMBER model named by URL is fetched the same way: disclose its host too
+        if let Some(url) = tr
+            .get("numbers")
+            .and_then(|numbers| numbers.get("model"))
+            .and_then(|model| model.get("url"))
+            .and_then(Value::as_str)
+        {
+            c.hosts.push(
+                url_host(url).unwrap_or_else(|| "a number model url that cannot be read".into()),
+            );
+        }
     } else {
         let ws = value_str(tr, "websocket", "")?; // default worked out first, as the C++ argument is
         let base = value_str(tr, "base_url", &ws)?;
@@ -1428,6 +1439,25 @@ fields:
         );
         assert_eq!(remote[0], local[0]);
         assert_eq!(remote[1..], ["models.example:8443".to_string()]);
+    }
+
+    /// A NUMBER model named by URL is downloaded from there too, so `kestreld check` must name that
+    /// host (credentials, path and query stripped) — just as it does for a card model.
+    #[test]
+    fn a_number_model_url_is_disclosed_as_a_host() {
+        let hosts = |model: &str| {
+            let numbers = format!("type: desktop\n  numbers: {{model: {model}}}");
+            let yaml = DESKTOP_YAML.replace("type: desktop", &numbers);
+            assert_ne!(yaml, DESKTOP_YAML);
+            load_yaml(&yaml).unwrap().hosts
+        };
+        let local = hosts(r#""numbers.onnx""#);
+        assert_eq!(local.len(), 1, "{local:?}");
+        let remote = hosts(
+            r#"{url: "https://user:s3cret@weights.example:9443/n.onnx?sig=s3cret", sha256: "00"}"#,
+        );
+        assert_eq!(remote[0], local[0]);
+        assert_eq!(remote[1..], ["weights.example:9443".to_string()]);
     }
 
     /// `observe_only` is rejected on a transport that cannot enforce it (HTTP), so it can never give
