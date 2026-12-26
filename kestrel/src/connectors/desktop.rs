@@ -1875,12 +1875,16 @@ impl StateReader {
             }
             #[cfg(not(feature = "neural-reader"))]
             (Some(_), _) => {
-                eprintln!(
-                    "{name}: cards.engine is neural but this build has no neural-reader; \
-                     using the templates"
-                );
+                // Refuse, do NOT fall back. The template reader has none of the neural path's
+                // corroboration/stability guards and is the reader with known confident-wrong
+                // board reads; silently serving it to a connector that asked for `neural` would
+                // put the unguarded reader on real money behind a single stderr line. Fail loud.
                 let _ = corroboration;
-                CardsEngine::Template
+                return Err(format!(
+                    "{name}: cards.engine is `neural` but this build has no neural-reader feature; \
+                     refusing to fall back to the unguarded template reader \
+                     (rebuild with --features neural-reader, or set cards.engine: template)"
+                ));
             }
             _ => CardsEngine::Template,
         };
@@ -3133,6 +3137,44 @@ mod shape_tests {
             with.is_ok(),
             "the opt-in must let the incomplete pot reader build: {:?}",
             with.err()
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "neural-reader"))]
+    fn from_transport_refuses_neural_engine_without_the_feature() {
+        // A build without `neural-reader` that is handed `cards.engine: neural` must REFUSE to
+        // load, not silently fall back to the bare template reader. The template reader has no
+        // corroboration or stability safety and is exactly the reader with known confident-wrong
+        // board reads; an operator who chose `neural` for its guards would otherwise get the
+        // unguarded reader on real money with only a stderr line to warn them. The default and
+        // release builds have no `neural-reader` feature, so this is the live-path case.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate dir has a parent (the repo root)");
+        let ranks = root.join("connectors/acr-desktop/templates/ranks");
+        let suits = root.join("connectors/acr-desktop/templates/suits");
+        if !ranks.is_dir() || !suits.is_dir() {
+            return; // templates not present in this build tree — don't false-fail
+        }
+        let m = json!({
+            "cards": {
+                "engine": "neural",
+                "model": "cards.onnx",
+                "ranks_dir": ranks.to_str().unwrap(),
+                "suits_dir": suits.to_str().unwrap(),
+                "hole_band": [594, 548, 134, 72],
+                "board_band": [432, 320, 412, 110],
+            },
+            "hole": ["hole1", "hole2"],
+            "board": ["board1", "board2", "board3", "board4", "board5"],
+        });
+        let got = StateReader::from_transport(m.as_object().unwrap(), "t");
+        let refused = matches!(&got, Err(e) if e.contains("neural-reader"));
+        assert!(
+            refused,
+            "a feature-off build must refuse cards.engine: neural, not fall back (err: {:?})",
+            got.err()
         );
     }
 
