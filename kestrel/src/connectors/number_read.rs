@@ -180,6 +180,41 @@ pub fn classify_slot(text: &str, fmt: NumberFormat) -> SlotState {
     }
 }
 
+/// A slot's `(value, reliable)`. Only an amount has a value, plus a positively empty slot that
+/// reads as zero (`empty_is_zero`); a blind seat's posted chips are never fabricated as zero.
+pub fn resolve_slot_value(
+    state: &SlotState,
+    empty_is_zero: bool,
+    is_blind: bool,
+) -> (Option<f64>, bool) {
+    match state {
+        SlotState::Amount(amount) => (Some(amount.value), true),
+        SlotState::Empty if empty_is_zero && !is_blind => (Some(0.0), true),
+        // a status label is not an amount
+        SlotState::Empty
+        | SlotState::AllIn
+        | SlotState::SittingOut
+        | SlotState::Obscured
+        | SlotState::Unreadable => (None, false),
+    }
+}
+
+/// Chip conservation: whether the stacks and the pot add up to `table_chips` within `tol`. It only
+/// confirms, so any missing value is `false`.
+pub fn conservation_ok(
+    stacks: &[Option<f64>],
+    pot: Option<f64>,
+    table_chips: Option<f64>,
+    tol: f64,
+) -> bool {
+    let (Some(pot), Some(table_chips)) = (pot, table_chips) else {
+        return false;
+    };
+    let seated: Option<f64> = stacks.iter().copied().sum();
+    // no seats at all is missing data, even if the pot alone matches
+    !stacks.is_empty() && seated.is_some_and(|sum| (sum + pot - table_chips).abs() <= tol)
+}
+
 /// What a recognizer read from a crop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineRead {
@@ -519,6 +554,7 @@ mod tests {
         preprocess_line, required_charset, structure_witness, to_logits, vocab_from_dict, Amount,
         LineRead, NumberFinder, NumberFormat, ParseReject, SlotState, StubFinder, Witness,
     };
+    use super::{conservation_ok, resolve_slot_value};
     use image::{GrayImage, Luma};
     use std::collections::BTreeSet;
 
@@ -965,5 +1001,65 @@ mod tests {
         // a dropped digit
         assert_eq!(structure_witness(3, Some(2)), Witness::Fail);
         assert_eq!(structure_witness(3, None), Witness::Unavailable);
+    }
+
+    #[test]
+    fn conservation_confirms_only_a_complete_matching_total() {
+        let stacks = [Some(100.0), Some(400.0), Some(1000.0)];
+        assert!(conservation_ok(&stacks, Some(0.0), Some(1500.0), 0.0));
+        assert!(conservation_ok(&stacks, Some(1.0), Some(1500.0), 1.0));
+        // a mismatch either way
+        assert!(!conservation_ok(&stacks, Some(50.0), Some(1500.0), 0.0));
+        assert!(!conservation_ok(&stacks, Some(0.0), Some(1600.0), 1.0));
+    }
+
+    #[test]
+    fn conservation_never_confirms_on_missing_values() {
+        let full = [Some(100.0), Some(400.0), Some(1000.0)];
+        // the known seats alone reach the total, yet the unknown one still blocks
+        let gap = [Some(500.0), Some(1000.0), None];
+        assert!(!conservation_ok(&gap, Some(0.0), Some(1500.0), 0.0));
+        assert!(!conservation_ok(&full, None, Some(1500.0), 0.0));
+        assert!(!conservation_ok(&full, Some(0.0), None, 0.0));
+        // no seats read at all is not a complete table
+        assert!(!conservation_ok(&[], Some(1500.0), Some(1500.0), 0.0));
+    }
+
+    #[test]
+    fn only_an_empty_non_blind_zeroing_slot_reads_as_zero() {
+        let empty = SlotState::Empty;
+        assert_eq!(resolve_slot_value(&empty, true, false), (Some(0.0), true));
+        // the same slot, unreadable, stays null
+        let unreadable = SlotState::Unreadable;
+        assert_eq!(resolve_slot_value(&unreadable, true, false), (None, false));
+        // a posted blind is never fabricated away
+        assert_eq!(resolve_slot_value(&empty, true, true), (None, false));
+        assert_eq!(resolve_slot_value(&empty, false, false), (None, false));
+        assert_eq!(resolve_slot_value(&empty, false, true), (None, false));
+    }
+
+    #[test]
+    fn only_an_amount_or_a_zeroing_empty_has_a_value() {
+        let amount = classify_slot("1,500", Chips);
+        for (empty_is_zero, is_blind) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            assert_eq!(
+                resolve_slot_value(&amount, empty_is_zero, is_blind),
+                (Some(1500.0), true)
+            );
+            for state in [
+                SlotState::Unreadable,
+                SlotState::Obscured,
+                SlotState::AllIn,
+                SlotState::SittingOut,
+            ] {
+                assert_eq!(
+                    resolve_slot_value(&state, empty_is_zero, is_blind),
+                    (None, false),
+                    "{state:?}"
+                );
+            }
+        }
     }
 }
