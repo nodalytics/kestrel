@@ -10,6 +10,7 @@ use std::time::Duration;
 use rayon::prelude::*;
 use serde_json::Value;
 
+use kestrel::connectors::advisory::{advice_line, observe_requested};
 use kestrel::connectors::behaviour::soft_play;
 use kestrel::connectors::connector::{
     install_connector, load_connector, load_connectors, remove_connector,
@@ -57,7 +58,8 @@ fn usage() -> i32 {
                      table connectors (codec structured): --model <9-max model folder> [--tournaments N]
                      [--solver none|search|search-robust|search-exploit] [--search-samples 1024]
                      [--db FILE|off]   (every hand also goes into kestrel.db)
-                     [--observe on|off]   (paper-trading: advise moves + log them, never execute; no desktop input)
+                     [--observe on|off]   (paper-trading: advise moves + log them, never execute; no desktop input;
+                      always on for a connector with observe_only: true)
                      [--collude none|concede]   (co-seat collusion: concede = a hand strictly behind a
                      co-seated Kestrel's pinned hand commits no more chips, check if free; docs/gossip.md)
        kestreld grind CONNECTOR --dry-run | --live [--arm]   game-selection auto-pilot: scan the lobby,
@@ -1146,6 +1148,8 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
         if plan.out_dir.is_empty() {
             return Ok(usage());
         }
+        // a connector pinned to reads can only advise: say so instead of staying silent
+        plan.observe = observe_requested(&spec.raw, plan.observe);
         let opponents = OpponentBook::new(&format!("{}/opponents.json", plan.out_dir));
         if !db_path.is_empty() {
             match Store::open(&db_path) {
@@ -1216,6 +1220,15 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                 }
                 if e["type"] == "tournament" {
                     println!("tournament {}: place {}", e["tournaments"], e["place"]);
+                    let _ = std::io::stdout().flush();
+                }
+                if e["type"] == "decision" && e["observe"] == true {
+                    println!("{}", advice_line(&e));
+                    let _ = std::io::stdout().flush();
+                }
+                if e["type"] == "waiting" {
+                    let why = e["reason"].as_str().unwrap_or("");
+                    println!("WAITING (no new advice): {why}");
                     let _ = std::io::stdout().flush();
                 }
             });
