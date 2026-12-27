@@ -1334,7 +1334,7 @@ fn effective_mode(observe_only: bool, requested: RunMode) -> RunMode {
 /// `load_connector` rejects a malformed value outright so a user gets a clear error; this keeps the
 /// transport safe even when built directly from a spec that skipped that check — the read-only
 /// capture example, or the dry-run path.
-fn observe_only_flag(raw: &Value) -> bool {
+pub(super) fn observe_only_flag(raw: &Value) -> bool {
     match raw.get("observe_only") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -2863,7 +2863,7 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 }
 
 /// advance the tracker with this frame and write its outputs back into the doc ADDITIVELY: `hand`
-/// (string|null), `actions` (array), and each `players[i].start_stack` set to the frozen pre-blind
+/// (string|null), `actions` (array), `tracker` (its verdict, for the advisory output), and each `players[i].start_stack` set to the frozen pre-blind
 /// value (null until a clean hand). Nothing else in the doc changes.
 ///
 /// Two money-safety invariants (security review):
@@ -2877,11 +2877,21 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
     // an unknown board would parse as an empty one, i.e. pre-flop: the tracker does not see it
-    let outcome = if board_unknown(doc) {
+    let unknown = board_unknown(doc);
+    let outcome = if unknown {
         tracker.skip_frame()
     } else {
         tracker.observe(&FrameState::parse(doc))
     };
+    // why there is or is not a hand, for the advisory output
+    doc["tracker"] = json!(match outcome {
+        _ if unknown => "board_unread",
+        FrameOutcome::NewHand => "new_hand",
+        FrameOutcome::Reconciled => "reconciled",
+        FrameOutcome::Inconclusive => "inconclusive",
+        FrameOutcome::Failed => "failed",
+        FrameOutcome::NoHand => "no_hand",
+    });
     if matches!(outcome, FrameOutcome::NewHand | FrameOutcome::Reconciled) {
         // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
         // hand/actions the session may act on.
@@ -4116,6 +4126,25 @@ mod observe_tests {
         // without it, the requested mode is honoured unchanged.
         assert_eq!(effective_mode(false, RunMode::Live), RunMode::Live);
         assert_eq!(effective_mode(false, RunMode::DryRun), RunMode::DryRun);
+    }
+
+    #[test]
+    fn the_tracker_verdict_is_recorded_in_the_doc() {
+        // advisory mode says WHY there is no hand, so the doc has to carry the verdict
+        let mut tracker = HandTracker::default();
+        let mut doc = json!({});
+        emit_tracker(&mut doc, &mut tracker);
+        assert_eq!(doc["hand"], Value::Null);
+        assert!(
+            matches!(
+                doc["tracker"].as_str(),
+                Some("no_hand" | "inconclusive" | "failed")
+            ),
+            "{doc}"
+        );
+        let mut doc = json!({"board": null});
+        emit_tracker(&mut doc, &mut tracker);
+        assert_eq!(doc["tracker"], json!("board_unread"));
     }
 
     #[test]
