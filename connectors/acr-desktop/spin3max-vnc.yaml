@@ -246,7 +246,8 @@ fields:
   hole: /hole
   board: /board
   # sb/bb/ante are NOT mapped: the spin client never shows the blinds, so the tracker derives them
-  # (derive_blinds_from_bets) and bakes the blind posts into the action log below.
+  # (derive_blinds_from_bets) and the session takes them from it (tracker_blinds in the state doc).
+  # They are unknown, and no advice is given, for a hand where a blind post left its seat all-in.
   button: /button      # seat id of the dealer button (from ui.button)
   to_act: /to_act      # true when the action bar shows it is hero's turn (from ui.to_act)
   finished: /finished  # true when the hand-finished banner shows (from ui.finished)

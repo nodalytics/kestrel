@@ -97,6 +97,8 @@ enum CleanStart {
         bb: f64,
         n: usize,
         derived: bool,
+        /// derived from a post that left its seat all-in: it may be short of the level
+        short_post: bool,
     },
     /// the deal could not be fully verified — a felt read was missing/partial, or (heads-up and
     /// derived) there was no usable blind anchor to reconcile the two blind bets against.
@@ -186,6 +188,9 @@ pub struct HandTracker {
     /// level is established. Preserved across `drop_hand` (a within-hand invalidation does not change
     /// the table's blind level); cleared by `reset` (a fresh tracker / new table).
     blind_anchor: Option<(f64, f64)>,
+    /// the tracked hand's `(sb, bb)`, as read or derived at its clean start; `None` when a derived one
+    /// came from an all-in post, which does not show the level
+    hand_blinds: Option<(f64, f64)>,
     /// the verdict on the most recently observed frame (for the act path's positive-reconciliation
     /// gate; see `FrameOutcome`).
     last_outcome: FrameOutcome,
@@ -234,6 +239,7 @@ impl Default for HandTracker {
             chip_tol: DEFAULT_CHIP_TOL,
             derive_blinds: false,
             blind_anchor: None,
+            hand_blinds: None,
             last_outcome: FrameOutcome::NoHand,
             corroborated_out: BTreeSet::new(),
             out_streak: BTreeMap::new(),
@@ -321,8 +327,15 @@ impl HandTracker {
                     self.drop_hand();
                     FrameOutcome::Inconclusive
                 }
-                CleanStart::Fresh { sb, bb, n, derived } => {
+                CleanStart::Fresh {
+                    sb,
+                    bb,
+                    n,
+                    derived,
+                    short_post,
+                } => {
                     self.begin_hand(frame);
+                    self.hand_blinds = (!short_post).then_some((sb, bb));
                     // Refresh the carried blind anchor from a NON-CIRCULAR source only: a read-blind
                     // deal (any `n`), or a DERIVED MULTIWAY (`n >= 3`) deal whose non-blind witness
                     // validated the derivation. A derived HEADS-UP fresh deal was itself reconciled
@@ -629,7 +642,17 @@ impl HandTracker {
         }
         let ante_total = f.ante.unwrap_or(0.0) * n as f64;
         if (sum + ante_total - pot).abs() <= tol {
-            CleanStart::Fresh { sb, bb, n, derived }
+            let short_post = derived
+                && [sb_idx, bb_idx]
+                    .iter()
+                    .any(|&i| dealt[i].stack.is_none_or(|s| s <= 0.0));
+            CleanStart::Fresh {
+                sb,
+                bb,
+                n,
+                derived,
+                short_post,
+            }
         } else {
             CleanStart::Fail
         }
@@ -961,6 +984,11 @@ impl HandTracker {
         } else {
             None
         }
+    }
+
+    /// The tracked hand's `(sb, bb)`, or `None` when no hand is tracked or the level is not known.
+    pub fn blinds(&self) -> Option<(f64, f64)> {
+        self.hand_blinds.filter(|_| self.started)
     }
 
     /// The current hand's inferred action log, in order.

@@ -1513,8 +1513,17 @@ pub fn run_ninemax_session(
             }
         }
         sp.button = id_of(&at(&r, &fields, "button")?);
-        sp.sb = num(&at(&r, &fields, "sb")?, 0.0);
-        sp.bb = num(&at(&r, &fields, "bb")?, 0.0);
+        // the hand tracker's blinds (read or derived) before a mapped field; 0 when neither has them
+        let blind = |k: &str| -> Result<f64, String> {
+            let v = get(get(&r, "tracker_blinds"), k);
+            Ok(if v.is_null() {
+                num(&at(&r, &fields, k)?, 0.0)
+            } else {
+                num(v, 0.0)
+            })
+        };
+        sp.sb = blind("sb")?;
+        sp.bb = blind("bb")?;
         sp.ante = num(&at(&r, &fields, "ante")?, 0.0);
         // what the model is given, so a read that became 0 or a seat left out shows in the advice
         let mut inputs = ModelInputs {
