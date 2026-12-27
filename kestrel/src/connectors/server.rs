@@ -1836,7 +1836,10 @@ fn table_thread(
                     ev["luck"] = luck_estimate(&s.luck, 1).to_json();
                 }
             }
-            s.state = ev.clone();
+            // "waiting" is a note, not the table's state: the panel keeps the last state it can draw
+            if e["type"] != "waiting" {
+                s.state = ev.clone();
+            }
             update_score(&mut s, &e)
         };
         c2.hub.publish(ev);
