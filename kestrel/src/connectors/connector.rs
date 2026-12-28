@@ -1315,6 +1315,39 @@ fields:
         );
     }
 
+    /// Regression guard on the SHIPPED data file: connectors/acr-desktop/spin3max.yaml is the
+    /// desktop (in-guest / local-capture) PLAY connector. It must load as a playable structured
+    /// connector, not regress to the codec-less read-only scaffold that `kestreld check`/`play`
+    /// reject with "no codec". Also pins the money-safety invariants the file must keep: the
+    /// in-guest desktop transport and the fail-closed `observe_only`.
+    #[test]
+    fn shipped_desktop_spin3max_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../connectors/acr-desktop/spin3max.yaml"
+        );
+        let c = load_connector(path).expect(
+            "shipped connectors/acr-desktop/spin3max.yaml must load as a playable connector",
+        );
+        assert_eq!(
+            c.codec, "structured",
+            "desktop spin3max must declare a structured codec, not the read-only scaffold"
+        );
+        assert_eq!(c.name, "acr-spin3max");
+        assert_eq!(c.variant, "nlhe");
+        assert_eq!(c.players, 3);
+        assert_eq!(
+            c.raw["transport"]["type"].as_str(),
+            Some("desktop"),
+            "must use the in-guest desktop transport"
+        );
+        assert_eq!(
+            c.raw.get("observe_only").and_then(|v| v.as_bool()),
+            Some(true),
+            "must stay observe_only (fail-closed reads)"
+        );
+    }
+
     /// An `op` route must NOT be a back door around the HTTP/WS route checks on an ordinary
     /// connector: it is rejected unless the transport is desktop/vnc.
     #[test]
