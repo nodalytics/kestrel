@@ -17,7 +17,7 @@ use kestrel::connectors::connector::{
 use kestrel::connectors::json_util::dump_indent1;
 use kestrel::connectors::opponents::OpponentBook;
 use kestrel::connectors::server::{hu_model_for, hu_packs, pack_label, serve, ServeOptions};
-use kestrel::connectors::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
+use kestrel::connectors::session::{run_mtt_session, run_session, OnEvent, SessionPlan};
 use kestrel::connectors::store::Store;
 use kestrel::core::buckets::buckets_init;
 use kestrel::core::headsup::HUBlueprint;
@@ -1067,7 +1067,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                             solver: "none".into(),
                             ..SessionPlan::default()
                         };
-                        run_ninemax_session(&spec, &plan, &net, None, None, None).map(|_| ())
+                        run_mtt_session(&spec, &plan, &net, None, None, None).map(|_| ())
                     })
                 };
                 let outcomes = run_live(
@@ -1219,7 +1219,7 @@ fn connector_command(args: &[String]) -> Result<i32, String> {
                     let _ = std::io::stdout().flush();
                 }
             });
-            let sum = run_ninemax_session(
+            let sum = run_mtt_session(
                 &spec,
                 &plan,
                 &net,

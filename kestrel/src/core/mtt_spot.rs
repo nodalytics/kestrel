@@ -1,7 +1,7 @@
 //! A spot at any 2-9 handed table, described the way a platform sees it, replayed into Kestrel's table so a 9-max
 //! network can decide (`ninemax_spot.cpp`): seats placed by position from the button, chips rescaled to Kestrel's big
 //! blind, every bet replayed at its own size, and the answer turned back into the platform's chips. With a search
-//! config, it searches at decision time (ninemax_search.rs) before the flop and in pots of at most three players.
+//! config, it searches at decision time (mtt_search.rs) before the flop and in pots of at most three players.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -13,8 +13,8 @@ use super::json_util::{at, get_f64, get_str, items, type_name, value_bool, value
 use super::buckets::bucket_of;
 use super::headsup::card_from;
 use super::icm::{field_icm, FieldIcm};
+use super::mtt_search::{mtt_search, OppDecision, OpponentTilt, SearchConfig};
 use super::net::{embed_hidden, features, start_equity, strength, Net, TourneyCtx};
-use super::ninemax_search::{ninemax_search, OppDecision, OpponentTilt, SearchConfig};
 use super::play_rules::{
     apply_bluffer_read, apply_mined_rules, apply_play_rules, apply_shove_read, apply_station_read,
     is_bluffer, is_station,
@@ -372,7 +372,7 @@ const EARLY_SHOVE_BB: f64 = 15.0;
 
 /// the advice for a spot. Err where the C++ throws (a bad card, a model the table cannot take); a spot that cannot be
 /// replayed is advice with `error` set, as the C++ returns it
-pub fn ninemax_decide(
+pub fn mtt_decide(
     net: &Net,
     sp: &NMSpot,
     search: Option<&SearchConfig>,
@@ -705,7 +705,7 @@ pub fn ninemax_decide(
                 sc.known = kn;
             }
             // a spot search cannot deal: the network's own policy
-            if let Ok(r) = ninemax_search(net, &t, &ctx, &hist, me, [cards[0], cards[1]], bd, &sc) {
+            if let Ok(r) = mtt_search(net, &t, &ctx, &hist, me, [cards[0], cards[1]], bd, &sc) {
                 // keep the blueprint (pre-search) policy to measure how much re-solving moved the
                 // decision; value both policies under the search's own per-action q
                 let blueprint = std::mem::replace(&mut p, r.policy);
