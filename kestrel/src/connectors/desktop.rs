@@ -115,6 +115,8 @@
 use std::collections::HashMap;
 #[cfg(any(feature = "neural-reader", test))]
 use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::Duration;
 
 use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
@@ -279,11 +281,28 @@ struct RustAutoGuiBackend {
     gui: rustautogui::RustAutoGui,
     /// private, owner-only (0700) dir for the screenshot round-trip and debug captures.
     capture_dir: tempfile::TempDir,
+    /// per-keystroke delay when typing, so a fast synthetic burst does not overrun
+    /// the target app and drop characters; env-tunable.
+    key_delay: Duration,
+    /// settle pause after the mouse move, before the click fires.
+    click_delay: Duration,
+    /// mouse-move duration in seconds passed to rustautogui.
+    move_secs: f32,
 }
 
 // The transport is only ever used from a single session thread, so the non-`Send` RustAutoGui
 // handle inside is safe to move across the (single) session boundary.
 unsafe impl Send for RustAutoGuiBackend {}
+
+/// read a u64 env tunable, or `default` if unset or unparseable.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+/// read an f32 env tunable, or `default` if unset or unparseable.
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
 
 impl RustAutoGuiBackend {
     fn new() -> Result<RustAutoGuiBackend, String> {
@@ -293,7 +312,15 @@ impl RustAutoGuiBackend {
             .prefix("kestrel-desktop-")
             .tempdir()
             .map_err(|e| format!("cannot create capture dir: {e}"))?;
-        Ok(RustAutoGuiBackend { gui, capture_dir })
+        Ok(RustAutoGuiBackend {
+            gui,
+            capture_dir,
+            // Pace synthetic input so a fast burst cannot overrun the target app and
+            // silently drop characters (see AGENTS.md); all three are env-tunable.
+            key_delay: Duration::from_millis(env_u64("KESTREL_DESKTOP_KEY_DELAY_MS", 110)),
+            click_delay: Duration::from_millis(env_u64("KESTREL_DESKTOP_CLICK_DELAY_MS", 120)),
+            move_secs: env_f32("KESTREL_DESKTOP_MOVE_SECS", 0.5),
+        })
     }
 }
 
@@ -325,8 +352,10 @@ impl GuiBackend for RustAutoGuiBackend {
 
     fn click_at(&mut self, x: u32, y: u32, button: MouseButton) -> Result<(), String> {
         self.gui
-            .move_mouse_to_pos(x, y, 0.5)
+            .move_mouse_to_pos(x, y, self.move_secs)
             .map_err(|e| format!("cannot move mouse: {e}"))?;
+        // let the pointer settle before clicking so the target registers it
+        sleep(self.click_delay);
         match button {
             MouseButton::Left => self.gui.left_click(),
             MouseButton::Right => self.gui.right_click(),
@@ -336,9 +365,17 @@ impl GuiBackend for RustAutoGuiBackend {
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), String> {
-        self.gui
-            .keyboard_input(text)
-            .map_err(|e| format!("cannot type: {e}"))
+        // Type one character at a time, pausing between keystrokes: a fast synthetic
+        // burst overruns some targets and silently drops characters (see AGENTS.md).
+        // Intended for printable text such as bet amounts. Tunable via
+        // KESTREL_DESKTOP_KEY_DELAY_MS.
+        for ch in text.chars() {
+            self.gui
+                .keyboard_input(&ch.to_string())
+                .map_err(|e| format!("cannot type: {e}"))?;
+            sleep(self.key_delay);
+        }
+        Ok(())
     }
 
     fn scroll(&mut self, dir: ScrollDir, amount: u32) -> Result<(), String> {
