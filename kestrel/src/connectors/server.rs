@@ -1241,7 +1241,7 @@ fn gossip_calibration(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Respon
     };
     let platform = req.param("platform").unwrap_or("").to_string();
     let alpha = req.param("ranges").map(str::to_string);
-    let model = crate::core::ranges::Model::get();
+    let model = crate::core::ranges::Model::get()?;
     if let Some(a) = &alpha {
         model.threshold(a, 0).ok_or("ranges: 0.1 or 0.2")?;
     }
@@ -1267,7 +1267,7 @@ fn gossip_calibration(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Respon
 fn ranges_route(_: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
     let hand = parse_body(req).ok_or("a JSON body: a hand as /v1/gossip/calibration lists them")?;
     let alpha = req.param("alpha").unwrap_or("0.2").to_string();
-    let r = crate::core::ranges::ranges_json(crate::core::ranges::Model::get(), &hand, &alpha)?;
+    let r = crate::core::ranges::ranges_json(crate::core::ranges::Model::get()?, &hand, &alpha)?;
     reply(res, r, 200);
     Ok(())
 }

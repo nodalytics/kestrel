@@ -26,7 +26,7 @@ fn cards(v: &Value) -> Vec<u8> {
 
 #[test]
 fn the_action_model_gives_sklearns_probabilities() {
-    let m = Model::get();
+    let m = Model::get().expect("ranges model loads");
     let v = vectors();
     let mut worst = 0f64;
     for r in v["proba"].as_array().unwrap() {
@@ -46,7 +46,7 @@ fn the_action_model_gives_sklearns_probabilities() {
 
 #[test]
 fn strengths_are_researchs() {
-    let m = Model::get();
+    let m = Model::get().expect("ranges model loads");
     let all = combos();
     for b in Value::as_array(&vectors()["strength"]).unwrap() {
         let board = cards(&b["board"]);
@@ -64,7 +64,7 @@ fn strengths_are_researchs() {
 
 #[test]
 fn posteriors_match_research_hand_by_hand() {
-    let m = Model::get();
+    let m = Model::get().expect("ranges model loads");
     let all = combos();
     let q: Vec<f64> = (0..4).map(|s| m.threshold("0.2", s).unwrap()).collect();
     let (mut snaps, mut covered) = (0, 0);
@@ -153,7 +153,7 @@ fn a_gossip_hand_reads_into_ranges() {
         "shown": {"a": ["Ad", "Kd"]},
         "me": "b", "cards": ["Qs", "Qd"],
     });
-    let m = Model::get();
+    let m = Model::get().expect("ranges model loads");
     let r = ranges_json(m, &hand, "0.2").unwrap();
     let rs = r["ranges"].as_array().unwrap();
     assert_eq!(rs.len(), 2, "{r}"); // b is the reader, not read

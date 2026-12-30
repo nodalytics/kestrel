@@ -186,7 +186,7 @@ impl Model {
             return Model::parse(&text);
         }
         let installed = models_dir.join("ranges-model.json");
-        if installed.exists() {
+        if installed.is_file() {
             let text = std::fs::read_to_string(&installed)
                 .map_err(|e| format!("ranges model {}: {e}", installed.display()))?;
             return Model::parse(&text);
@@ -195,14 +195,19 @@ impl Model {
     }
 
     /// the ranges model: an installed one (see [`Model::load`]) or the shipped default.
-    pub fn get() -> &'static Model {
-        static M: OnceLock<Model> = OnceLock::new();
+    ///
+    /// Resolved and parsed once. A bad installed or overridden model returns `Err` (surfaced by
+    /// the ranges endpoints) instead of panicking, so a malformed file in the models directory
+    /// cannot crash the request path; the compiled-in default always parses.
+    pub fn get() -> Result<&'static Model, String> {
+        static M: OnceLock<Result<Model, String>> = OnceLock::new();
         M.get_or_init(|| {
             let env = std::env::var("KESTREL_RANGES_MODEL").ok();
             let dir = super::models::default_models_dir();
             Model::load(Path::new(&dir), env.as_deref())
-                .expect("ranges model (installed or shipped) parses")
         })
+        .as_ref()
+        .map_err(|e| e.clone())
     }
 
     /// P(fold, check/call, bet/raise) for one feature row, as sklearn's HistGradientBoosting computes it
