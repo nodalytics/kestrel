@@ -522,6 +522,13 @@ enum ReaderSource {
         calibration: String,
         timeout: std::time::Duration,
         token: Option<String>,
+        /// chip tolerance for the money corroboration gate: a reliable template money read farther
+        /// than this from the VLM's aborts the state op. Also the conservation tolerance.
+        money_tol: f64,
+        /// known total chips in play, for the money-conservation gate on the VLM doc. `None` ⇒ the
+        /// conservation sub-gate is skipped (a per-frame total is not generally known; the tracker
+        /// reconciles dynamic per-hand conservation downstream).
+        table_chips: Option<f64>,
     },
 }
 
@@ -605,11 +612,32 @@ fn parse_reader_source(
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+                // a non-finite or negative tolerance would defeat the gate (`|a-b| > NaN` is always
+                // false ⇒ nothing ever vetoes) — reject at load, exactly like the tracker's chip_tol.
+                let money_tol = match reader.get("money_tol") {
+                    None => 0.0,
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| {
+                            format!("{name}: transport.reader.money_tol must be a finite, non-negative number")
+                        })?,
+                };
+                let table_chips = match reader.get("table_chips") {
+                    None => None,
+                    Some(v) => Some(v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(
+                        || {
+                            format!("{name}: transport.reader.table_chips must be a finite, non-negative number")
+                        },
+                    )?),
+                };
                 Ok(ReaderSource::Vlm {
                     endpoint,
                     calibration,
                     timeout: std::time::Duration::from_millis(timeout_ms),
                     token,
+                    money_tol,
+                    table_chips,
                 })
             }
             #[cfg(not(feature = "vlm-reader"))]
@@ -623,6 +651,79 @@ fn parse_reader_source(
         }
         other => Err(format!("{name}: unknown transport.reader.source {other:?}")),
     }
+}
+
+/// The VLM corroboration gate (money-safety). Compares the VLM read against the deterministic
+/// template read of the SAME frame plus the money-conservation invariant, and returns `Err` (the
+/// `state` op abstains) on any disagreement or violation. Reuses the neural seam's consensus shape
+/// (a RELIABLE template vetoes; a template that abstained does not) and `number_read::conservation_ok`.
+///
+/// - Money (`pot`; each seat's `stack`, `bet`): where the template read a value, the VLM must be
+///   within `money_tol` of it.
+/// - Cards (`board`, `hole` by positional slot): where the template read a card, the VLM must read
+///   the same one (the rank-gate idea — a card is trusted only when both agree).
+/// - Conservation: when `table_chips` is known, the VLM's `sum(stack + bet) + pot` must equal it
+///   within `money_tol` (skipped when the total is unknown — the tracker reconciles per hand).
+#[cfg(feature = "vlm-reader")]
+fn corroborate_vlm(
+    vlm: &Value,
+    template: &Value,
+    money_tol: f64,
+    table_chips: Option<f64>,
+) -> Result<(), String> {
+    let v = FrameState::parse(vlm);
+    let t = FrameState::parse(template);
+
+    let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
+        if let (Some(a), Some(b)) = (a, b) {
+            if (a - b).abs() > money_tol {
+                return Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
+                ));
+            }
+        }
+        Ok(())
+    };
+    money_ok("pot", v.pot, t.pot)?;
+    for ts in &t.seats {
+        if let Some(vs) = v.seats.iter().find(|s| s.id == ts.id) {
+            money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
+            money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
+        }
+    }
+
+    let cards_ok = |what: &str, vc: &[String], tc: &[String]| -> Result<(), String> {
+        for (i, t_card) in tc.iter().enumerate() {
+            if t_card.is_empty() {
+                continue; // the template did not read this slot — nothing to corroborate against
+            }
+            if let Some(v_card) = vc.get(i) {
+                if v_card != t_card {
+                    return Err(format!(
+                        "vlm corroboration: {what}[{i}] {v_card} disagrees with template {t_card}"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    cards_ok("board", &v.board, &t.board)?;
+    cards_ok("hole", &v.hole, &t.hole)?;
+
+    if let Some(total) = table_chips {
+        let stacks_plus_bets: Vec<Option<f64>> = v
+            .seats
+            .iter()
+            .map(|s| s.stack.map(|st| st + s.bet.unwrap_or(0.0)))
+            .collect();
+        if !super::number_read::conservation_ok(&stacks_plus_bets, v.pot, Some(total), money_tol) {
+            return Err(format!(
+                "vlm corroboration: money conservation failed \
+                 (sum(stack+bet)+pot != {total} within {money_tol})"
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub struct DesktopTransport {
@@ -1854,17 +1955,30 @@ impl DesktopTransport {
         Ok(None)
     }
 
-    /// Capture one colour frame, write it to a short-lived PNG, and POST its path to the VLM
-    /// sidecar's `/read`. Returns the sidecar's M1 doc, ready for `FrameState::parse`.
+    /// Capture one colour frame, read the whole state through the VLM sidecar, and gate the result
+    /// against the deterministic template reader on the SAME frame (money + card corroboration +
+    /// money-conservation). Returns the sidecar's M1 doc only when the gate passes; a disagreement
+    /// or a conservation violation is an `Err` → the `state` op abstains, never a guessed read.
     #[cfg(feature = "vlm-reader")]
     fn vlm_read_doc(&mut self) -> Result<Value, String> {
-        let (endpoint, calibration, timeout, token) = match &self.reader_source {
+        let (endpoint, calibration, timeout, token, money_tol, table_chips) = match &self
+            .reader_source
+        {
             ReaderSource::Vlm {
                 endpoint,
                 calibration,
                 timeout,
                 token,
-            } => (endpoint.clone(), calibration.clone(), *timeout, token.clone()),
+                money_tol,
+                table_chips,
+            } => (
+                endpoint.clone(),
+                calibration.clone(),
+                *timeout,
+                token.clone(),
+                *money_tol,
+                *table_chips,
+            ),
             ReaderSource::Template => return Err("vlm_read_doc called without a vlm source".into()),
         };
         let frame = self.capture_rgb()?;
@@ -1878,13 +1992,24 @@ impl DesktopTransport {
         frame
             .save(tmp.path())
             .map_err(|e| format!("vlm: save frame: {e}"))?;
-        desktop_vlm::read_doc(
+        let vlm_doc = desktop_vlm::read_doc(
             &endpoint,
             &tmp.path().to_string_lossy(),
             &calibration,
             timeout,
             token.as_deref(),
-        )
+        )?;
+        // Corroboration gate: a `vlm` connector carries template config for money + card fields.
+        // Run the template reader on the SAME frame and require it to agree (money within tol, cards
+        // exactly, both only where the template read a reliable value) and the VLM doc to conserve
+        // chips. Any disagreement/violation → Err (abstain). A connector with no frame-reader config
+        // (`needs_frame() == false`) has nothing to corroborate with.
+        if self.reader.needs_frame() {
+            let mut corrob_history = CardHistory::default();
+            let template_doc = self.reader.read_next_from_rgb(&frame, &mut corrob_history);
+            corroborate_vlm(&vlm_doc, &template_doc, money_tol, table_chips)?;
+        }
+        Ok(vlm_doc)
     }
 
     /// read the configured lobby rows for the selection scan. Returns
@@ -5240,6 +5365,8 @@ impl DesktopTransport {
                 calibration,
                 timeout,
                 token: None,
+                money_tol: 0.0,
+                table_chips: None,
             },
             card_history: CardHistory::default(),
             button_puck: None,
@@ -6936,5 +7063,58 @@ mod template_runout_tests {
         // where another seat's shown card was recorded
         let doc = reader(SPIN).read_from_rgb(&flop_and(&[(0, 444)]));
         assert_eq!(doc["board"].as_array().map(Vec::len), Some(3));
+    }
+}
+
+#[cfg(all(test, feature = "vlm-reader"))]
+mod vlm_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    // a one-seat M1 doc: pot, seat "1" stack/bet, board, hole.
+    fn doc(pot: f64, stack: f64, bet: f64, board: &[&str], hole: &[&str]) -> Value {
+        json!({
+            "players": [{"id": "1", "stack": stack, "bet": bet, "in_hand": true}],
+            "board": board,
+            "hole": hole,
+            "numbers": {"pot": {"value": pot}},
+        })
+    }
+
+    #[test]
+    fn vlm_template_agree_emits() {
+        // vlm and template agree on cards + money → the gate passes (caller emits the vlm doc).
+        let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
+        assert!(corroborate_vlm(&vlm, &tmpl, 0.0, None).is_ok());
+    }
+
+    #[test]
+    fn vlm_template_money_disagree_abstains() {
+        // vlm pot 0.05, template pot 0.50 → abstain (NEITHER value is emitted).
+        let vlm = doc(0.05, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let err = corroborate_vlm(&vlm, &tmpl, 0.0, None).unwrap_err();
+        assert!(err.contains("pot"), "{err}");
+    }
+
+    #[test]
+    fn vlm_card_disagree_abstains() {
+        // a board card the template read differently from the vlm → abstain (rank-gate).
+        let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Jd"], &[]);
+        assert!(corroborate_vlm(&vlm, &tmpl, 0.0, None).is_err());
+    }
+
+    #[test]
+    fn vlm_money_conservation_violation_abstains() {
+        // sum(stack+bet)+pot inconsistent with table_chips beyond tol → abstain.
+        // stacks+bets = 98 + 2 = 100; pot 0.50 → 100.50, so a claimed total of 1000 violates it.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let err = corroborate_vlm(&vlm, &tmpl, 0.0, Some(1000.0)).unwrap_err();
+        assert!(err.contains("conservation"), "{err}");
+        // …and it holds when the total matches (100 + 0.50).
+        assert!(corroborate_vlm(&vlm, &tmpl, 0.0, Some(100.5)).is_ok());
     }
 }
