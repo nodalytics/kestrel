@@ -33,9 +33,13 @@ pub fn read_doc(
     let body = json!({ "frame": frame, "calibration": calibration }).to_string();
 
     // A fresh agent per call: these reads are seconds apart (one per hand decision), so pooling buys
-    // nothing, and a per-call agent keeps the bounded `timeout` local to this request.
+    // nothing, and a per-call agent keeps the bounded `timeout` local to this request. `proxy(None)`
+    // + `max_redirects(0)`: the frame and token go straight to the loopback sidecar, never through
+    // an environment/system proxy, and a 3xx can't bounce them to another host (cf. model_fetch).
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .proxy(None)
+        .max_redirects(0)
         .build()
         .new_agent();
 
@@ -48,6 +52,11 @@ pub fn read_doc(
     let mut resp = req
         .send(body.as_str())
         .map_err(|e| format!("vlm sidecar request failed: {e}"))?;
+    // With redirects disabled a 3xx is returned as a normal response: require exactly 200 so a
+    // sidecar that answers with anything but a read is an error, not a parsed body.
+    if resp.status() != 200 {
+        return Err(format!("vlm sidecar returned HTTP {}", resp.status().as_u16()));
+    }
     let text = resp
         .body_mut()
         .with_config()

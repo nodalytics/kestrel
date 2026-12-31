@@ -525,6 +525,36 @@ enum ReaderSource {
     },
 }
 
+/// Whether `endpoint` is a loopback `http://` URL safe to send a captured frame + the sidecar token
+/// to. The frame carries live hole cards and stacks; refusing anything but loopback stops a crafted
+/// connector from exfiltrating it. Stricter than [`host_is_trusted_local`] (which also allows
+/// private / link-local addresses): the sidecar is strictly same-host.
+pub(crate) fn vlm_endpoint_is_loopback(endpoint: &str) -> bool {
+    let uri: ureq::http::Uri = match endpoint.parse() {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if uri.scheme_str() != Some("http") {
+        return false; // plaintext loopback is the sidecar contract; reject https/other schemes
+    }
+    let authority = match uri.authority() {
+        Some(a) => a,
+        None => return false,
+    };
+    if authority.as_str().contains('@') {
+        return false; // no userinfo — `user:pass@evil#@127.0.0.1` tricks must not pass
+    }
+    let host = uri.host().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
 /// Parse `transport.reader.source`. Absent or `template` ⇒ [`ReaderSource::Template`]. `vlm` ⇒ the
 /// VLM sidecar, but only on a `vlm-reader` build: without the feature this REFUSES to load, naming
 /// the feature, so a money read can never silently come from the template reader on a build that
@@ -550,6 +580,15 @@ fn parse_reader_source(
                     .and_then(Value::as_str)
                     .unwrap_or("http://127.0.0.1:8807")
                     .to_string();
+                // the captured frame (live hole cards + stacks) and the token are POSTed here, so
+                // the endpoint MUST be loopback — refuse anything else rather than exfiltrate.
+                if !vlm_endpoint_is_loopback(&endpoint) {
+                    return Err(format!(
+                        "{name}: transport.reader.endpoint must be a loopback http URL \
+                         (e.g. http://127.0.0.1:8807), got {endpoint:?} — the captured frame and \
+                         token are never sent off this machine"
+                    ));
+                }
                 let calibration = reader
                     .get("calibration")
                     .and_then(Value::as_str)
@@ -4775,6 +4814,30 @@ mod operate_tests {
         }
     }
 
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_endpoint_must_be_loopback() {
+        // the frame (hole cards + stacks) and the token go to this endpoint — a non-loopback,
+        // non-http, or userinfo-bearing URL must refuse to load, never exfiltrate.
+        for bad in [
+            "http://evil.example.com:8807",
+            "http://10.0.0.5:8807",
+            "https://127.0.0.1:8807",
+            "http://user:pass@127.0.0.1:8807",
+        ] {
+            let spec = ConnectorSpec {
+                name: "t".into(),
+                raw: json!({"transport": {"reader":
+                    {"source": "vlm", "calibration": "x", "endpoint": bad}}}),
+                ..Default::default()
+            };
+            let err = DesktopTransport::build(&spec, RunMode::Observe)
+                .err()
+                .unwrap_or_else(|| panic!("endpoint {bad} must be refused"));
+            assert!(err.contains("loopback"), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn act_raise_fails_closed_when_the_stack_is_unreadable() {
         let rec = Arc::new(Mutex::new(Record::default()));
@@ -6182,6 +6245,35 @@ mod neural_engine_tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn vlm_endpoint_refused_and_disclosed_at_load_time() {
+        // load_connector (kestreld check / install) refuses a non-loopback vlm endpoint, not just
+        // play, and discloses the loopback sidecar host in the connector's `hosts` list.
+        let bad = load_transport(
+            "desktop",
+            json!({"reader":
+                {"source": "vlm", "calibration": "x", "endpoint": "http://evil.example.com:8807"}}),
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            bad.contains("loopback"),
+            "non-loopback vlm endpoint must be refused at load: {bad}"
+        );
+
+        let ok = load_transport(
+            "desktop",
+            json!({"reader":
+                {"source": "vlm", "calibration": "x", "endpoint": "http://127.0.0.1:8807"}}),
+        )
+        .expect("a loopback vlm endpoint loads");
+        assert!(
+            ok.hosts.iter().any(|h| h.contains("127.0.0.1")),
+            "the sidecar host is disclosed in hosts: {:?}",
+            ok.hosts
+        );
     }
 
     #[test]
