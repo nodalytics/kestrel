@@ -20,6 +20,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import vlm_core  # noqa: E402
+import serve  # noqa: E402  (light import: torch loads only inside VLM.__init__)
 
 CATLIN6MAX = vlm_core.load_calibration(os.path.join(HERE, "calibration", "catlin6max.json"))
 
@@ -55,6 +56,34 @@ def test_read_doc_shape_from_injected_answers():
     assert set(doc) >= {"players", "board", "hole", "numbers", "button"}
     assert {"pot", "sb", "bb", "ante"} <= set(doc["numbers"])
     assert all({"id", "stack", "bet", "in_hand"} <= set(p) for p in doc["players"])
+
+
+# ------------------------------------------------- committable security-hardening unit tests
+
+def test_safe_calib_path_accepts_valid():
+    p = serve.safe_calib_path(os.path.join(HERE, "calibration"), "catlin6max")
+    assert os.path.basename(p) == "catlin6max.json"
+    assert os.path.dirname(p).endswith("calibration")
+
+
+@pytest.mark.parametrize("bad", ["../secrets", "a/b", "", "..", "foo.bar", "x/../y", "/etc/passwd"])
+def test_safe_calib_path_rejects_traversal(bad):
+    with pytest.raises(ValueError):
+        serve.safe_calib_path(os.path.join(HERE, "calibration"), bad)
+
+
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "127.0.0.1:8807", "localhost", "localhost:8807", "[::1]:8807", "::1"]
+)
+def test_host_allowed_loopback(host):
+    assert serve.host_allowed(host) is True
+
+
+@pytest.mark.parametrize(
+    "host", ["evil.com", "evil.com:8807", "10.0.0.5:8807", "", None, "attacker.127.0.0.1.nip.io"]
+)
+def test_host_allowed_rejects_nonloopback(host):
+    assert serve.host_allowed(host) is False
 
 
 # --------------------------------------------------------------------------- lab-only service
