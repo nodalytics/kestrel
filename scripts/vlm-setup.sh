@@ -49,9 +49,17 @@ if ! "$PY" -c "from huggingface_hub import snapshot_download as s; s('$MODEL', l
   "$PY" -c "from huggingface_hub import snapshot_download as s; s('$MODEL')"
 fi
 
-# 3. launch (idempotent: reuse a sidecar already ready on this port)
+# 3. launch (idempotent: reuse a sidecar already ready on this port, but only if it is OUR model)
 if health_ready; then
-  echo "sidecar already ready on $PORT"
+  CUR=$(curl -s "http://127.0.0.1:$PORT/health" \
+        | "$PY" -c "import sys,json;print(json.load(sys.stdin).get('model') or '')" 2>/dev/null || true)
+  if [ "$CUR" = "$MODEL" ]; then
+    echo "sidecar already ready on $PORT (model $CUR)"
+  else
+    echo "FAIL: a different model ('$CUR') is already serving on $PORT; refusing to reuse." >&2
+    echo "      stop it or choose another --port." >&2
+    exit 1
+  fi
 else
   LOG="$VENV/serve_$PORT.log"
   echo "launching serve.py on 127.0.0.1:$PORT (device $DEVICE); log: $LOG"

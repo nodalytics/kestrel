@@ -86,6 +86,24 @@ def test_host_allowed_rejects_nonloopback(host):
     assert serve.host_allowed(host) is False
 
 
+@pytest.mark.parametrize(
+    "host,origin,ct,token_hdr,token,expect",
+    [
+        ("127.0.0.1:8807", None, "application/json", None, None, None),            # allowed
+        ("127.0.0.1", None, "application/json; charset=utf-8", None, None, None),  # CT params ok
+        ("evil.com", None, "application/json", None, None, 403),                   # bad host
+        ("127.0.0.1", "http://evil.com", "application/json", None, None, 403),     # cross-origin
+        ("127.0.0.1", None, "text/plain", None, None, 415),                        # non-JSON body
+        ("127.0.0.1", None, None, None, None, 415),                                # missing CT
+        ("127.0.0.1", None, "application/json", "bad", "good", 403),               # token mismatch
+        ("127.0.0.1", None, "application/json", "good", "good", None),             # token match
+        ("127.0.0.1", None, "application/json", None, "good", 403),                # token required
+    ],
+)
+def test_post_gate(host, origin, ct, token_hdr, token, expect):
+    assert serve.post_gate(host, origin, ct, token_hdr, token) == expect
+
+
 # --------------------------------------------------------------------------- lab-only service
 
 def _free_port():

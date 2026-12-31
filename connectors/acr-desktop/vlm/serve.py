@@ -9,6 +9,7 @@ so the connector fails closed instead of reading through an unready model.
 import os
 import re
 import sys
+import hmac
 import json
 import argparse
 import threading
@@ -19,7 +20,7 @@ sys.path.insert(0, HERE)
 import vlm_core  # noqa: E402
 
 STATE = {"vlm": None, "ready": False, "calib_dir": os.path.join(HERE, "calibration"),
-         "token": os.environ.get("VLM_SIDECAR_TOKEN")}
+         "token": os.environ.get("VLM_SIDECAR_TOKEN"), "model": None, "revision": None}
 _CALIB = {}
 _CALIB_RE = re.compile(r"[A-Za-z0-9_-]+\Z")
 
@@ -45,6 +46,22 @@ def host_allowed(host):
     elif h.count(":") == 1:          # host:port
         h = h.split(":")[0]
     return h in ("127.0.0.1", "localhost", "::1")
+
+
+def post_gate(host, origin, content_type, token_header, token):
+    """Return an HTTP error code to reject a POST, or None to allow it.
+    Loopback Host only, no cross-origin, JSON body only, constant-time token match when configured.
+    """
+    if not host_allowed(host):
+        return 403
+    if origin:  # a same-process connector never sends Origin; a browser (CSRF) does
+        return 403
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct != "application/json":
+        return 415
+    if token and not hmac.compare_digest(token_header or "", token):
+        return 403
+    return None
 
 
 def _calibration(ref):
@@ -124,15 +141,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._host_ok():
             return
         if self.path.startswith("/health"):
-            self._send(200, {"ready": STATE["ready"]})
+            self._send(200, {"ready": STATE["ready"], "model": STATE["model"],
+                             "revision": STATE["revision"]})
         else:
             self._send(404, {"error": "not found"})
 
     def do_POST(self):
-        if not self._host_ok():
-            return
-        if STATE["token"] and self.headers.get("X-VLM-Token") != STATE["token"]:
-            self._send(403, {"error": "forbidden"})
+        code = post_gate(self.headers.get("Host"), self.headers.get("Origin"),
+                         self.headers.get("Content-Type"), self.headers.get("X-VLM-Token"),
+                         STATE["token"])
+        if code:
+            self._send(code, {"error": "forbidden" if code == 403 else "unsupported media type"})
             return
         if not STATE["ready"]:
             self._send(503, {"error": "model loading"})
@@ -172,6 +191,8 @@ def main():
     ap.add_argument("--calib-dir", default=os.path.join(HERE, "calibration"))
     args = ap.parse_args()
     STATE["calib_dir"] = args.calib_dir
+    STATE["model"] = args.model
+    STATE["revision"] = args.revision
 
     read_prompts = vlm_core.load_prompts(os.path.join(HERE, "prompts", "read.md"))
     ground_prompts = vlm_core.load_prompts(os.path.join(HERE, "prompts", "ground.md"))
