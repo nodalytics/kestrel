@@ -128,6 +128,8 @@ use super::card_assign::{Assigned, Rect};
 use super::card_detect::{CardDetector, Device};
 use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
+#[cfg(feature = "vlm-reader")]
+use super::desktop_vlm;
 #[cfg(any(feature = "neural-reader", test))]
 use super::digit_vision::segmented_glyph_kinds;
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep, NumberReading};
@@ -504,12 +506,97 @@ fn build_vnc_backend(
 }
 
 /// the desktop transport: screen capture, template matching, mouse and keyboard
+/// Where the `state` op's doc comes from (`transport.reader.source`).
+///
+/// `Template` (default): the gui-free [`StateReader`] (regions + card/number recognition).
+/// `Vlm` (needs the `vlm-reader` build): the whole frame is read through a loopback Qwen3-VL
+/// sidecar (see [`super::desktop_vlm`]). Parsing a `source: vlm` spec on a build WITHOUT the
+/// feature REFUSES to load — there is no `Vlm` variant to construct, so the error is raised at
+/// parse time with no silent template fallback.
+#[derive(Clone, Debug)]
+enum ReaderSource {
+    Template,
+    #[cfg(feature = "vlm-reader")]
+    Vlm {
+        endpoint: String,
+        calibration: String,
+        timeout: std::time::Duration,
+        token: Option<String>,
+    },
+}
+
+/// Parse `transport.reader.source`. Absent or `template` ⇒ [`ReaderSource::Template`]. `vlm` ⇒ the
+/// VLM sidecar, but only on a `vlm-reader` build: without the feature this REFUSES to load, naming
+/// the feature, so a money read can never silently come from the template reader on a build that
+/// was meant to use the VLM. The optional token falls back to the `VLM_SIDECAR_TOKEN` env var so a
+/// launcher that sets it for the sidecar sets it for the client too.
+fn parse_reader_source(
+    tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ReaderSource, String> {
+    let reader = match tr.get("reader") {
+        None => return Ok(ReaderSource::Template),
+        Some(r) => r
+            .as_object()
+            .ok_or_else(|| format!("{name}: transport.reader must be an object"))?,
+    };
+    match reader.get("source").and_then(Value::as_str).unwrap_or("template") {
+        "template" => Ok(ReaderSource::Template),
+        "vlm" => {
+            #[cfg(feature = "vlm-reader")]
+            {
+                let endpoint = reader
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("http://127.0.0.1:8807")
+                    .to_string();
+                let calibration = reader
+                    .get("calibration")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("{name}: transport.reader.calibration is required for source: vlm")
+                    })?
+                    .to_string();
+                let timeout_ms = reader
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000);
+                let token = reader
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+                Ok(ReaderSource::Vlm {
+                    endpoint,
+                    calibration,
+                    timeout: std::time::Duration::from_millis(timeout_ms),
+                    token,
+                })
+            }
+            #[cfg(not(feature = "vlm-reader"))]
+            {
+                let _ = reader;
+                Err(format!(
+                    "{name}: transport.reader.source is vlm but this build has no vlm-reader; \
+                     rebuild with --features vlm-reader (there is no silent template fallback)"
+                ))
+            }
+        }
+        other => Err(format!("{name}: unknown transport.reader.source {other:?}")),
+    }
+}
+
 pub struct DesktopTransport {
     backend: Box<dyn GuiBackend>,
     templates: HashMap<String, TemplateInfo>,
     actions: HashMap<String, ActionInfo>,
     /// the gui-free frame reader: regions + card/number recognition + semantic shaping
     reader: StateReader,
+    /// where the `state` op's doc comes from (`transport.reader.source`): the template `reader`
+    /// above, or (with the `vlm-reader` build) the VLM sidecar. Only read on a `vlm-reader` build;
+    /// without the feature a `vlm` spec refuses to load, so the field is always `Template` and unread.
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    reader_source: ReaderSource,
     /// what each card slot read on the frames before this one (`cards.stability`)
     card_history: CardHistory,
     /// optional dealer-puck template name whose position picks the button seat
@@ -1372,6 +1459,10 @@ impl DesktopTransport {
         let tr = tr
             .as_object()
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
+        // where the state doc comes from (template reader vs VLM sidecar). Parsed BEFORE the backend
+        // is built so a `source: vlm` spec on a non-vlm-reader build refuses to load immediately,
+        // regardless of whether a display/backend is even available.
+        let reader_source = parse_reader_source(tr, &spec.name)?;
         // before a template is loaded or a host connected to
         check_transport_paths(&Value::Object(tr.clone()))
             .map_err(|e| format!("{}: {e}", spec.name))?;
@@ -1600,6 +1691,7 @@ impl DesktopTransport {
             templates,
             actions,
             reader,
+            reader_source,
             card_history: CardHistory::default(),
             button_puck,
             seat_anchors,
@@ -1656,15 +1748,22 @@ impl DesktopTransport {
     fn read_state(&mut self) -> Result<Value, String> {
         // put back only after a read: frames either side of a failed capture are not consecutive
         let mut history = std::mem::take(&mut self.card_history);
-        // frame-driven part (regions + cards + numbers + shaping) via the gui-free reader; one
-        // capture serves it. A spec with no card/number slots needs no frame (templates only).
-        let mut doc = if self.reader.needs_frame() {
-            let frame = self.capture_rgb()?;
-            self.reader.read_next_from_rgb(&frame, &mut history)
-        } else {
-            let mut d = json!({});
-            self.reader.read_regions_into(&mut d);
-            d
+        // frame-driven part. With `reader.source: vlm` the whole frame is read through the sidecar
+        // (fail-closed: any sidecar error is an Err that aborts the state op, never a template read).
+        // Otherwise the gui-free reader does regions + cards + numbers + shaping; one capture serves
+        // it, and a spec with no card/number slots needs no frame (templates only).
+        let mut doc = match self.try_vlm_read()? {
+            Some(d) => d,
+            None => {
+                if self.reader.needs_frame() {
+                    let frame = self.capture_rgb()?;
+                    self.reader.read_next_from_rgb(&frame, &mut history)
+                } else {
+                    let mut d = json!({});
+                    self.reader.read_regions_into(&mut d);
+                    d
+                }
+            }
         };
         self.card_history = history;
         // template matching runs against the live screen (rustautogui), so it stays here.
@@ -1703,6 +1802,50 @@ impl DesktopTransport {
             emit_tracker(&mut doc, tracker);
         }
         Ok(doc)
+    }
+
+    /// When `reader.source` is the VLM sidecar, capture the frame and read the whole state doc
+    /// through it; return `Some(doc)`. Otherwise `None`, so `read_state` runs the template reader.
+    /// Any sidecar failure is an `Err` (the `state` op fails closed — never a silent template read).
+    fn try_vlm_read(&mut self) -> Result<Option<Value>, String> {
+        #[cfg(feature = "vlm-reader")]
+        if matches!(self.reader_source, ReaderSource::Vlm { .. }) {
+            return self.vlm_read_doc().map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Capture one colour frame, write it to a short-lived PNG, and POST its path to the VLM
+    /// sidecar's `/read`. Returns the sidecar's M1 doc, ready for `FrameState::parse`.
+    #[cfg(feature = "vlm-reader")]
+    fn vlm_read_doc(&mut self) -> Result<Value, String> {
+        let (endpoint, calibration, timeout, token) = match &self.reader_source {
+            ReaderSource::Vlm {
+                endpoint,
+                calibration,
+                timeout,
+                token,
+            } => (endpoint.clone(), calibration.clone(), *timeout, token.clone()),
+            ReaderSource::Template => return Err("vlm_read_doc called without a vlm source".into()),
+        };
+        let frame = self.capture_rgb()?;
+        // The sidecar reads the frame from disk (same-machine contract). A per-call temp PNG is
+        // removed when `tmp` drops, after the blocking POST has returned.
+        let tmp = tempfile::Builder::new()
+            .prefix("kestrel-vlm-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("vlm: temp frame: {e}"))?;
+        frame
+            .save(tmp.path())
+            .map_err(|e| format!("vlm: save frame: {e}"))?;
+        desktop_vlm::read_doc(
+            &endpoint,
+            &tmp.path().to_string_lossy(),
+            &calibration,
+            timeout,
+            token.as_deref(),
+        )
     }
 
     /// read the configured lobby rows for the selection scan. Returns
@@ -4514,6 +4657,124 @@ mod operate_tests {
         }
     }
 
+    // --- reader.source: vlm (Task 3) ------------------------------------------------------
+
+    #[cfg(not(feature = "vlm-reader"))]
+    #[test]
+    fn vlm_source_without_feature_refuses_to_load() {
+        // A `reader.source: vlm` spec on a build without the feature must refuse to load and name
+        // the feature — never silently fall back to the template reader for a money read.
+        let spec = ConnectorSpec {
+            name: "t".into(),
+            raw: json!({"transport": {"reader": {"source": "vlm", "calibration": "x"}}}),
+            ..Default::default()
+        };
+        let err = DesktopTransport::build(&spec, RunMode::Observe)
+            .err()
+            .expect("source: vlm without the feature must refuse to load");
+        assert!(
+            err.contains("vlm-reader"),
+            "refusal must name the feature, got: {err}"
+        );
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    const KNOWN_POT: f64 = 1.5;
+
+    #[cfg(feature = "vlm-reader")]
+    fn known_doc() -> Value {
+        json!({
+            "players": [{"id": "1", "stack": 10.0, "bet": 0.5, "in_hand": true}],
+            "board": ["3h", "Kc", "Qc"],
+            "hole": ["Ah", "Ad"],
+            "numbers": {"pot": {"value": KNOWN_POT}},
+            "button": "1"
+        })
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[derive(Clone, Debug)]
+    enum StubResp {
+        Ok(String),
+        Status(u16),
+        Timeout,
+        ConnRefused,
+    }
+
+    /// A one-shot loopback HTTP stub standing in for the sidecar; returns the base URL the client
+    /// POSTs `/read` to. `ConnRefused` binds a port then frees it so the connect is refused.
+    #[cfg(feature = "vlm-reader")]
+    fn stub_sidecar(resp: StubResp) -> String {
+        use std::io::{Read, Write};
+        if let StubResp::ConnRefused = resp {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            drop(l);
+            return format!("http://{addr}");
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf); // drain the request (small body)
+                match resp {
+                    StubResp::Ok(doc) => {
+                        let body = format!("{{\"doc\":{doc}}}");
+                        let out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    StubResp::Status(code) => {
+                        let out = format!(
+                            "HTTP/1.1 {code} ERR\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    // never answer within the client's timeout
+                    StubResp::Timeout => std::thread::sleep(std::time::Duration::from_secs(3)),
+                    StubResp::ConnRefused => unreachable!(),
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    fn vlm_transport(endpoint: String, timeout: std::time::Duration) -> DesktopTransport {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec });
+        DesktopTransport::for_test_vlm(backend, headless_reader(), endpoint, "x".into(), timeout)
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_read_feeds_frame_state() {
+        // the sidecar's canned M1 doc flows through the state op into FrameState::parse unchanged.
+        let addr = stub_sidecar(StubResp::Ok(known_doc().to_string()));
+        let mut t = vlm_transport(addr, std::time::Duration::from_secs(2));
+        let doc = t.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        let st = FrameState::parse(&doc);
+        assert_eq!(st.pot, Some(KNOWN_POT));
+        assert_eq!(st.board.len(), 3);
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_sidecar_down_abstains() {
+        // a down / erroring / slow sidecar fails the state op closed — never a template-derived doc.
+        for resp in [StubResp::ConnRefused, StubResp::Status(503), StubResp::Timeout] {
+            let addr = stub_sidecar(resp.clone());
+            let mut t = vlm_transport(addr, std::time::Duration::from_millis(400));
+            let r = t.call(&json!({"op": "state"}), &Vars::new());
+            assert!(r.is_err(), "sidecar {resp:?} must fail closed, got {r:?}");
+        }
+    }
+
     #[test]
     fn act_raise_fails_closed_when_the_stack_is_unreadable() {
         let rec = Arc::new(Mutex::new(Record::default()));
@@ -4884,6 +5145,7 @@ impl DesktopTransport {
             templates: HashMap::new(),
             actions: HashMap::new(),
             reader,
+            reader_source: ReaderSource::Template,
             card_history: CardHistory::default(),
             button_puck: None,
             seat_anchors: vec![],
@@ -4894,6 +5156,38 @@ impl DesktopTransport {
             hero,
             verify_tol,
             tracker,
+        }
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    fn for_test_vlm(
+        backend: Box<dyn GuiBackend>,
+        reader: StateReader,
+        endpoint: String,
+        calibration: String,
+        timeout: std::time::Duration,
+    ) -> DesktopTransport {
+        DesktopTransport {
+            backend,
+            templates: HashMap::new(),
+            actions: HashMap::new(),
+            reader,
+            reader_source: ReaderSource::Vlm {
+                endpoint,
+                calibration,
+                timeout,
+                token: None,
+            },
+            card_history: CardHistory::default(),
+            button_puck: None,
+            seat_anchors: vec![],
+            button_max_dist: 120,
+            mode: RunMode::Live,
+            lobby_rows: vec![],
+            control: None,
+            hero: "1".into(),
+            verify_tol: 0.5,
+            tracker: None,
         }
     }
 }

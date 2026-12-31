@@ -67,6 +67,10 @@ default = ["vnc"]
 vnc = ["dep:vnc"]
 # the neural card reader (ONNX Runtime); additive, so the default build does not carry `ort`
 neural-reader = ["dep:ort", "ort/cuda"]
+# the VLM reader+grounder: `reader.source: vlm` reads the whole frame through a loopback Qwen3-VL
+# sidecar (HTTP over the crate's ureq). Additive, no new deps. OFF by default — a `vlm` spec on a
+# build without this feature REFUSES to load (no silent template fallback).
+vlm-reader = []
 
 # Windows: the access token's file and folder get an owner-only access list (no mode bits there)
 [target.'cfg(windows)'.dependencies]

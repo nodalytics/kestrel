@@ -7,6 +7,8 @@ pub mod card_vision;
 pub mod codec_acpc;
 pub mod connector;
 pub mod desktop;
+#[cfg(feature = "vlm-reader")]
+pub mod desktop_vlm;
 pub mod digit_vision;
 pub mod gateway;
 pub mod gossip;

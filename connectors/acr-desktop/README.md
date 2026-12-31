@@ -10,6 +10,38 @@ These are abstract glyph shapes (no account/player data). They are produced
 by, and must stay matched to, the recognizer's own normalization — do not
 hand-edit them, regenerate instead.
 
+## Reading with a VLM (`reader.source: vlm`)
+
+The templates above feed the default reader (regions + `card_vision` +
+`digit_vision`). A connector can instead read the **whole frame** through a
+local Qwen3-VL sidecar — no per-slot templates, no rect calibration — by
+setting the reader source in `transport`:
+
+```yaml
+transport:
+  type: vnc            # or the in-guest backend
+  reader:
+    source: vlm
+    endpoint: http://127.0.0.1:8807   # the sidecar (loopback); default shown
+    calibration: catlin6max           # connectors/acr-desktop/vlm/calibration/<name>.json
+    timeout_ms: 8000                  # per-read bound; default shown
+    # token: <shared secret>          # optional; falls back to $VLM_SIDECAR_TOKEN
+```
+
+The `state` op then captures one frame, POSTs it to the sidecar's `/read`, and
+feeds the returned doc to the same `FrameState` the template reader produces —
+so the tracker, model, and `act` path downstream are unchanged.
+
+This needs a `vlm-reader` build (`cargo build -p kestrel-poker --features
+vlm-reader`): a `source: vlm` spec on a build **without** the feature refuses to
+load and names the feature, never silently falling back to the template reader.
+Fail-closed holds at runtime too — a sidecar that is down, slow, or answers with
+anything but a well-formed doc makes the `state` op error rather than return a
+guessed or stale read.
+
+Start and calibrate the sidecar with `scripts/vlm-setup.sh`; its contract,
+prompts, and calibration format live in `vlm/README.md`.
+
 ## Why not glance's templates
 
 Templates are skin- and profile-specific. glance's complete set
