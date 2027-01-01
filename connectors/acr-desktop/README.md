@@ -42,6 +42,36 @@ guessed or stale read.
 Start and calibrate the sidecar with `scripts/vlm-setup.sh`; its contract,
 prompts, and calibration format live in `vlm/README.md`.
 
+## Acting with a VLM (`control.source: vlm`)
+
+The control path has the same VLM option. Instead of clicking fixed
+`control.targets` rects, the `act` op locates the named button on the live
+frame with the sidecar's `/ground` and clicks there:
+
+```yaml
+transport:
+  control:
+    source: vlm
+    endpoint: http://127.0.0.1:8807   # loopback only (enforced); default shown
+    timeout_ms: 8000
+    # token: ...                      # optional; else $VLM_SIDECAR_TOKEN
+    targets:                          # OPTIONAL geometry FALLBACK, per target
+      fold: [718, 699, 187, 45]
+```
+
+Fold grounds *the Fold button*, check/call *the Call or Check button*, and a
+raise maps its requested size to the nearest bet-size preset (Min / ½ / ¾ / Pot
+/ All-In) and grounds that button — no bet-field typing. The target phrases are
+the ones in `vlm/prompts/ground.md`.
+
+Money-safety is fail-closed: if the grounder cannot locate a target it falls
+back to that target's geometry rect **only when one is configured**, otherwise
+the op abstains (no click). After the click the table is re-read and the move is
+confirmed to have registered (the action bar cleared, or chips/board/hole
+changed consistently); an unconfirmed act halts rather than assuming success.
+Like the reader, `control.source: vlm` needs a `vlm-reader` build and a loopback
+endpoint — both are refused at load otherwise.
+
 ## Why not glance's templates
 
 Templates are skin- and profile-specific. glance's complete set

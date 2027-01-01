@@ -532,6 +532,23 @@ enum ReaderSource {
     },
 }
 
+/// How the `act` op finds its click targets (`transport.control.source`).
+///
+/// `Geometry` (default): the fixed `control.targets` rects (via [`plan_actions`]). `Vlm` (needs the
+/// `vlm-reader` build): each named target is located on the live frame by the loopback sidecar's
+/// `/ground` (see [`super::desktop_vlm::ground_point`]); the geometry `targets`, if present, are the
+/// per-target fallback. Parsing `source: vlm` on a build WITHOUT the feature REFUSES to load.
+#[derive(Clone, Debug)]
+enum ControlSource {
+    Geometry,
+    #[cfg(feature = "vlm-reader")]
+    Vlm {
+        endpoint: String,
+        timeout: std::time::Duration,
+        token: Option<String>,
+    },
+}
+
 /// Whether `endpoint` is a loopback `http://` URL safe to send a captured frame + the sidecar token
 /// to. The frame carries live hole cards and stacks; refusing anything but loopback stops a crafted
 /// connector from exfiltrating it. Stricter than [`host_is_trusted_local`] (which also allows
@@ -751,8 +768,14 @@ pub struct DesktopTransport {
     mode: RunMode,
     /// optional lobby rows (game label + number cells) read by the `list` op
     lobby_rows: Vec<LobbyRowCfg>,
-    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op
+    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op. In
+    /// `control.source: vlm` mode these are the per-target geometry FALLBACK for grounding.
     control: Option<ControlTargets>,
+    /// how the `act` op finds its targets (`transport.control.source`): fixed geometry, or (with the
+    /// `vlm-reader` build) the VLM grounder. Without the feature a `vlm` spec refuses to load, so the
+    /// field is always `Geometry` and unread.
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    control_source: ControlSource,
     /// hero seat id, for the verify-after-act check (defaults to the first `seats` entry, else "1")
     hero: String,
     /// chip tolerance when confirming a raise landed (the read bet must be within this of the ask)
@@ -1603,6 +1626,12 @@ impl DesktopTransport {
         // is built so a `source: vlm` spec on a non-vlm-reader build refuses to load immediately,
         // regardless of whether a display/backend is even available.
         let reader_source = parse_reader_source(tr, &spec.name)?;
+        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
+        // verify-after-act check), the raise-confirm chip tolerance, and how targets are found
+        // (geometry or the VLM grounder). Parsed BEFORE the backend too, so a `control.source: vlm`
+        // on a non-vlm-reader build, or a non-loopback endpoint, is refused immediately (money-safety
+        // + headless-consistent with the reader source).
+        let (control, hero, verify_tol, control_source) = parse_control(tr, &spec.name)?;
         // before a template is loaded or a host connected to
         check_transport_paths(&Value::Object(tr.clone()))
             .map_err(|e| format!("{}: {e}", spec.name))?;
@@ -1786,10 +1815,6 @@ impl DesktopTransport {
             .and_then(Value::as_i64)
             .unwrap_or(120);
 
-        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
-        // verify-after-act check) and the raise-confirm chip tolerance.
-        let (control, hero, verify_tol) = parse_control(tr, &spec.name)?;
-
         // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
         // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
         // the state doc stays M1-identical.
@@ -1839,6 +1864,7 @@ impl DesktopTransport {
             mode,
             lobby_rows,
             control,
+            control_source,
             hero,
             verify_tol,
             tracker,
@@ -2122,6 +2148,14 @@ impl DesktopTransport {
         }
         can_act_now(&before)?;
 
+        // `control.source: vlm`: locate the target on the live frame with the grounder and click
+        // there (the geometry targets, if any, are the per-target fallback), then verify-after-act.
+        // The shared pre-flight above (tracker/binding/can_act) still gated this path.
+        #[cfg(feature = "vlm-reader")]
+        if matches!(self.control_source, ControlSource::Vlm { .. }) {
+            return self.do_act_vlm(&mv, &before, &targets);
+        }
+
         // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
         // a bad size fails the whole op rather than half-typing the bet field.
         let bet_text = match mv {
@@ -2150,6 +2184,91 @@ impl DesktopTransport {
             }
             VerifyOutcome::NotAdvanced(why) => {
                 Err(format!("act `{label}` dispatched but NOT verified: {why}"))
+            }
+        }
+    }
+
+    /// OPERATE a move in `control.source: vlm` mode: ground the target on the live frame, click it
+    /// (or the geometry fallback, or abstain), then verify-after-act with [`verify_vlm_act`]. A
+    /// raise maps its size to the nearest bet-size preset ([`nearest_preset`]) and grounds that
+    /// button — no bet-field typing. `before` is the fresh pre-act read the caller already gated.
+    #[cfg(feature = "vlm-reader")]
+    fn do_act_vlm(
+        &mut self,
+        mv: &Move,
+        before: &Value,
+        targets: &ControlTargets,
+    ) -> Result<Value, String> {
+        let (endpoint, timeout, token) = match &self.control_source {
+            ControlSource::Vlm {
+                endpoint,
+                timeout,
+                token,
+            } => (endpoint.clone(), *timeout, token.clone()),
+            ControlSource::Geometry => {
+                return Err("do_act_vlm called without a vlm control source".into())
+            }
+        };
+
+        // the target phrase to ground, its geometry fallback, and a human label. A raise picks the
+        // nearest preset from the pot + the hero's committable ceiling (stack + chips in front).
+        let (target_phrase, fallback, label): (String, Option<&RegionInfo>, String) = match mv {
+            Move::Fold => ("the Fold button".into(), targets.fold.as_ref(), "fold".into()),
+            Move::Check => (
+                "the Call or Check button".into(),
+                targets.check.as_ref(),
+                "check".into(),
+            ),
+            Move::Call => (
+                "the Call or Check button".into(),
+                targets.call.as_ref(),
+                "call".into(),
+            ),
+            Move::RaiseTo(size) => {
+                let pot = FrameState::parse(before).pot.unwrap_or(0.0);
+                let ceiling = raise_ceiling(before, &self.hero);
+                let preset = nearest_preset(pot, *size, ceiling);
+                (
+                    preset.phrase().to_string(),
+                    targets.raise.as_ref(),
+                    format!("raise→{preset:?}"),
+                )
+            }
+        };
+
+        // ground on a fresh frame: save a per-call temp PNG (the sidecar reads it from disk), POST
+        // to /ground. A transport/protocol failure is an Err (fail-closed); a null point → fall back
+        // to geometry or abstain, decided by `ground_to_action`.
+        let frame = self.capture_rgb()?;
+        let tmp = tempfile::Builder::new()
+            .prefix("kestrel-vlm-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("vlm: temp frame: {e}"))?;
+        frame
+            .save(tmp.path())
+            .map_err(|e| format!("vlm: save frame: {e}"))?;
+        let grounded = desktop_vlm::ground_point(
+            &endpoint,
+            &tmp.path().to_string_lossy(),
+            &target_phrase,
+            timeout,
+            token.as_deref(),
+        )?;
+        let action = ground_to_action(grounded, fallback, &target_phrase)?;
+
+        self.exec_actions(&[action])?;
+        let after = self.read_state()?;
+        match verify_vlm_act(before, &after, mv, &self.hero) {
+            VerifyOutcome::Advanced => Ok(json!({
+                "ok": true,
+                "verified": true,
+                "move": label,
+                "grounded": grounded.is_some(),
+                "after": after,
+            })),
+            VerifyOutcome::NotAdvanced(why) => {
+                Err(format!("vlm act `{label}` dispatched but NOT verified: {why}"))
             }
         }
     }
@@ -3486,13 +3605,13 @@ enum VerifyOutcome {
 }
 
 /// parse the optional OPERATE config from a desktop `transport` object: the `control` click
-/// targets, the hero seat id (defaults to the first `seats` entry, else "1") and the raise-confirm
-/// chip tolerance (`verify_tol`, default 0.5). No `control` section ⇒ the connector can read but
-/// not act.
+/// targets, the hero seat id (defaults to the first `seats` entry, else "1"), the raise-confirm
+/// chip tolerance (`verify_tol`, default 0.5), and how targets are found (`source`, default
+/// `geometry`). No `control` section ⇒ the connector can read but not act (and geometry source).
 fn parse_control(
     tr: &serde_json::Map<String, Value>,
     name: &str,
-) -> Result<(Option<ControlTargets>, String, f64), String> {
+) -> Result<(Option<ControlTargets>, String, f64, ControlSource), String> {
     let default_hero = tr
         .get("seats")
         .and_then(Value::as_array)
@@ -3502,7 +3621,7 @@ fn parse_control(
         .unwrap_or("1")
         .to_string();
     let Some(ctl) = tr.get("control").and_then(Value::as_object) else {
-        return Ok((None, default_hero, 0.5));
+        return Ok((None, default_hero, 0.5, ControlSource::Geometry));
     };
     let hero = ctl
         .get("hero")
@@ -3510,6 +3629,7 @@ fn parse_control(
         .map(str::to_string)
         .unwrap_or(default_hero);
     let verify_tol = ctl.get("verify_tol").and_then(Value::as_f64).unwrap_or(0.5);
+    let control_source = parse_control_source(ctl, name)?;
     let mut targets = ControlTargets::default();
     if let Some(t) = ctl.get("targets").and_then(Value::as_object) {
         let rect = |key: &str| -> Result<Option<RegionInfo>, String> {
@@ -3526,7 +3646,53 @@ fn parse_control(
         targets.raise = rect("raise")?;
         targets.bet_field = rect("bet_field")?;
     }
-    Ok((Some(targets), hero, verify_tol))
+    Ok((Some(targets), hero, verify_tol, control_source))
+}
+
+/// Parse `control.source`. `geometry`/absent ⇒ [`ControlSource::Geometry`]. `vlm` (feature on) reads
+/// the loopback grounder endpoint (default `http://127.0.0.1:8807`, loopback-ENFORCED — the frame
+/// carries live table state), `timeout_ms` (default 8000) and the optional token (`control.token`
+/// or `$VLM_SIDECAR_TOKEN`). `vlm` on a build WITHOUT the feature, or an unknown source, is an
+/// `Err` — refused at load, no silent geometry fallback.
+fn parse_control_source(
+    ctl: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ControlSource, String> {
+    match ctl.get("source").and_then(Value::as_str) {
+        None | Some("geometry") => Ok(ControlSource::Geometry),
+        #[cfg(feature = "vlm-reader")]
+        Some("vlm") => {
+            let endpoint = ctl
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807")
+                .to_string();
+            if !vlm_endpoint_is_loopback(&endpoint) {
+                return Err(format!(
+                    "{name}: control.endpoint must be a loopback http URL (the grounder is same-host), got {endpoint}"
+                ));
+            }
+            let timeout_ms = ctl
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(8000);
+            let token = ctl
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+            Ok(ControlSource::Vlm {
+                endpoint,
+                timeout: std::time::Duration::from_millis(timeout_ms),
+                token,
+            })
+        }
+        #[cfg(not(feature = "vlm-reader"))]
+        Some("vlm") => Err(format!(
+            "{name}: control.source `vlm` needs a build with the `vlm-reader` feature"
+        )),
+        Some(other) => Err(format!("{name}: unknown control.source `{other}`")),
+    }
 }
 
 /// a `[x, y, w, h]` JSON array into a RegionInfo (None when it is not 4 ints).
@@ -3857,6 +4023,143 @@ fn verify_advanced(
                 NotAdvanced(
                     "could not confirm the fold left the hand (needs the turn/hole signal)".into(),
                 )
+            }
+        }
+    }
+}
+
+// ---- OPERATE via the VLM grounder (`control.source: vlm`, feature `vlm-reader`) ----------------
+// The control-path analogue of the read-path VLM gate: instead of fixed geometry clicks, the named
+// target (fold / call-check / a bet-size preset) is located on the live frame by the sidecar's
+// `/ground` and clicked there. Pure, backend-free decision helpers (preset mapping, abstain policy,
+// verify-after-act) so they are unit-tested directly like `plan_actions` / `verify_advanced`.
+
+/// a bet-size preset the VLM grounder can click (ACR's bet-sizing buttons). `control.source: vlm`
+/// maps a requested raise-TO amount to the nearest preset rather than typing a bet field.
+#[cfg(feature = "vlm-reader")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preset {
+    Min,
+    Half,
+    ThreeQuarter,
+    Pot,
+    AllIn,
+}
+
+#[cfg(feature = "vlm-reader")]
+impl Preset {
+    /// the `/ground` target phrase — must match `connectors/acr-desktop/vlm/prompts/ground.md`.
+    fn phrase(self) -> &'static str {
+        match self {
+            Preset::Min => "the Min button",
+            Preset::Half => "the 1/2 pot button",
+            Preset::ThreeQuarter => "the 3/4 pot button",
+            Preset::Pot => "the Pot button",
+            Preset::AllIn => "the All-In button",
+        }
+    }
+}
+
+/// Map a requested raise-TO amount to the nearest bet-size preset by pot fraction. All-in once the
+/// amount reaches the hero's committable ceiling (`stack + bet`). With no pot to size against, the
+/// smallest preset (Min). Buckets at the midpoints of {½, ¾, Pot} as fractions of the pot; below
+/// the ½ bucket is Min.
+#[cfg(feature = "vlm-reader")]
+fn nearest_preset(pot: f64, to: f64, stack: Option<f64>) -> Preset {
+    if let Some(s) = stack {
+        if s.is_finite() && to >= s {
+            return Preset::AllIn;
+        }
+    }
+    if !(pot > 0.0) {
+        return Preset::Min;
+    }
+    let frac = to / pot;
+    if frac >= 0.875 {
+        Preset::Pot
+    } else if frac >= 0.625 {
+        Preset::ThreeQuarter
+    } else if frac >= 0.375 {
+        Preset::Half
+    } else {
+        Preset::Min
+    }
+}
+
+/// Turn a grounding result into the click, or abstain. `grounded` is the sidecar's pixel point (when
+/// it found the target); `fallback` is the connector's optional geometry target for this action. A
+/// found point clicks there (the sidecar already rescaled to px); otherwise the geometry fallback
+/// clicks its centre; with NEITHER this is an `Err` — the act op abstains (money-safety: never a
+/// wild or guessed click).
+#[cfg(feature = "vlm-reader")]
+fn ground_to_action(
+    grounded: Option<[f64; 2]>,
+    fallback: Option<&RegionInfo>,
+    which: &str,
+) -> Result<PlannedAction, String> {
+    if let Some([x, y]) = grounded {
+        return Ok(PlannedAction::Click {
+            x: x.round() as u32,
+            y: y.round() as u32,
+            button: MouseButton::Left,
+        });
+    }
+    if let Some(r) = fallback {
+        let (x, y) = center(r);
+        return Ok(PlannedAction::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+        });
+    }
+    Err(format!(
+        "vlm could not ground `{which}` and no geometry fallback is configured — abstaining"
+    ))
+}
+
+/// Verify-after-act for `control.source: vlm`. The primary signal is the action bar clearing (it is
+/// no longer hero's turn); a finished hand also confirms. When the turn signal is not read, fall
+/// back to a positive, move-consistent change (chips committed, street advanced, hole cards gone) —
+/// as [`verify_advanced`] but WITHOUT the exact-chip match: a preset raise commits the client's
+/// preset amount, not the requested size, so only a rise is assertable. An unchanged, still-hero's-
+/// turn re-read is NotAdvanced → the op halts, never assumes success.
+#[cfg(feature = "vlm-reader")]
+fn verify_vlm_act(before: &Value, after: &Value, mv: &Move, hero: &str) -> VerifyOutcome {
+    use VerifyOutcome::{Advanced, NotAdvanced};
+    if finished_flag(after) == Some(true) || to_act_flag(after) == Some(false) {
+        return Advanced;
+    }
+    let board_grew = arr_len(after, "board") > arr_len(before, "board");
+    let bet_rose = match (hero_num(before, hero, "bet"), hero_num(after, hero, "bet")) {
+        (Some(b0), Some(b1)) => (b1 * 100.0).round() > (b0 * 100.0).round(),
+        _ => false,
+    };
+    match mv {
+        Move::RaiseTo(_) | Move::Call => {
+            if bet_rose || board_grew {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "vlm act not confirmed: still hero's turn, no chips committed or street change"
+                        .into(),
+                )
+            }
+        }
+        Move::Check => {
+            if board_grew {
+                Advanced
+            } else {
+                NotAdvanced("vlm check not confirmed: still hero's turn".into())
+            }
+        }
+        Move::Fold => {
+            let hole_gone = arr_len(before, "hole") > 0
+                && arr_len(after, "hole") == 0
+                && after.get("hole_abstained").is_none();
+            if hole_gone {
+                Advanced
+            } else {
+                NotAdvanced("vlm fold not confirmed: still in the hand".into())
             }
         }
     }
@@ -4714,14 +5017,15 @@ mod operate_tests {
                 "targets": {"fold": [718, 699, 187, 45], "bet_field": [1176, 666, 90, 28]}
             }
         });
-        let (ctl, hero, tol) = parse_control(tr.as_object().unwrap(), "t").unwrap();
+        let (ctl, hero, tol, source) = parse_control(tr.as_object().unwrap(), "t").unwrap();
         let ctl = ctl.unwrap();
         assert_eq!(center(ctl.fold.as_ref().unwrap()), (811, 721));
         assert!(ctl.check.is_none());
         assert_eq!(hero, "1"); // default = first seat
         assert_eq!(tol, 1.0);
+        assert!(matches!(source, ControlSource::Geometry)); // default source
         // no control section ⇒ read-only (None), hero defaults to the first seat.
-        let (none, hero2, _) =
+        let (none, hero2, _, _) =
             parse_control(json!({"seats": [{"id": "3"}]}).as_object().unwrap(), "t").unwrap();
         assert!(none.is_none());
         assert_eq!(hero2, "3");
@@ -5341,6 +5645,7 @@ impl DesktopTransport {
             mode: RunMode::Live,
             lobby_rows: vec![],
             control,
+            control_source: ControlSource::Geometry,
             hero,
             verify_tol,
             tracker,
@@ -5375,6 +5680,7 @@ impl DesktopTransport {
             mode: RunMode::Live,
             lobby_rows: vec![],
             control: None,
+            control_source: ControlSource::Geometry,
             hero: "1".into(),
             verify_tol: 0.5,
             tracker: None,
@@ -7116,5 +7422,145 @@ mod vlm_gate_tests {
         assert!(err.contains("conservation"), "{err}");
         // …and it holds when the total matches (100 + 0.50).
         assert!(corroborate_vlm(&vlm, &tmpl, 0.0, Some(100.5)).is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "vlm-reader"))]
+mod vlm_control_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+
+    // ---- pure decision helpers (the money-safety surface), tested directly like plan_actions ----
+
+    #[test]
+    fn raise_size_maps_to_nearest_preset() {
+        assert_eq!(nearest_preset(100.0, 100.0, None), Preset::Pot); // pot-sized -> Pot
+        assert_eq!(nearest_preset(100.0, 52.0, None), Preset::Half); // ~half -> 1/2
+        assert_eq!(nearest_preset(100.0, 75.0, None), Preset::ThreeQuarter); // ~3/4
+        assert_eq!(nearest_preset(100.0, 20.0, None), Preset::Min); // tiny -> Min
+        assert_eq!(nearest_preset(100.0, 1000.0, Some(1000.0)), Preset::AllIn); // shove -> All-In
+        assert_eq!(nearest_preset(0.0, 50.0, None), Preset::Min); // no pot to size against -> Min
+    }
+
+    #[test]
+    fn vlm_ground_fold_clicks_point() {
+        // a grounded pixel point becomes a left-click there (the sidecar already rescaled to px).
+        let a = ground_to_action(Some([806.0, 719.0]), None, "the Fold button").unwrap();
+        assert_eq!(
+            a,
+            PlannedAction::Click {
+                x: 806,
+                y: 719,
+                button: MouseButton::Left
+            }
+        );
+    }
+
+    #[test]
+    fn vlm_ground_fail_money_act_abstains() {
+        // /ground returned null AND no geometry fallback configured -> abstain (Err), no click.
+        assert!(ground_to_action(None, None, "the Call or Check button").is_err());
+        // but a configured geometry fallback is used when grounding fails.
+        let rect = RegionInfo {
+            x: 900,
+            y: 700,
+            w: 100,
+            h: 40,
+        };
+        let a = ground_to_action(None, Some(&rect), "the Call or Check button").unwrap();
+        assert_eq!(a, PlannedAction::Click { x: 950, y: 720, button: MouseButton::Left });
+    }
+
+    #[test]
+    fn vlm_act_verify_mismatch_halts() {
+        // post-click re-read STILL shows hero-to-act with no chips/board change -> NotAdvanced (halt).
+        let before = json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": true});
+        let after = before.clone();
+        assert!(matches!(
+            verify_vlm_act(&before, &after, &Move::Call, "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // …and the action registering (turn passed) verifies.
+        let passed = json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": false});
+        assert!(matches!(
+            verify_vlm_act(&before, &passed, &Move::Call, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    // ---- the /ground HTTP client (desktop_vlm::ground_point), against a one-shot stub ------------
+
+    /// Bind a loopback TcpListener, answer ONE request with `200 {"point": <point>}`, return the URL.
+    fn stub_ground(point: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!("{{\"point\": {point}}}");
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn ground_point_parses_pixel() {
+        let url = stub_ground("[806, 719]");
+        let got = desktop_vlm::ground_point(
+            &url,
+            "/tmp/frame.png",
+            "the Fold button",
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got, Some([806.0, 719.0]));
+    }
+
+    #[test]
+    fn ground_point_null_is_none() {
+        let url = stub_ground("null");
+        let got = desktop_vlm::ground_point(
+            &url,
+            "/tmp/frame.png",
+            "the All-In button",
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    // ---- loopback enforcement on the control endpoint (SSRF / frame-exfil guard) -----------------
+
+    #[test]
+    fn control_vlm_endpoint_must_be_loopback() {
+        let ok = json!({"source": "vlm", "endpoint": "http://127.0.0.1:8807"});
+        assert!(parse_control_source(ok.as_object().unwrap(), "t").is_ok());
+        let bad = json!({"source": "vlm", "endpoint": "http://10.0.0.5:8807"});
+        assert!(parse_control_source(bad.as_object().unwrap(), "t").is_err());
+    }
+}
+
+#[cfg(all(test, not(feature = "vlm-reader")))]
+mod vlm_control_nofeature_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn control_source_vlm_refuses_without_feature() {
+        let ctl = json!({"source": "vlm"});
+        let err = parse_control_source(ctl.as_object().unwrap(), "t")
+            .err()
+            .expect("vlm control source must refuse to parse without the vlm-reader feature");
+        assert!(err.contains("vlm-reader"), "{err}");
     }
 }
