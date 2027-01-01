@@ -670,62 +670,67 @@ fn parse_reader_source(
     }
 }
 
-/// The VLM corroboration gate (money-safety). Compares the VLM read against the deterministic
-/// template read of the SAME frame plus the money-conservation invariant, and returns `Err` (the
-/// `state` op abstains) on any disagreement or violation. Reuses the neural seam's consensus shape
-/// (a RELIABLE template vetoes; a template that abstained does not) and `number_read::conservation_ok`.
+/// The VLM corroboration gate (money-safety). Cross-checks the VLM read against the deterministic
+/// template read of the SAME frame (when one is available) and the money-conservation invariant, and
+/// returns `Err` (the `state` op abstains) on any disagreement or violation. Reuses the neural seam's
+/// consensus shape (a RELIABLE template vetoes; a template that abstained does not) and
+/// `number_read::conservation_ok`.
 ///
-/// - Money (`pot`; each seat's `stack`, `bet`): where the template read a value, the VLM must be
-///   within `money_tol` of it.
-/// - Cards (`board`, `hole` by positional slot): where the template read a card, the VLM must read
-///   the same one (the rank-gate idea — a card is trusted only when both agree).
-/// - Conservation: when `table_chips` is known, the VLM's `sum(stack + bet) + pot` must equal it
-///   within `money_tol` (skipped when the total is unknown — the tracker reconciles per hand).
+/// - Money (`pot`; each seat's `stack`, `bet`) and cards (`board`/`hole` by slot): checked ONLY when
+///   a `template` doc is given — where the template read a value/card, the VLM must agree (money
+///   within `money_tol`, cards exactly; the rank-gate idea).
+/// - Conservation: checked whenever `table_chips` is known, WITH OR WITHOUT a template — it is a
+///   property of the VLM doc alone (`sum(stack + bet) + pot` must equal the total within `money_tol`).
+///   This is why it is independent of the template: a connector with no template regions still gets
+///   the conservation cross-check. (A `vlm` reader with NEITHER a template nor `table_chips` is
+///   refused at load — see [`vlm_reader_corroboration_ok`] — so a money read never runs unchecked.)
 #[cfg(feature = "vlm-reader")]
 fn corroborate_vlm(
     vlm: &Value,
-    template: &Value,
+    template: Option<&Value>,
     money_tol: f64,
     table_chips: Option<f64>,
 ) -> Result<(), String> {
     let v = FrameState::parse(vlm);
-    let t = FrameState::parse(template);
 
-    let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
-        if let (Some(a), Some(b)) = (a, b) {
-            if (a - b).abs() > money_tol {
-                return Err(format!(
-                    "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
-                ));
-            }
-        }
-        Ok(())
-    };
-    money_ok("pot", v.pot, t.pot)?;
-    for ts in &t.seats {
-        if let Some(vs) = v.seats.iter().find(|s| s.id == ts.id) {
-            money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
-            money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
-        }
-    }
-
-    let cards_ok = |what: &str, vc: &[String], tc: &[String]| -> Result<(), String> {
-        for (i, t_card) in tc.iter().enumerate() {
-            if t_card.is_empty() {
-                continue; // the template did not read this slot — nothing to corroborate against
-            }
-            if let Some(v_card) = vc.get(i) {
-                if v_card != t_card {
+    if let Some(template) = template {
+        let t = FrameState::parse(template);
+        let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
+            if let (Some(a), Some(b)) = (a, b) {
+                if (a - b).abs() > money_tol {
                     return Err(format!(
-                        "vlm corroboration: {what}[{i}] {v_card} disagrees with template {t_card}"
+                        "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
                     ));
                 }
             }
+            Ok(())
+        };
+        money_ok("pot", v.pot, t.pot)?;
+        for ts in &t.seats {
+            if let Some(vs) = v.seats.iter().find(|s| s.id == ts.id) {
+                money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
+                money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
+            }
         }
-        Ok(())
-    };
-    cards_ok("board", &v.board, &t.board)?;
-    cards_ok("hole", &v.hole, &t.hole)?;
+
+        let cards_ok = |what: &str, vc: &[String], tc: &[String]| -> Result<(), String> {
+            for (i, t_card) in tc.iter().enumerate() {
+                if t_card.is_empty() {
+                    continue; // the template did not read this slot — nothing to corroborate against
+                }
+                if let Some(v_card) = vc.get(i) {
+                    if v_card != t_card {
+                        return Err(format!(
+                            "vlm corroboration: {what}[{i}] {v_card} disagrees with template {t_card}"
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+        cards_ok("board", &v.board, &t.board)?;
+        cards_ok("hole", &v.hole, &t.hole)?;
+    }
 
     if let Some(total) = table_chips {
         let stacks_plus_bets: Vec<Option<f64>> = v
@@ -741,6 +746,27 @@ fn corroborate_vlm(
         }
     }
     Ok(())
+}
+
+/// Money-safety load guard for a `reader.source: vlm` connector: a VLM money read must have SOMETHING
+/// to cross-check it against — either template frame config (so [`corroborate_vlm`] can compare money
+/// + cards) or a `table_chips` total (so the conservation sub-gate applies). A `vlm` reader with
+/// NEITHER would emit the VLM's stacks/bets/pot wholly unchecked — the design's rejected "VLM-solo"
+/// anti-goal — so it is refused at load.
+#[cfg(feature = "vlm-reader")]
+fn vlm_reader_corroboration_ok(
+    name: &str,
+    has_frame_config: bool,
+    table_chips: Option<f64>,
+) -> Result<(), String> {
+    if has_frame_config || table_chips.is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "{name}: a `reader.source: vlm` connector needs either template frame config (for the \
+         money + card corroboration gate) or a `reader.table_chips` total (for the money-conservation \
+         gate) — a VLM money read must not run with nothing to cross-check it"
+    ))
 }
 
 pub struct DesktopTransport {
@@ -1788,6 +1814,12 @@ impl DesktopTransport {
 
         // the gui-free reader (regions + recognizers + seats/hole/board groups)
         let reader = StateReader::from_transport(tr, &spec.name)?;
+        // money-safety: a `reader.source: vlm` connector must have something to cross-check a VLM
+        // money read against (template frame config or a `table_chips` total) — else refuse to load.
+        #[cfg(feature = "vlm-reader")]
+        if let ReaderSource::Vlm { table_chips, .. } = &reader_source {
+            vlm_reader_corroboration_ok(&spec.name, reader.needs_frame(), *table_chips)?;
+        }
 
         // optional dealer-puck template -> button seat (matched against the live screen, so it
         // stays on the transport rather than the gui-free reader).
@@ -2025,16 +2057,23 @@ impl DesktopTransport {
             timeout,
             token.as_deref(),
         )?;
-        // Corroboration gate: a `vlm` connector carries template config for money + card fields.
-        // Run the template reader on the SAME frame and require it to agree (money within tol, cards
-        // exactly, both only where the template read a reliable value) and the VLM doc to conserve
-        // chips. Any disagreement/violation → Err (abstain). A connector with no frame-reader config
-        // (`needs_frame() == false`) has nothing to corroborate with.
-        if self.reader.needs_frame() {
-            let mut corrob_history = CardHistory::default();
-            let template_doc = self.reader.read_next_from_rgb(&frame, &mut corrob_history);
-            corroborate_vlm(&vlm_doc, &template_doc, money_tol, table_chips)?;
-        }
+        // Corroboration gate. When the connector has template frame config, read the SAME frame with
+        // the template reader and require money + cards to agree. Use `read_from_rgb` (NOT
+        // `read_next_from_rgb` with a fresh history): a fresh history makes every card run=1, so with
+        // `stability >= 2` the stability hold would unread every card slot and card corroboration
+        // would silently pass on nothing. `read_from_rgb` reads the single frame with no stability
+        // hold, so the template's cards are actually present to veto a VLM misread.
+        //
+        // The conservation sub-gate (inside `corroborate_vlm`, keyed on `table_chips`) runs REGARDLESS
+        // of a template — it checks the VLM doc alone. A `vlm` reader with neither template config nor
+        // `table_chips` is refused at load (`vlm_reader_corroboration_ok`), so this never runs a money
+        // read with nothing to cross-check.
+        let template_doc = if self.reader.needs_frame() {
+            Some(self.reader.read_from_rgb(&frame))
+        } else {
+            None
+        };
+        corroborate_vlm(&vlm_doc, template_doc.as_ref(), money_tol, table_chips)?;
         Ok(vlm_doc)
     }
 
@@ -2225,9 +2264,9 @@ impl DesktopTransport {
                 "call".into(),
             ),
             Move::RaiseTo(size) => {
-                let pot = FrameState::parse(before).pot.unwrap_or(0.0);
-                let ceiling = raise_ceiling(before, &self.hero);
-                let preset = nearest_preset(pot, *size, ceiling);
+                // fail-closed: abstain if the sizing inputs did not read, rather than defaulting to a
+                // Min-sized bet (the geometry path refuses here too).
+                let preset = vlm_raise_preset(before, &self.hero, *size)?;
                 (
                     preset.phrase().to_string(),
                     targets.raise.as_ref(),
@@ -4084,6 +4123,21 @@ fn nearest_preset(pot: f64, to: f64, stack: Option<f64>) -> Preset {
     } else {
         Preset::Min
     }
+}
+
+/// Pick the bet-size preset for a VLM-grounded raise, or abstain. Fail-closed (money-safety): the
+/// pot AND the hero's committable ceiling (`stack + bet`) must read — the pot sizes the preset and
+/// the ceiling detects an all-in. When either is unreadable this is an `Err` (the geometry path
+/// refuses the same way), never a silent default to the smallest bet.
+#[cfg(feature = "vlm-reader")]
+fn vlm_raise_preset(before: &Value, hero: &str, size: f64) -> Result<Preset, String> {
+    let pot = FrameState::parse(before)
+        .pot
+        .ok_or("vlm raise needs the pot to size against, which did not read")?;
+    let ceiling = raise_ceiling(before, hero).ok_or(
+        "vlm raise needs the hero's stack + current bet to detect all-in, which did not read",
+    )?;
+    Ok(nearest_preset(pot, size, Some(ceiling)))
 }
 
 /// Turn a grounding result into the click, or abstain. `grounded` is the sidecar's pixel point (when
@@ -7392,7 +7446,7 @@ mod vlm_gate_tests {
         // vlm and template agree on cards + money → the gate passes (caller emits the vlm doc).
         let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
         let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
-        assert!(corroborate_vlm(&vlm, &tmpl, 0.0, None).is_ok());
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).is_ok());
     }
 
     #[test]
@@ -7400,7 +7454,7 @@ mod vlm_gate_tests {
         // vlm pot 0.05, template pot 0.50 → abstain (NEITHER value is emitted).
         let vlm = doc(0.05, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
         let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
-        let err = corroborate_vlm(&vlm, &tmpl, 0.0, None).unwrap_err();
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
         assert!(err.contains("pot"), "{err}");
     }
 
@@ -7409,7 +7463,7 @@ mod vlm_gate_tests {
         // a board card the template read differently from the vlm → abstain (rank-gate).
         let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
         let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Jd"], &[]);
-        assert!(corroborate_vlm(&vlm, &tmpl, 0.0, None).is_err());
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).is_err());
     }
 
     #[test]
@@ -7418,10 +7472,30 @@ mod vlm_gate_tests {
         // stacks+bets = 98 + 2 = 100; pot 0.50 → 100.50, so a claimed total of 1000 violates it.
         let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
         let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
-        let err = corroborate_vlm(&vlm, &tmpl, 0.0, Some(1000.0)).unwrap_err();
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(1000.0)).unwrap_err();
         assert!(err.contains("conservation"), "{err}");
         // …and it holds when the total matches (100 + 0.50).
-        assert!(corroborate_vlm(&vlm, &tmpl, 0.0, Some(100.5)).is_ok());
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_conservation_runs_without_a_template() {
+        // C1: the conservation sub-gate must apply even with NO template (no frame config) — it is a
+        // property of the VLM doc alone. A connector that sets table_chips but reads no templates
+        // must still have its VLM money read conservation-checked.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]); // sum(stack+bet)+pot = 100.50
+        let err = corroborate_vlm(&vlm, None, 0.0, Some(1000.0)).unwrap_err();
+        assert!(err.contains("conservation"), "{err}");
+        assert!(corroborate_vlm(&vlm, None, 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_reader_needs_something_to_corroborate_against() {
+        // C1 load guard: a vlm reader with neither template frame config nor a table_chips total is
+        // refused (it would emit a wholly-unchecked money read); either alone is accepted.
+        assert!(vlm_reader_corroboration_ok("t", false, None).is_err());
+        assert!(vlm_reader_corroboration_ok("t", true, None).is_ok()); // template corroboration
+        assert!(vlm_reader_corroboration_ok("t", false, Some(100.0)).is_ok()); // conservation
     }
 }
 
@@ -7441,6 +7515,26 @@ mod vlm_control_tests {
         assert_eq!(nearest_preset(100.0, 20.0, None), Preset::Min); // tiny -> Min
         assert_eq!(nearest_preset(100.0, 1000.0, Some(1000.0)), Preset::AllIn); // shove -> All-In
         assert_eq!(nearest_preset(0.0, 50.0, None), Preset::Min); // no pot to size against -> Min
+    }
+
+    #[test]
+    fn vlm_raise_abstains_on_unreadable_sizing() {
+        // I2: fail-closed — an unreadable pot or hero stack/bet must abstain (Err), not min-bet.
+        // deep stack (ceiling 900) so a raise-to of 100 is pot-sized, not all-in.
+        let full = json!({
+            "players": [{"id": "1", "stack": 900.0, "bet": 0.0}],
+            "numbers": {"pot": {"value": 100.0}},
+        });
+        assert_eq!(vlm_raise_preset(&full, "1", 100.0).unwrap(), Preset::Pot);
+        // pot missing -> abstain
+        let no_pot = json!({"players": [{"id": "1", "stack": 900.0, "bet": 0.0}]});
+        assert!(vlm_raise_preset(&no_pot, "1", 100.0).is_err());
+        // hero stack missing -> abstain (cannot detect all-in)
+        let no_stack = json!({
+            "players": [{"id": "1", "bet": 0.0}],
+            "numbers": {"pot": {"value": 100.0}},
+        });
+        assert!(vlm_raise_preset(&no_stack, "1", 100.0).is_err());
     }
 
     #[test]

@@ -58,6 +58,17 @@ def test_read_doc_shape_from_injected_answers():
     assert all({"id", "stack", "bet", "in_hand"} <= set(p) for p in doc["players"])
 
 
+def test_rescale_point_grid_to_pixels():
+    # the 0-1000 grid maps linearly to frame pixels, clamped to bounds.
+    assert vlm_core.rescale_point(None, 1280, 800) is None
+    assert vlm_core.rescale_point([500, 500], 1280, 800) == [640, 400]
+    assert vlm_core.rescale_point([0, 0], 1280, 800) == [0, 0]
+    assert vlm_core.rescale_point([1000, 1000], 1280, 800) == [1279, 799]  # clamped into frame
+    # a reply clearly OUTSIDE the 0-1000 grid (e.g. pixel coords after a model/prompt swap) is a
+    # protocol mismatch -> rejected, so the connector abstains/falls back instead of misclicking.
+    assert vlm_core.rescale_point([1280, 800], 1280, 800) is None
+
+
 # ------------------------------------------------- committable security-hardening unit tests
 
 def test_safe_calib_path_accepts_valid():

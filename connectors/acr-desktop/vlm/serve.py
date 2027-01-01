@@ -112,10 +112,9 @@ class VLM:
 
         w, h = Image.open(path).size
         raw = self._gen(path, self.point_tmpl.format(w=w, h=h, q=q))
-        p = vlm_core.parse_point(raw)
-        if p is not None:
-            p = [p[0] / 1000.0 * w, p[1] / 1000.0 * h]  # Qwen3-VL emits 0-1000 normalized -> pixels
-        return p
+        # vlm_core owns the 0-1000 -> pixel conversion (single source of truth; the Rust client never
+        # rescales), with range-validation + bounds-clamp so a stray reply can't misclick.
+        return vlm_core.rescale_point(vlm_core.parse_point(raw), w, h)
 
 
 class Handler(BaseHTTPRequestHandler):

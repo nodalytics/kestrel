@@ -96,6 +96,31 @@ def parse_point(text):
     return None
 
 
+def rescale_point(p, w, h):
+    """Convert a model point on the 0-1000 grid to frame pixels, clamped to the frame.
+
+    This is the SINGLE place the 0-1000 -> pixel conversion happens (the ground prompt asks for a
+    0-1000 grid; the Rust client never rescales). Money-safety for the control path:
+    - A reply clearly OUTSIDE the 0-1000 grid is a protocol mismatch (e.g. a model/prompt that
+      returns pixels) -> return None (the connector then falls back to geometry or abstains) rather
+      than clamp-and-misclick at an edge.
+    - A small rounding overflow is clamped into the grid, and the resulting pixel is clamped to
+      [0, w-1] x [0, h-1], so a stray reply can never produce an off-screen click.
+
+    `p` is [x, y] (from parse_point) or None.
+    """
+    if p is None:
+        return None
+    x, y = p[0], p[1]
+    if not (-1.0 <= x <= 1001.0 and -1.0 <= y <= 1001.0):
+        return None  # outside the 0-1000 grid by more than rounding -> reject
+    cx = min(1000.0, max(0.0, x))
+    cy = min(1000.0, max(0.0, y))
+    px = min(w - 1, max(0, int(round(cx / 1000.0 * w))))
+    py = min(h - 1, max(0, int(round(cy / 1000.0 * h))))
+    return [px, py]
+
+
 def read(frame, calibration, ask):
     """Read a table frame into the FrameState doc. `ask(image_path, question) -> str`."""
     from PIL import Image
