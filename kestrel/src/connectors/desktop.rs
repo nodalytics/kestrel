@@ -695,21 +695,35 @@ fn corroborate_vlm(
 
     if let Some(template) = template {
         let t = FrameState::parse(template);
+        // `vlm` = a, `template` = b. Fail-closed both ways (security review): a value the template
+        // read RELIABLY but the VLM did NOT report (a None) is a DISAGREEMENT, not a pass — otherwise
+        // the VLM could silently drop a money field the template saw and slip the gate.
         let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
-            if let (Some(a), Some(b)) = (a, b) {
-                if (a - b).abs() > money_tol {
-                    return Err(format!(
-                        "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
-                    ));
-                }
+            match (a, b) {
+                (Some(a), Some(b)) if (a - b).abs() > money_tol => Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
+                )),
+                (None, Some(b)) => Err(format!(
+                    "vlm corroboration: {what} did not read but the template read {b} — abstaining"
+                )),
+                _ => Ok(()),
             }
-            Ok(())
         };
         money_ok("pot", v.pot, t.pot)?;
         for ts in &t.seats {
-            if let Some(vs) = v.seats.iter().find(|s| s.id == ts.id) {
-                money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
-                money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
+            match v.seats.iter().find(|s| s.id == ts.id) {
+                Some(vs) => {
+                    money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
+                    money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
+                }
+                // the template read a seat the VLM does not report: abstain if it read money there.
+                None if ts.stack.is_some() || ts.bet.is_some() => {
+                    return Err(format!(
+                        "vlm corroboration: template read money for seat {} but the VLM did not report it",
+                        ts.id
+                    ));
+                }
+                None => {}
             }
         }
 
@@ -718,11 +732,18 @@ fn corroborate_vlm(
                 if t_card.is_empty() {
                     continue; // the template did not read this slot — nothing to corroborate against
                 }
-                if let Some(v_card) = vc.get(i) {
-                    if v_card != t_card {
+                match vc.get(i) {
+                    Some(v_card) if v_card == t_card => {}
+                    Some(v_card) => {
                         return Err(format!(
                             "vlm corroboration: {what}[{i}] {v_card} disagrees with template {t_card}"
-                        ));
+                        ))
+                    }
+                    // the template read a card the VLM did not — abstain (never trust a partial board).
+                    None => {
+                        return Err(format!(
+                            "vlm corroboration: {what}[{i}] not read by the VLM but the template read {t_card} — abstaining"
+                        ))
                     }
                 }
             }
@@ -2267,11 +2288,11 @@ impl DesktopTransport {
                 // fail-closed: abstain if the sizing inputs did not read, rather than defaulting to a
                 // Min-sized bet (the geometry path refuses here too).
                 let preset = vlm_raise_preset(before, &self.hero, *size)?;
-                (
-                    preset.phrase().to_string(),
-                    targets.raise.as_ref(),
-                    format!("raise→{preset:?}"),
-                )
+                // NO geometry fallback for a sized raise: `targets.raise` is the generic raise button
+                // and does not encode the chosen preset, so a grounding miss clicking it would commit a
+                // wrong-sized bet. Pass None → `ground_to_action` abstains if the preset button is not
+                // grounded (security review: fail-open-fallback).
+                (preset.phrase().to_string(), None, format!("raise→{preset:?}"))
             }
         };
 
@@ -7496,6 +7517,42 @@ mod vlm_gate_tests {
         assert!(vlm_reader_corroboration_ok("t", false, None).is_err());
         assert!(vlm_reader_corroboration_ok("t", true, None).is_ok()); // template corroboration
         assert!(vlm_reader_corroboration_ok("t", false, Some(100.0)).is_ok()); // conservation
+    }
+
+    #[test]
+    fn vlm_missing_value_is_disagreement() {
+        // security review (fail-open-corroboration): a value the template read RELIABLY but the VLM
+        // DID NOT report must count as a disagreement (abstain), not a silent pass — otherwise the
+        // VLM could drop a money field or a board card the template saw and slip the gate.
+
+        // (a) the VLM omits the pot the template read.
+        let v_no_pot = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {},
+        });
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let err = corroborate_vlm(&v_no_pot, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("pot"), "{err}");
+
+        // (b) the VLM board is SHORTER than the template's (it missed a card the template read).
+        let v_short = doc(0.50, 98.0, 2.0, &["3h", "Kc"], &[]);
+        let t_full = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        assert!(corroborate_vlm(&v_short, Some(&t_full), 0.0, None).is_err());
+
+        // (c) the template read money for a seat the VLM does not report at all.
+        let v_one = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": [], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let t_two = json!({
+            "players": [
+                {"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true},
+                {"id": "2", "stack": 50.0, "bet": 0.0, "in_hand": true},
+            ],
+            "board": [], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let err = corroborate_vlm(&v_one, Some(&t_two), 0.0, None).unwrap_err();
+        assert!(err.contains("seat 2"), "{err}");
     }
 }
 
