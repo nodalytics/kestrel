@@ -152,6 +152,9 @@ pub struct PracticeConfig {
     pub bounty: f64,
     /// off by default. Its tree is 200bb deep with no antes, so short stacks play it off its training
     pub heads_up: Option<HeadsUp>,
+    /// a shallower heads-up model and the effective stack (chips) at or below which it plays instead of `heads_up`:
+    /// tournaments reach two-handed play short, far from the 200bb pack's tree
+    pub heads_up_short: Option<(HeadsUp, i64)>,
 }
 
 impl Default for PracticeConfig {
@@ -168,6 +171,7 @@ impl Default for PracticeConfig {
             human_name: "You".into(),
             bounty: 0.0,
             heads_up: None,
+            heads_up_short: None,
         }
     }
 }
@@ -795,7 +799,14 @@ impl<'a> PracticeTournament<'a> {
             let to_call = t.bet - t.contrib[i];
             let na = t.menu().a;
             // two left and the switch on: a model seat plays the heads-up model's move (off its tree: the net's)
-            let hu_pick = match &self.cfg.heads_up {
+            // two-handed, the effective stack (the smaller one) picks the shallower model at or below its switch
+            let hu = match (&self.cfg.heads_up, &self.cfg.heads_up_short) {
+                (Some(_), Some((s, max))) if n == 2 && t.avail[i].min(t.avail[1 - i]) <= *max => {
+                    Some(s)
+                }
+                (h, _) => h.as_ref(),
+            };
+            let hu_pick = match hu {
                 Some(h) if n == 2 && !players[pw].human => hu_move(
                     h,
                     &t,

@@ -152,7 +152,7 @@ struct Deal {
 
 /// Err where the C++ throws std::invalid_argument: the cards cannot be dealt
 #[allow(clippy::too_many_arguments)]
-pub fn ninemax_search(
+pub fn mtt_search(
     net: &Net,
     t: &Table,
     ctx: &TourneyCtx,

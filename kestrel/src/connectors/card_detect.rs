@@ -8,6 +8,8 @@
 use image::{imageops, RgbImage};
 
 #[cfg(feature = "neural-reader")]
+pub(super) use runtime::open_session;
+#[cfg(feature = "neural-reader")]
 pub use runtime::CardDetector;
 
 /// One card found on a frame.
@@ -217,6 +219,28 @@ mod runtime {
         Ok(slot.insert(env).clone())
     }
 
+    /// Loads an ONNX model on `device`, in the process's onnxruntime environment.
+    pub(in crate::connectors) fn open_session(
+        model_path: &Path,
+        device: Device,
+    ) -> Result<Session, String> {
+        let env = environment()?;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let mut builder = Session::builder(&env)
+            .map_err(|e| e.to_string())?
+            .with_intra_threads(threads)
+            .map_err(|e| e.to_string())?;
+        if device == Device::Cuda {
+            // without `error_on_failure` ort would fall back to the CPU and say nothing
+            builder = builder
+                .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
+                .map_err(|e| e.to_string())?;
+        }
+        builder
+            .commit_from_file(model_path)
+            .map_err(|e| e.to_string())
+    }
+
     /// A loaded card detection model.
     pub struct CardDetector {
         // running a session needs `&mut`
@@ -228,21 +252,7 @@ mod runtime {
         /// through `ORT_DYLIB_PATH`, else by its usual name.
         pub fn load(model_path: &Path, device: Device) -> Result<Self, String> {
             let fail = |e: String| format!("card model {}: {e}", model_path.display());
-            let env = environment()?;
-            let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-            let mut builder = Session::builder(&env)
-                .map_err(|e| fail(e.to_string()))?
-                .with_intra_threads(threads)
-                .map_err(|e| fail(e.to_string()))?;
-            if device == Device::Cuda {
-                // without `error_on_failure` ort would fall back to the CPU and say nothing
-                builder = builder
-                    .with_execution_providers([ort::ep::CUDA::default().build().error_on_failure()])
-                    .map_err(|e| fail(e.to_string()))?;
-            }
-            let session = builder
-                .commit_from_file(model_path)
-                .map_err(|e| fail(e.to_string()))?;
+            let session = open_session(model_path, device).map_err(fail)?;
             let names = session
                 .metadata()
                 .map_err(|e| fail(e.to_string()))?

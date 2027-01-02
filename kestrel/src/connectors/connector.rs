@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{json, Map, Value};
 
 use super::json_util::{contains, get_i64, pairs, parse, size, value_i64, value_int, value_str};
-use super::model_fetch::url_host;
+use super::model_fetch::{check_transport_paths, url_host};
 use super::yaml::from_yaml;
 use crate::core::random::std_sort;
 
@@ -231,16 +231,74 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
             } else {
                 "desktop: this computer's screen, mouse and keyboard".to_string()
             });
+        let model = tr.get("cards").and_then(|cards| cards.get("model"));
+        // a path on another machine (UNC) would be an undisclosed host
+        check_transport_paths(tr).map_err(|e| format!("{}: {e}", c.name))?;
         // a card model named by URL is downloaded from there: disclose that host too
-        if let Some(url) = tr
-            .get("cards")
-            .and_then(|cards| cards.get("model"))
+        if let Some(url) = model
             .and_then(|model| model.get("url"))
             .and_then(Value::as_str)
         {
             c.hosts.push(
                 url_host(url).unwrap_or_else(|| "a card model url that cannot be read".into()),
             );
+        }
+        // a NUMBER model named by URL is fetched the same way: disclose its host too
+        if let Some(url) = tr
+            .get("numbers")
+            .and_then(|numbers| numbers.get("model"))
+            .and_then(|model| model.get("url"))
+            .and_then(Value::as_str)
+        {
+            c.hosts.push(
+                url_host(url).unwrap_or_else(|| "a number model url that cannot be read".into()),
+            );
+        }
+        // a `reader.source: vlm` connector POSTs the captured frame + token to a sidecar: refuse a
+        // non-loopback endpoint at check/install time (not only at play), and disclose the host.
+        if tr
+            .get("reader")
+            .and_then(|r| r.get("source"))
+            .and_then(Value::as_str)
+            == Some("vlm")
+        {
+            let endpoint = tr
+                .get("reader")
+                .and_then(|r| r.get("endpoint"))
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807");
+            if !super::desktop::vlm_endpoint_is_loopback(endpoint) {
+                return Err(format!(
+                    "{}: transport.reader.endpoint must be a loopback http URL \
+                     (e.g. http://127.0.0.1:8807), got {endpoint:?}",
+                    c.name
+                ));
+            }
+            c.hosts
+                .push(url_host(endpoint).unwrap_or_else(|| "the vlm sidecar endpoint".into()));
+        }
+        // a `control.source: vlm` connector POSTs the captured frame + token to the grounder
+        // sidecar: same refusal + disclosure as the reader source above.
+        if tr
+            .get("control")
+            .and_then(|c| c.get("source"))
+            .and_then(Value::as_str)
+            == Some("vlm")
+        {
+            let endpoint = tr
+                .get("control")
+                .and_then(|c| c.get("endpoint"))
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807");
+            if !super::desktop::vlm_endpoint_is_loopback(endpoint) {
+                return Err(format!(
+                    "{}: transport.control.endpoint must be a loopback http URL \
+                     (e.g. http://127.0.0.1:8807), got {endpoint:?}",
+                    c.name
+                ));
+            }
+            c.hosts
+                .push(url_host(endpoint).unwrap_or_else(|| "the vlm grounder endpoint".into()));
         }
     } else {
         let ws = value_str(tr, "websocket", "")?; // default worked out first, as the C++ argument is
@@ -1303,6 +1361,39 @@ fields:
         );
     }
 
+    /// Regression guard on the SHIPPED data file: connectors/acr-desktop/spin3max.yaml is the
+    /// desktop (in-guest / local-capture) PLAY connector. It must load as a playable structured
+    /// connector, not regress to the codec-less read-only scaffold that `kestreld check`/`play`
+    /// reject with "no codec". Also pins the money-safety invariants the file must keep: the
+    /// in-guest desktop transport and the fail-closed `observe_only`.
+    #[test]
+    fn shipped_desktop_spin3max_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../connectors/acr-desktop/spin3max.yaml"
+        );
+        let c = load_connector(path).expect(
+            "shipped connectors/acr-desktop/spin3max.yaml must load as a playable connector",
+        );
+        assert_eq!(
+            c.codec, "structured",
+            "desktop spin3max must declare a structured codec, not the read-only scaffold"
+        );
+        assert_eq!(c.name, "acr-spin3max");
+        assert_eq!(c.variant, "nlhe");
+        assert_eq!(c.players, 3);
+        assert_eq!(
+            c.raw["transport"]["type"].as_str(),
+            Some("desktop"),
+            "must use the in-guest desktop transport"
+        );
+        assert_eq!(
+            c.raw.get("observe_only").and_then(|v| v.as_bool()),
+            Some(true),
+            "must stay observe_only (fail-closed reads)"
+        );
+    }
+
     /// An `op` route must NOT be a back door around the HTTP/WS route checks on an ordinary
     /// connector: it is rejected unless the transport is desktop/vnc.
     #[test]
@@ -1427,6 +1518,25 @@ fields:
         );
         assert_eq!(remote[0], local[0]);
         assert_eq!(remote[1..], ["models.example:8443".to_string()]);
+    }
+
+    /// A NUMBER model named by URL is downloaded from there too, so `kestreld check` must name that
+    /// host (credentials, path and query stripped) — just as it does for a card model.
+    #[test]
+    fn a_number_model_url_is_disclosed_as_a_host() {
+        let hosts = |model: &str| {
+            let numbers = format!("type: desktop\n  numbers: {{model: {model}}}");
+            let yaml = DESKTOP_YAML.replace("type: desktop", &numbers);
+            assert_ne!(yaml, DESKTOP_YAML);
+            load_yaml(&yaml).unwrap().hosts
+        };
+        let local = hosts(r#""numbers.onnx""#);
+        assert_eq!(local.len(), 1, "{local:?}");
+        let remote = hosts(
+            r#"{url: "https://user:s3cret@weights.example:9443/n.onnx?sig=s3cret", sha256: "00"}"#,
+        );
+        assert_eq!(remote[0], local[0]);
+        assert_eq!(remote[1..], ["weights.example:9443".to_string()]);
     }
 
     /// `observe_only` is rejected on a transport that cannot enforce it (HTTP), so it can never give

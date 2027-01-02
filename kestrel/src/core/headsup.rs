@@ -137,13 +137,16 @@ pub struct HUBlueprint {
     // per engine, so off-tree mappings differ between runs (within a hand they are fixed: see decide)
     salt: u64,
     resolve_floor: bool,
+    // both seats' starting chips in the tree it was trained on (20000: 200bb)
+    depth: i64,
     last_history: Vec<Step>,
     // the defence floor's range and strengths for the last few lines: the same for every holding asked at a spot (an
     // off-tree bet maps by our cards, so a spot can have a few lines), and the river's range costs a hand-strength
     // evaluation per holding
     floor_memo: std::sync::Mutex<Vec<FloorLine>>,
     // the re-solve's gadget values: 0 the opponent's best response to the blueprint, 1 the blueprint's own values
-    // (the opponent playing it), 2 none (unsafe)
+    // (the opponent playing it; the default: it beats its own blueprint and LBR wins less from it than from 0),
+    // 2 none (unsafe)
     pub(crate) gadget: u8,
 }
 
@@ -157,6 +160,53 @@ fn split(s: &str, sep: char) -> Vec<String> {
         v.pop();
     }
     v
+}
+
+/// the depth of a tree without an all-in at its first decision (none was ever trained): the 200bb game's
+pub const DEFAULT_DEPTH: i64 = 20000;
+
+/// a tree's depth: the chips both seats have in at the all-in child of the first decision
+fn node_depth(nodes: &[Node]) -> Option<i64> {
+    let root = nodes.first()?;
+    let k = root.labels.iter().position(|l| l == "allin")?;
+    let ch = nodes.get(*root.children.get(k)? as usize)?;
+    Some(ch.c[0].max(ch.c[1]))
+}
+
+/// the depth of the pack in `dir`, from its tree.tsv alone (no strategy, no buckets): the line of the first decision,
+/// then its all-in child's chips. None if the file is missing or has no all-in there
+pub fn tree_depth(dir: &Path) -> Option<i64> {
+    let tree = std::fs::read_to_string(dir.join("tree.tsv")).ok()?;
+    let row = |l: &str| -> Vec<String> {
+        l.trim_end_matches('\r')
+            .split('\t')
+            .map(String::from)
+            .collect()
+    };
+    let mut lines = tree.lines().skip(1);
+    let root = row(lines.next()?);
+    let (labels, kids) = (split(root.get(7)?, ','), split(root.get(8)?, ','));
+    let want = kids.get(labels.iter().position(|l| l == "allin")?)?.clone();
+    let ch = lines.map(row).find(|f| f.first() == Some(&want))?;
+    let (c0, c1) = (
+        ch.get(4)?.parse::<i64>().ok()?,
+        ch.get(5)?.parse::<i64>().ok()?,
+    );
+    Some(c0.max(c1))
+}
+
+/// which of several heads-up packs plays a hand, by their depths (chips) and the hand's effective stack (chips):
+/// at or below `short_max` (0 turns it off) the shallowest pack no deeper than `short_max`, otherwise, or if there is
+/// none, the deepest. A pack plays every stack, mapping bets into its own tree; this only picks the nearer one
+pub fn pick_by_depth(depths: &[i64], effective: i64, short_max: i64) -> Option<usize> {
+    let deepest = (0..depths.len()).max_by_key(|&k| (depths[k], std::cmp::Reverse(k)));
+    if short_max <= 0 || effective > short_max {
+        return deepest;
+    }
+    (0..depths.len())
+        .filter(|&k| depths[k] <= short_max)
+        .min_by_key(|&k| (depths[k], k))
+        .or(deepest)
 }
 
 fn read_file(p: &Path) -> Option<Vec<u8>> {
@@ -266,6 +316,7 @@ impl HUBlueprint {
                 }
             }
         }
+        let depth = node_depth(&nodes).unwrap_or(DEFAULT_DEPTH);
         let (mut avg, mut avgf) = (vec![], vec![]);
         if let Some(b) = read_file(&dir.join("avg.f32")) {
             avgf = b
@@ -288,14 +339,21 @@ impl HUBlueprint {
             resolved: BTreeMap::new(),
             last_history: vec![],
             floor_memo: std::sync::Mutex::new(Vec::new()),
-            gadget: 0,
+            gadget: 1,
             ts: TexasSolverConfig::default(),
             use_ts: false,
             ts_trees: BTreeMap::new(),
             purify,
             salt: os_random(),
             resolve_floor: true,
+            depth,
         })
+    }
+
+    /// both seats' starting chips in the pack's tree (20000 for the 200bb pack, 2000 for a 20bb one): the stack a
+    /// hand dealt for this pack starts with
+    pub fn depth(&self) -> i64 {
+        self.depth
     }
 
     /// safe re-solving of river spots: CFR+ iterations (0 = off) and the gadget's minimum opponent reach
@@ -344,9 +402,12 @@ impl HUBlueprint {
         self.min_reach = keep;
         out
     }
-    /// the re-solve's gadget values (see the field): 0 best response, 1 the blueprint's own, 2 none
+    /// the re-solve's gadget values (see the field): 0 best response, 1 the blueprint's own (the default), 2 none
     pub fn set_resolve_gadget(&mut self, mode: u8) {
         self.gadget = mode;
+    }
+    pub fn resolve_gadget(&self) -> u8 {
+        self.gadget
     }
     pub fn resolve_floor(&self) -> bool {
         self.resolve_floor
@@ -962,4 +1023,45 @@ fn strengths(board: &[i32]) -> Vec<f64> {
         pct[k] = r as f64 / d;
     }
     pct
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pick_by_depth, tree_depth};
+
+    #[test]
+    fn the_short_pack_plays_at_or_below_the_switch() {
+        let d = [20000, 2000];
+        assert_eq!(pick_by_depth(&d, 20000, 4000), Some(0));
+        assert_eq!(pick_by_depth(&d, 4001, 4000), Some(0));
+        assert_eq!(pick_by_depth(&d, 4000, 4000), Some(1));
+        assert_eq!(pick_by_depth(&d, 1500, 4000), Some(1));
+        assert_eq!(pick_by_depth(&d, 1500, 0), Some(0)); // the switch off
+        assert_eq!(pick_by_depth(&[20000], 1500, 4000), Some(0)); // no short pack
+        assert_eq!(pick_by_depth(&[20000, 5000], 1500, 4000), Some(0)); // none shallow enough
+        assert_eq!(pick_by_depth(&[2000, 20000, 1000], 900, 4000), Some(2));
+        assert_eq!(pick_by_depth(&[], 900, 4000), None);
+    }
+
+    #[test]
+    fn a_tree_states_its_depth_at_the_first_all_in() {
+        let dir = std::env::temp_dir().join(format!("kestrel-depth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tree = "id\tkind\tplayer\tstreet\tc0\tc1\toffset\tlabels\tchildren\n\
+                    0\t0\t0\t0\t50\t100\t0\tfold,call,allin\t1,2,3\n\
+                    1\t1\t0\t0\t50\t100\t0\t\t\n\
+                    2\t2\t0\t0\t100\t100\t0\t\t\n\
+                    3\t0\t1\t0\t2000\t100\t6\tfold,call\t4,5\n";
+        std::fs::write(dir.join("tree.tsv"), tree).unwrap();
+        let got = tree_depth(&dir);
+        std::fs::write(
+            dir.join("tree.tsv"),
+            "id\n0\t0\t0\t0\t50\t100\t0\tfold,call\t1,2\n",
+        )
+        .unwrap();
+        let none = tree_depth(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, Some(2000));
+        assert_eq!(none, None);
+    }
 }

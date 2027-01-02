@@ -453,6 +453,15 @@ impl HandTracker {
             .any(|a| a.kind == ActKind::Fold && !self.corroborated_out.contains(&a.player))
     }
 
+    /// A frame that cannot be read at all: nothing is tracked from it, and it is not actionable.
+    pub(crate) fn skip_frame(&mut self) -> FrameOutcome {
+        // reads either side of the gap are not consecutive: nothing is corroborated across it
+        self.out_streak.clear();
+        self.in_streak.clear();
+        self.last_outcome = FrameOutcome::Inconclusive;
+        self.last_outcome
+    }
+
     /// The tracker's verdict on the most recently observed frame (see [`FrameOutcome`]). The act
     /// path reads this to proceed only on a positively-reconciled frame.
     pub fn last_outcome(&self) -> FrameOutcome {
@@ -1824,6 +1833,24 @@ mod tests {
         // wrong-street re-fold).
         assert_eq!(t.observe(&folded(Some(false))), FrameOutcome::Reconciled);
         assert_eq!(t.actions(), &[a("2", 0, ActKind::Fold, None, None)]);
+    }
+
+    #[test]
+    fn a_skipped_frame_breaks_fold_corroboration() {
+        // out / a frame that could not be read (it may have shown the seat in) / out: the two
+        // out-reads are not consecutive, so they must not confirm the fold.
+        let mut t = HandTracker::default();
+        t.observe(&clean_preflop(&["Ah", "Kd"]));
+        let folded = || {
+            let mut f = clean_preflop(&["Ah", "Kd"]);
+            f.seats[1].in_hand = Some(false);
+            f
+        };
+        assert_eq!(t.observe(&folded()), FrameOutcome::Inconclusive);
+        assert_eq!(t.skip_frame(), FrameOutcome::Inconclusive);
+        assert_eq!(t.observe(&folded()), FrameOutcome::Inconclusive);
+        // two in a row do
+        assert_eq!(t.observe(&folded()), FrameOutcome::Reconciled);
     }
 
     #[test]

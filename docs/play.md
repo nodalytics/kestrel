@@ -18,6 +18,22 @@ kestreld serve --pack pack --connectors connectors --web kestrel/web --assets as
                                                        # the web app at http://127.0.0.1:8790/ with live tables
 ```
 
+## Short heads-up stacks
+
+The default heads-up pack is trained at 200bb. A pack trained shallower (a 20bb blueprint, kestrel-research
+`results/2026-12-25-hu20.md`) goes in a folder under `packs/` beside the data pack, for example `packs/hu20`. It needs
+the data pack's card abstraction. It is listed as `hu-blueprint-hu20`, with its depth.
+
+When `hu-blueprint` plays a hand with an effective stack of at most 40bb, the 20bb pack plays it instead. This covers
+`/v1/decide`, a connector session and the tournament practice table's heads-up switch. The switch point is a setting:
+`kestreld serve --hu-short-bb N`, `kestreld play --hu-short-bb N`, or `hu_short_bb` in `settings.json`; `0` turns
+it off. A connector's game fixes the stack, so its session picks once at the start. The tournament switch picks hand by
+hand, from the smaller of the two stacks.
+
+The 40bb default sits between the two depths: a hand at 40bb is twice the short tree's depth and a fifth of the deep
+one's. Naming a pack (`--model hu-blueprint-hu20`) always plays that pack. A heads-up practice table deals at its models'
+depth, so two models trained at different depths cannot share one.
+
 ## 9-max tables
 
 **9-max tables.** A table connector (`codec: structured`) is played by a 9-max model at 2–9 handed tables, any bet sizes. The test platform is a PokerKit tournament against rule bots on this computer:

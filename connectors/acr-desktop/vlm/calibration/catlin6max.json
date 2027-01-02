@@ -1,0 +1,27 @@
+{
+  "name": "catlin6max",
+  "table": "cash",
+  "sb": 0.01,
+  "bb": 0.02,
+  "ante": 0.0,
+  "board_fr": [0.30, 0.37, 0.72, 0.57],
+  "hole_fr": [0.37, 0.60, 0.60, 0.84],
+  "board_scale": 2.2,
+  "hole_scale": 2.2,
+  "seat_scale": 2.0,
+  "layout": [
+    ["seat_bl", "the bottom-left", null, [0.00, 0.58, 0.22, 0.80]],
+    ["seat_tc", "the top-center", null, [0.26, 0.02, 0.47, 0.22]],
+    ["seat_tr", "the top-right", null, [0.57, 0.08, 0.80, 0.30]],
+    ["seat_bc", "the bottom-center", null, [0.26, 0.64, 0.48, 0.86]],
+    ["seat_cr", "the center-right", null, [0.49, 0.52, 0.75, 0.76]]
+  ],
+  "pos2id": {
+    "bottom-left": "seat_bl",
+    "top-center": "seat_tc",
+    "top-right": "seat_tr",
+    "bottom-center": "seat_bc",
+    "center-right": "seat_cr",
+    "far-left": "seat_fl"
+  }
+}

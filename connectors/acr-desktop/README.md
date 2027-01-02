@@ -10,6 +10,68 @@ These are abstract glyph shapes (no account/player data). They are produced
 by, and must stay matched to, the recognizer's own normalization — do not
 hand-edit them, regenerate instead.
 
+## Reading with a VLM (`reader.source: vlm`)
+
+The templates above feed the default reader (regions + `card_vision` +
+`digit_vision`). A connector can instead read the **whole frame** through a
+local Qwen3-VL sidecar — no per-slot templates, no rect calibration — by
+setting the reader source in `transport`:
+
+```yaml
+transport:
+  type: vnc            # or the in-guest backend
+  reader:
+    source: vlm
+    endpoint: http://127.0.0.1:8807   # the sidecar (loopback); default shown
+    calibration: catlin6max           # connectors/acr-desktop/vlm/calibration/<name>.json
+    timeout_ms: 8000                  # per-read bound; default shown
+    # token: <shared secret>          # optional; falls back to $VLM_SIDECAR_TOKEN
+```
+
+The `state` op then captures one frame, POSTs it to the sidecar's `/read`, and
+feeds the returned doc to the same `FrameState` the template reader produces —
+so the tracker, model, and `act` path downstream are unchanged.
+
+This needs a `vlm-reader` build (`cargo build -p kestrel-poker --features
+vlm-reader`): a `source: vlm` spec on a build **without** the feature refuses to
+load and names the feature, never silently falling back to the template reader.
+Fail-closed holds at runtime too — a sidecar that is down, slow, or answers with
+anything but a well-formed doc makes the `state` op error rather than return a
+guessed or stale read.
+
+Start and calibrate the sidecar with `scripts/vlm-setup.sh`; its contract,
+prompts, and calibration format live in `vlm/README.md`.
+
+## Acting with a VLM (`control.source: vlm`)
+
+The control path has the same VLM option. Instead of clicking fixed
+`control.targets` rects, the `act` op locates the named button on the live
+frame with the sidecar's `/ground` and clicks there:
+
+```yaml
+transport:
+  control:
+    source: vlm
+    endpoint: http://127.0.0.1:8807   # loopback only (enforced); default shown
+    timeout_ms: 8000
+    # token: ...                      # optional; else $VLM_SIDECAR_TOKEN
+    targets:                          # OPTIONAL geometry FALLBACK, per target
+      fold: [718, 699, 187, 45]
+```
+
+Fold grounds *the Fold button*, check/call *the Call or Check button*, and a
+raise maps its requested size to the nearest bet-size preset (Min / ½ / ¾ / Pot
+/ All-In) and grounds that button — no bet-field typing. The target phrases are
+the ones in `vlm/prompts/ground.md`.
+
+Money-safety is fail-closed: if the grounder cannot locate a target it falls
+back to that target's geometry rect **only when one is configured**, otherwise
+the op abstains (no click). After the click the table is re-read and the move is
+confirmed to have registered (the action bar cleared, or chips/board/hole
+changed consistently); an unconfirmed act halts rather than assuming success.
+Like the reader, `control.source: vlm` needs a `vlm-reader` build and a loopback
+endpoint — both are refused at load otherwise.
+
 ## Why not glance's templates
 
 Templates are skin- and profile-specific. glance's complete set
@@ -47,6 +109,13 @@ grayscale port cannot — so suit safety rests on clean pips + the reject margin
 client skin, so the normalized glyphs match the 6-max set). Only `5 6 7` were
 taken from those frames — adding big-card copies of ranks that already had
 6-max templates caused `8`<->`9` cross-size confusion.
+
+`*_frames_*` and `*_spincap2_*` are `J Q 10` (board and hero) and `A 7` (hero) harvested
+from the maximized 1280x800 spin skin, at the spec's own slot rects, because the 6-max
+templates did not confirm those ranks there. They are not produced by `harvest_cards`:
+the source frames are private. A hero crop must be cut from the widest rank region
+(`0.65 x 0.65`); the region `harvest_rank` prefers truncates the glyph on the 70 px hero
+cards, and such a fragment must never become a template.
 
 ## Digits (`digits/`)
 

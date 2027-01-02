@@ -37,11 +37,43 @@
 //!     model: "cards.onnx"            # neural only: the YOLOv8 card detector, a local path, or
 //!                                    #   {url: "https://...", sha256: "..."}: fetched once, checked;
 //!                                    #   a public address and no redirects
+//!                                    # KESTREL_CARDS_ENGINE and KESTREL_CARDS_MODEL (a path),
+//!                                    #   when set, override `engine` and `model`
 //!     hole_band: [580, 540, 160, 90] # neural only: [x, y, w, h], cut into one equal column per
 //!     board_band: [430, 310, 420, 90]#   `hole` / `board` slot; each card index sits mid-column
+//!                                    #   (one near a column edge is not read); bands must not
+//!                                    #   overlap or leave the frame, 24 px a column or more
+//!                                    #   Cards in a second row above or below the board's (run
+//!                                    #   it twice) leave the whole board unknown, so no band
+//!                                    #   should reach another player's shown cards
+//!                                    #   The template engine does the same when a card face
+//!                                    #   shows about half a card above or below a `board` slot
+//!     corroboration: rank_gate       # neural only. `rank_gate` (default): a card is read only if
+//!                                    #   the template reads the same rank; the suit is the
+//!                                    #   detector's, if it has the colour of the pip on screen.
+//!                                    #   `full_agree`: rank and suit must match.
+//!                                    #   `off`: the detector alone, templates fill what it leaves
+//!                                    #   (it makes confident rank errors; not for live play)
+//!     stability: 2                   # a card slot is read only once it has read the same card on
+//!                                    #   this many frames running (1 to 10; `off` is 1: each frame
+//!                                    #   alone). Default 2 with the neural engine, 1 without
 //!   numbers:
 //!     digits_dir: "templates/digits" # 64x64 grayscale 0-9 (+ $) glyph templates
 //!     margin: 0.08                   # optional threshold/margin overrides
+//!     engine: template               # or `neural` (needs the `neural-reader` build); default
+//!                                    #   template. A `neural` spec on a build WITHOUT the feature
+//!                                    #   REFUSES to load at ANY trust (no silent template fallback).
+//!     trust: shadow                  # neural only: shadow | agree | solo (default shadow).
+//!                                    #   shadow = emit the template value (neural logged only);
+//!                                    #   agree  = emit only when neural == template (neural may
+//!                                    #            veto to null, never add); solo = neural value when
+//!                                    #            L0-L3 pass and no reliable template disagrees (a
+//!                                    #            neural abstain → null, never the template value).
+//!     model: "numbers.onnx"          # neural only: the PP-OCR line recognizer, a local path or
+//!                                    #   {url, sha256}. KESTREL_NUMBERS_ENGINE / KESTREL_NUMBERS_MODEL
+//!                                    #   override `engine` / `model` when set.
+//!     table_chips: p_total           # optional conservation anchor (slot name); Phase-2 cross-check
+//!     conservation_tol: 0            # optional; must be finite and >= 0
 //!     # optional white-italic (pot) path: own italic template set + colour-frame white isolation.
 //!     italic_digits_dir: "templates/pot_digits"
 //!     italic_white_min: 240          # min(R,G,B) floor; isolates near-white glyph cores
@@ -51,12 +83,18 @@
 //!       pot:                         # the spin pot: white italic on a dark pill
 //!         rect: [658, 290, 32, 19]
 //!         style: white_italic        # reads via italic_digits_dir + the white test
+//!         format: chips              # neural only: chips | money | bb (default chips)
+//!         empty_is_zero: false       # accepted but INACTIVE until Phase-2 (needs blind-status +
+//!                                    # ink-floor calibration): the neural path currently reads a
+//!                                    # positively-empty slot as null, never 0, whatever this is set to
 //! ```
 //!
 //! Routes use an `op` field:
 //! - `{op: state}` — capture the table state from screen (regions + templates + recognised
 //!   `cards`, each `{rank, suit, code, rank_confidence, suit_confidence}`, + read `numbers`,
-//!   each `{value, text, reliable}`; `value` is null when the read is not reliable)
+//!   each `{value, text, reliable}`; `value` is null when the read is not reliable. The neural
+//!   engine adds `precision` to a value it emits (0.0 = exact; >0 = an abbreviated read a consumer
+//!   must not size a raise off); the template engine never adds it)
 //! - `{op: find, template: name}` — find a template on screen
 //! - `{op: click, template: name}` — click the best match of a template
 //! - `{op: click, action: name}` — click a named action (looked up in `actions`)
@@ -77,22 +115,33 @@
 use std::collections::HashMap;
 #[cfg(any(feature = "neural-reader", test))]
 use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::Duration;
 
 use image::{imageops, DynamicImage, GrayImage, RgbImage};
 use serde_json::{json, Value};
 
-use super::card_assign::Rect;
+#[cfg(feature = "neural-reader")]
+use super::card_assign::check_bands;
 #[cfg(any(feature = "neural-reader", test))]
 use super::card_assign::{assign, BandCfg};
+use super::card_assign::{Assigned, Rect};
 #[cfg(feature = "neural-reader")]
 use super::card_detect::{CardDetector, Device};
-use super::card_vision::{CardConfig, CardRecognizer, RecognizedCard};
+use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
-use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep};
+#[cfg(feature = "vlm-reader")]
+use super::desktop_vlm;
+#[cfg(any(feature = "neural-reader", test))]
+use super::digit_vision::segmented_glyph_kinds;
+use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep, NumberReading};
 use super::hand_tracker::{FrameOutcome, FrameState, HandTracker, SeatFrame, SynthAction};
 use super::json_util::{get_int, value_str};
+use super::model_fetch::check_transport_paths;
 #[cfg(any(feature = "neural-reader", test))]
-use super::model_fetch::ensure_model;
+use super::model_fetch::{check_local_path, ensure_model};
+#[cfg(any(feature = "neural-reader", test))]
+use super::number_read;
 use super::ui_vision::UiMatcher;
 #[cfg(feature = "neural-reader")]
 use crate::core::models::default_models_dir;
@@ -234,11 +283,34 @@ struct RustAutoGuiBackend {
     gui: rustautogui::RustAutoGui,
     /// private, owner-only (0700) dir for the screenshot round-trip and debug captures.
     capture_dir: tempfile::TempDir,
+    /// per-keystroke delay when typing, so a fast synthetic burst does not overrun
+    /// the target app and drop characters; env-tunable.
+    key_delay: Duration,
+    /// settle pause after the mouse move, before the click fires.
+    click_delay: Duration,
+    /// mouse-move duration in seconds passed to rustautogui.
+    move_secs: f32,
 }
 
 // The transport is only ever used from a single session thread, so the non-`Send` RustAutoGui
 // handle inside is safe to move across the (single) session boundary.
 unsafe impl Send for RustAutoGuiBackend {}
+
+/// read a u64 env tunable, or `default` if unset or unparseable.
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+/// read an f32 env tunable, or `default` if unset or unparseable.
+fn env_f32(name: &str, default: f32) -> f32 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
 
 impl RustAutoGuiBackend {
     fn new() -> Result<RustAutoGuiBackend, String> {
@@ -248,7 +320,15 @@ impl RustAutoGuiBackend {
             .prefix("kestrel-desktop-")
             .tempdir()
             .map_err(|e| format!("cannot create capture dir: {e}"))?;
-        Ok(RustAutoGuiBackend { gui, capture_dir })
+        Ok(RustAutoGuiBackend {
+            gui,
+            capture_dir,
+            // Pace synthetic input so a fast burst cannot overrun the target app and
+            // silently drop characters (see AGENTS.md); all three are env-tunable.
+            key_delay: Duration::from_millis(env_u64("KESTREL_DESKTOP_KEY_DELAY_MS", 110)),
+            click_delay: Duration::from_millis(env_u64("KESTREL_DESKTOP_CLICK_DELAY_MS", 120)),
+            move_secs: env_f32("KESTREL_DESKTOP_MOVE_SECS", 0.5),
+        })
     }
 }
 
@@ -280,8 +360,10 @@ impl GuiBackend for RustAutoGuiBackend {
 
     fn click_at(&mut self, x: u32, y: u32, button: MouseButton) -> Result<(), String> {
         self.gui
-            .move_mouse_to_pos(x, y, 0.5)
+            .move_mouse_to_pos(x, y, self.move_secs)
             .map_err(|e| format!("cannot move mouse: {e}"))?;
+        // let the pointer settle before clicking so the target registers it
+        sleep(self.click_delay);
         match button {
             MouseButton::Left => self.gui.left_click(),
             MouseButton::Right => self.gui.right_click(),
@@ -291,9 +373,17 @@ impl GuiBackend for RustAutoGuiBackend {
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), String> {
-        self.gui
-            .keyboard_input(text)
-            .map_err(|e| format!("cannot type: {e}"))
+        // Type one character at a time, pausing between keystrokes: a fast synthetic
+        // burst overruns some targets and silently drops characters (see AGENTS.md).
+        // Intended for printable text such as bet amounts. Tunable via
+        // KESTREL_DESKTOP_KEY_DELAY_MS.
+        for ch in text.chars() {
+            self.gui
+                .keyboard_input(&ch.to_string())
+                .map_err(|e| format!("cannot type: {e}"))?;
+            sleep(self.key_delay);
+        }
+        Ok(())
     }
 
     fn scroll(&mut self, dir: ScrollDir, amount: u32) -> Result<(), String> {
@@ -459,12 +549,358 @@ fn build_vnc_backend(
 }
 
 /// the desktop transport: screen capture, template matching, mouse and keyboard
+/// Where the `state` op's doc comes from (`transport.reader.source`).
+///
+/// `Template` (default): the gui-free [`StateReader`] (regions + card/number recognition).
+/// `Vlm` (needs the `vlm-reader` build): the whole frame is read through a loopback Qwen3-VL
+/// sidecar (see [`super::desktop_vlm`]). Parsing a `source: vlm` spec on a build WITHOUT the
+/// feature REFUSES to load — there is no `Vlm` variant to construct, so the error is raised at
+/// parse time with no silent template fallback.
+#[derive(Clone, Debug)]
+enum ReaderSource {
+    Template,
+    #[cfg(feature = "vlm-reader")]
+    Vlm {
+        endpoint: String,
+        calibration: String,
+        timeout: std::time::Duration,
+        token: Option<String>,
+        /// chip tolerance for the money corroboration gate: a reliable template money read farther
+        /// than this from the VLM's aborts the state op. Also the conservation tolerance.
+        money_tol: f64,
+        /// known total chips in play, for the money-conservation gate on the VLM doc. `None` ⇒ the
+        /// conservation sub-gate is skipped (a per-frame total is not generally known; the tracker
+        /// reconciles dynamic per-hand conservation downstream).
+        table_chips: Option<f64>,
+    },
+}
+
+/// How the `act` op finds its click targets (`transport.control.source`).
+///
+/// `Geometry` (default): the fixed `control.targets` rects (via [`plan_actions`]). `Vlm` (needs the
+/// `vlm-reader` build): each named target is located on the live frame by the loopback sidecar's
+/// `/ground` (see [`super::desktop_vlm::ground_point`]); the geometry `targets`, if present, are the
+/// per-target fallback. Parsing `source: vlm` on a build WITHOUT the feature REFUSES to load.
+#[derive(Clone, Debug)]
+enum ControlSource {
+    Geometry,
+    #[cfg(feature = "vlm-reader")]
+    Vlm {
+        endpoint: String,
+        timeout: std::time::Duration,
+        token: Option<String>,
+    },
+}
+
+/// Whether `endpoint` is a loopback `http://` URL safe to send a captured frame + the sidecar token
+/// to. The frame carries live hole cards and stacks; refusing anything but loopback stops a crafted
+/// connector from exfiltrating it. Stricter than [`host_is_trusted_local`] (which also allows
+/// private / link-local addresses): the sidecar is strictly same-host.
+pub(crate) fn vlm_endpoint_is_loopback(endpoint: &str) -> bool {
+    let uri: ureq::http::Uri = match endpoint.parse() {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if uri.scheme_str() != Some("http") {
+        return false; // plaintext loopback is the sidecar contract; reject https/other schemes
+    }
+    let authority = match uri.authority() {
+        Some(a) => a,
+        None => return false,
+    };
+    if authority.as_str().contains('@') {
+        return false; // no userinfo — `user:pass@evil#@127.0.0.1` tricks must not pass
+    }
+    let host = uri.host().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Parse `transport.reader.source`. Absent or `template` ⇒ [`ReaderSource::Template`]. `vlm` ⇒ the
+/// VLM sidecar, but only on a `vlm-reader` build: without the feature this REFUSES to load, naming
+/// the feature, so a money read can never silently come from the template reader on a build that
+/// was meant to use the VLM. The optional token falls back to the `VLM_SIDECAR_TOKEN` env var so a
+/// launcher that sets it for the sidecar sets it for the client too.
+fn parse_reader_source(
+    tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ReaderSource, String> {
+    let reader = match tr.get("reader") {
+        None => return Ok(ReaderSource::Template),
+        Some(r) => r
+            .as_object()
+            .ok_or_else(|| format!("{name}: transport.reader must be an object"))?,
+    };
+    match reader
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("template")
+    {
+        "template" => Ok(ReaderSource::Template),
+        "vlm" => {
+            #[cfg(feature = "vlm-reader")]
+            {
+                let endpoint = reader
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("http://127.0.0.1:8807")
+                    .to_string();
+                // the captured frame (live hole cards + stacks) and the token are POSTed here, so
+                // the endpoint MUST be loopback — refuse anything else rather than exfiltrate.
+                if !vlm_endpoint_is_loopback(&endpoint) {
+                    return Err(format!(
+                        "{name}: transport.reader.endpoint must be a loopback http URL \
+                         (e.g. http://127.0.0.1:8807), got {endpoint:?} — the captured frame and \
+                         token are never sent off this machine"
+                    ));
+                }
+                let calibration = reader
+                    .get("calibration")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("{name}: transport.reader.calibration is required for source: vlm")
+                    })?
+                    .to_string();
+                let timeout_ms = reader
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000);
+                let token = reader
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+                // a non-finite or negative tolerance would defeat the gate (`|a-b| > NaN` is always
+                // false ⇒ nothing ever vetoes) — reject at load, exactly like the tracker's chip_tol.
+                let money_tol = match reader.get("money_tol") {
+                    // default: half a cent — below poker's 1-cent chip granularity (so a real ≥1¢
+                    // discrepancy still vetoes) but enough to absorb float-sum rounding in the
+                    // conservation check, which exact 0.0 made fragile. A connector can still pin 0.0.
+                    None => 0.005,
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| {
+                            format!("{name}: transport.reader.money_tol must be a finite, non-negative number")
+                        })?,
+                };
+                let table_chips = match reader.get("table_chips") {
+                    None => None,
+                    Some(v) => Some(v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(
+                        || {
+                            format!("{name}: transport.reader.table_chips must be a finite, non-negative number")
+                        },
+                    )?),
+                };
+                Ok(ReaderSource::Vlm {
+                    endpoint,
+                    calibration,
+                    timeout: std::time::Duration::from_millis(timeout_ms),
+                    token,
+                    money_tol,
+                    table_chips,
+                })
+            }
+            #[cfg(not(feature = "vlm-reader"))]
+            {
+                let _ = reader;
+                Err(format!(
+                    "{name}: transport.reader.source is vlm but this build has no vlm-reader; \
+                     rebuild with --features vlm-reader (there is no silent template fallback)"
+                ))
+            }
+        }
+        other => Err(format!("{name}: unknown transport.reader.source {other:?}")),
+    }
+}
+
+/// The VLM corroboration gate (money-safety). Cross-checks the VLM read against the deterministic
+/// template read of the SAME frame (when one is available) and the money-conservation invariant, and
+/// returns `Err` (the `state` op abstains) on any disagreement or violation. Reuses the neural seam's
+/// consensus shape (a RELIABLE template vetoes; a template that abstained does not) and
+/// `number_read::conservation_ok`.
+///
+/// - Money (`pot`; each seat's `stack`, `bet`): STRICT (finding-1). Where the template read a value,
+///   the VLM must agree within `money_tol`. Where only one side read a value: a template value the VLM
+///   dropped always abstains; a VLM value the template did not read abstains UNLESS a `table_chips`
+///   total is set (then conservation is the backstop). So a VLM money read is never emitted with
+///   nothing checking it.
+/// - Cards (`board`/`hole` by slot): checked where the template read a card — the VLM must match it
+///   exactly, and a card the template read but the VLM dropped abstains (partial boards are not
+///   trusted). A card only the VLM read is allowed (the VLM is primary for cards).
+/// - Conservation: checked whenever `table_chips` is known, WITH OR WITHOUT a template — it is a
+///   property of the VLM doc alone (`sum(stack + bet) + pot` must equal the total within `money_tol`).
+///   This is why it is independent of the template: a connector with no template regions still gets
+///   the conservation cross-check. (A `vlm` reader with NEITHER a template nor `table_chips` is
+///   refused at load — see [`vlm_reader_corroboration_ok`] — so a money read never runs unchecked.)
+#[cfg(feature = "vlm-reader")]
+fn corroborate_vlm(
+    vlm: &Value,
+    template: Option<&Value>,
+    money_tol: f64,
+    table_chips: Option<f64>,
+) -> Result<(), String> {
+    let v = FrameState::parse(vlm);
+    // STRICT money gate (finding-1): every VLM money value must be cross-checked — by a template value
+    // that agrees, or by the conservation invariant when a `table_chips` total is configured. With no
+    // conservation backstop, a VLM money value the template could not corroborate this frame is
+    // abstained on, not trusted.
+    let conserved = table_chips.is_some();
+
+    if let Some(template) = template {
+        let t = FrameState::parse(template);
+        // `vlm` = a, `template` = b. Fail-closed every way (security review + finding-1):
+        //   (Some, Some) beyond tol → disagreement.
+        //   (None, Some) → the template read a value the VLM dropped → abstain.
+        //   (Some, None) with no conservation total → the VLM read money nothing can check → abstain.
+        let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
+            match (a, b) {
+                (Some(a), Some(b)) if (a - b).abs() > money_tol => Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
+                )),
+                (None, Some(b)) => Err(format!(
+                    "vlm corroboration: {what} did not read but the template read {b} — abstaining"
+                )),
+                (Some(a), None) if !conserved => Err(format!(
+                    "vlm corroboration: {what} {a} has no template value and no table_chips total to \
+                     check it against — abstaining"
+                )),
+                _ => Ok(()),
+            }
+        };
+        money_ok("pot", v.pot, t.pot)?;
+        for ts in &t.seats {
+            match v.seats.iter().find(|s| s.id == ts.id) {
+                Some(vs) => {
+                    money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
+                    money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
+                }
+                // the template read a seat the VLM does not report: abstain if it read money there.
+                None if ts.stack.is_some() || ts.bet.is_some() => {
+                    return Err(format!(
+                        "vlm corroboration: template read money for seat {} but the VLM did not report it",
+                        ts.id
+                    ));
+                }
+                None => {}
+            }
+        }
+        // the loop above only visits TEMPLATE seats; a VLM seat carrying money with NO matching
+        // template seat is not covered. With no conservation total (which would sum it in) such a
+        // value is uncorroborated → abstain (security review, money-gate bypass).
+        if !conserved {
+            for vs in &v.seats {
+                if (vs.stack.is_some() || vs.bet.is_some())
+                    && !t.seats.iter().any(|ts| ts.id == vs.id)
+                {
+                    return Err(format!(
+                        "vlm corroboration: seat {} has money the template did not read and no \
+                         table_chips total to check it — abstaining",
+                        vs.id
+                    ));
+                }
+            }
+        }
+
+        let cards_ok = |what: &str, vc: &[String], tc: &[String]| -> Result<(), String> {
+            for (i, t_card) in tc.iter().enumerate() {
+                if t_card.is_empty() {
+                    continue; // the template did not read this slot — nothing to corroborate against
+                }
+                match vc.get(i) {
+                    Some(v_card) if v_card == t_card => {}
+                    Some(v_card) => {
+                        return Err(format!(
+                            "vlm corroboration: {what}[{i}] {v_card} disagrees with template {t_card}"
+                        ))
+                    }
+                    // the template read a card the VLM did not — abstain (never trust a partial board).
+                    None => {
+                        return Err(format!(
+                            "vlm corroboration: {what}[{i}] not read by the VLM but the template read {t_card} — abstaining"
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        };
+        cards_ok("board", &v.board, &t.board)?;
+        cards_ok("hole", &v.hole, &t.hole)?;
+
+        // Turn-state corroboration (security review, fail-open-state-drift): the VLM's `to_act` /
+        // `finished` govern whether the act path fires, yet they are not money/card values checked
+        // above. When BOTH the VLM and the template read a flag, they must agree — a contradiction
+        // (e.g. the VLM says it's hero's turn while the template's action-bar probe says it is not)
+        // abstains, rather than letting a hallucinated turn drive an out-of-turn act.
+        let flag_ok = |what: &str, a: Option<bool>, b: Option<bool>| -> Result<(), String> {
+            match (a, b) {
+                (Some(a), Some(b)) if a != b => Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} — abstaining"
+                )),
+                _ => Ok(()),
+            }
+        };
+        flag_ok("to_act", to_act_flag(vlm), to_act_flag(template))?;
+        flag_ok("finished", finished_flag(vlm), finished_flag(template))?;
+    }
+
+    if let Some(total) = table_chips {
+        let stacks_plus_bets: Vec<Option<f64>> = v
+            .seats
+            .iter()
+            .map(|s| s.stack.map(|st| st + s.bet.unwrap_or(0.0)))
+            .collect();
+        if !super::number_read::conservation_ok(&stacks_plus_bets, v.pot, Some(total), money_tol) {
+            return Err(format!(
+                "vlm corroboration: money conservation failed \
+                 (sum(stack+bet)+pot != {total} within {money_tol})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Money-safety load guard for a `reader.source: vlm` connector (finding-1): a VLM money read must be
+/// cross-checkable — either the template can read money (`has_money_template`, so [`corroborate_vlm`]
+/// compares it field-by-field) or a `table_chips` total is set (so the conservation sub-gate applies).
+/// Card- or UI-only template config does NOT corroborate money, so a `vlm` reader with neither money
+/// slots nor a total would emit the VLM's stacks/bets/pot wholly unchecked — the design's rejected
+/// "VLM-solo" anti-goal — and is refused at load.
+#[cfg(feature = "vlm-reader")]
+fn vlm_reader_corroboration_ok(
+    name: &str,
+    has_money_template: bool,
+    table_chips: Option<f64>,
+) -> Result<(), String> {
+    if has_money_template || table_chips.is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "{name}: a `reader.source: vlm` connector needs either template money slots (pot/stacks/bets, \
+         for the money corroboration gate) or a `reader.table_chips` total (for the money-conservation \
+         gate) — a VLM money read must not run with nothing to cross-check it"
+    ))
+}
+
 pub struct DesktopTransport {
     backend: Box<dyn GuiBackend>,
     templates: HashMap<String, TemplateInfo>,
     actions: HashMap<String, ActionInfo>,
     /// the gui-free frame reader: regions + card/number recognition + semantic shaping
     reader: StateReader,
+    /// where the `state` op's doc comes from (`transport.reader.source`): the template `reader`
+    /// above, or (with the `vlm-reader` build) the VLM sidecar. Only read on a `vlm-reader` build;
+    /// without the feature a `vlm` spec refuses to load, so the field is always `Template` and unread.
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    reader_source: ReaderSource,
+    /// what each card slot read on the frames before this one (`cards.stability`)
+    card_history: CardHistory,
     /// optional dealer-puck template name whose position picks the button seat
     button_puck: Option<String>,
     /// seat anchors (seat id -> (x,y)) the button puck is matched against
@@ -477,8 +913,14 @@ pub struct DesktopTransport {
     mode: RunMode,
     /// optional lobby rows (game label + number cells) read by the `list` op
     lobby_rows: Vec<LobbyRowCfg>,
-    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op
+    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op. In
+    /// `control.source: vlm` mode these are the per-target geometry FALLBACK for grounding.
     control: Option<ControlTargets>,
+    /// how the `act` op finds its targets (`transport.control.source`): fixed geometry, or (with the
+    /// `vlm-reader` build) the VLM grounder. Without the feature a `vlm` spec refuses to load, so the
+    /// field is always `Geometry` and unread.
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    control_source: ControlSource,
     /// hero seat id, for the verify-after-act check (defaults to the first `seats` entry, else "1")
     hero: String,
     /// chip tolerance when confirming a raise landed (the read bet must be within this of the ask)
@@ -492,7 +934,8 @@ pub struct DesktopTransport {
 
 /// The neural detector is asked for cards from this confidence up, below the emit threshold, so a
 /// weak sighting still holds its position and vetoes a conflicting neural read. The veto is among
-/// neural detections only: a slot left unread for a conflict does not stop the template fallback.
+/// neural detections only: with `corroboration: off`, a slot left unread for a conflict does not
+/// stop the template fallback.
 #[cfg(any(feature = "neural-reader", test))]
 const NEURAL_DETECT_FLOOR: f32 = 0.25;
 /// A neural card read is emitted from this confidence up.
@@ -516,13 +959,41 @@ impl CardFinder for CardDetector {
 enum CardsEngine {
     /// each card slot's crop is matched against glyph templates
     Template,
-    /// a detector finds the cards on the whole colour frame; a slot it leaves unread falls back
-    /// to the template
+    /// a detector finds the cards on the whole colour frame, and [`Corroboration`] says what the
+    /// template must confirm before a card is emitted
     #[cfg(any(feature = "neural-reader", test))]
     Neural {
         bands: BandCfg,
         model: Box<dyn CardFinder>,
+        corroboration: Corroboration,
     },
+}
+
+/// `cards.corroboration`: what the template must say about a slot before a neural read of it is
+/// emitted.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Corroboration {
+    /// the template reads the same rank; the suit is the detector's, of the pip's colour
+    #[default]
+    RankGate,
+    /// the template reads the same rank and suit
+    FullAgree,
+    /// nothing: the detector's read stands, and the template fills the slots it left
+    Off,
+}
+
+fn parse_corroboration(
+    cards: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<Corroboration, String> {
+    match cards.get("corroboration").map(Value::as_str) {
+        None | Some(Some("rank_gate")) => Ok(Corroboration::RankGate),
+        Some(Some("full_agree")) => Ok(Corroboration::FullAgree),
+        Some(Some("off")) => Ok(Corroboration::Off),
+        Some(_) => Err(format!(
+            "{name}: cards.corroboration must be `rank_gate`, `full_agree` or `off`"
+        )),
+    }
 }
 
 /// `cards.engine` and, for `neural`, the `(hole_band, board_band)` rects. `None` is the template
@@ -558,7 +1029,396 @@ fn parse_neural_bands(
     Ok(Some((band("hole_band")?, band("board_band")?)))
 }
 
-/// The file `cards.model` names: a local path as it stands, or `{url, sha256}`, fetched into
+/// The `cards` section with `KESTREL_CARDS_ENGINE` and `KESTREL_CARDS_MODEL` put over its `engine`
+/// and `model`. An unset or empty variable leaves the file's value.
+fn cards_with_env(
+    cards: &serde_json::Map<String, Value>,
+    var: impl Fn(&str) -> Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut cards = cards.clone();
+    for (key, name) in [
+        ("engine", "KESTREL_CARDS_ENGINE"),
+        ("model", "KESTREL_CARDS_MODEL"),
+    ] {
+        if let Some(value) = var(name).filter(|v| !v.is_empty()) {
+            cards.insert(key.into(), Value::String(value));
+        }
+    }
+    cards
+}
+
+// ---- numbers engine (parallel to the cards engine) -----------------------
+
+/// The `numbers` section with `KESTREL_NUMBERS_ENGINE` and `KESTREL_NUMBERS_MODEL` put over its
+/// `engine` and `model`. An unset or empty variable leaves the file's value (mirrors
+/// [`cards_with_env`]).
+fn numbers_with_env(
+    nums: &serde_json::Map<String, Value>,
+    var: impl Fn(&str) -> Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut nums = nums.clone();
+    for (key, name) in [
+        ("engine", "KESTREL_NUMBERS_ENGINE"),
+        ("model", "KESTREL_NUMBERS_MODEL"),
+    ] {
+        if let Some(value) = var(name).filter(|v| !v.is_empty()) {
+            nums.insert(key.into(), Value::String(value));
+        }
+    }
+    nums
+}
+
+/// Whether `numbers.engine` asks for the neural reader. A build WITHOUT the `neural-reader` feature
+/// REFUSES a neural spec at ANY trust level: a wrong amount is direct EV loss, so there is no silent
+/// degrade to the template reader (mirrors the card path's hard refuse). `template` or absent is the
+/// template engine.
+fn numbers_engine_requested(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<bool, String> {
+    match nums.get("engine").map(Value::as_str) {
+        None | Some(Some("template")) => Ok(false),
+        Some(Some("neural")) => {
+            #[cfg(feature = "neural-reader")]
+            {
+                Ok(true)
+            }
+            #[cfg(not(feature = "neural-reader"))]
+            {
+                Err(format!(
+                    "{name}: numbers.engine is neural but this build has no neural-reader; \
+                     rebuild with --features neural-reader (there is no silent template fallback — \
+                     a wrong amount costs money)"
+                ))
+            }
+        }
+        Some(_) => Err(format!(
+            "{name}: numbers.engine must be `template` or `neural`"
+        )),
+    }
+}
+
+/// `numbers.conservation_tol`, validated finite and non-negative. A bad tolerance is a config error
+/// caught at load, even though the conservation cross-check that consumes it is a Phase-2 act-loop
+/// concern (the per-slot read gate is L0-L3 only).
+fn parse_conservation_tol(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<f64, String> {
+    match nums.get("conservation_tol") {
+        None => Ok(0.0),
+        Some(v) => {
+            let tol = v
+                .as_f64()
+                .ok_or_else(|| format!("{name}: numbers.conservation_tol must be a number"))?;
+            if !tol.is_finite() || tol < 0.0 {
+                return Err(format!(
+                    "{name}: numbers.conservation_tol must be finite and >= 0"
+                ));
+            }
+            Ok(tol)
+        }
+    }
+}
+
+/// `numbers.trust`: how a neural read combines with the template read for each slot (design §3.4).
+#[cfg(any(feature = "neural-reader", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    /// emit the TEMPLATE value; the neural read runs only for logging (never changes the output)
+    Shadow,
+    /// emit only when the neural string equals the template text; neural may veto to null, never add
+    Agree,
+    /// emit the neural value when L0-L3 pass and no reliable template disagrees; a neural abstain or
+    /// a disagreeing template forces null — there is NO silent fallback to the template value
+    Solo,
+}
+
+/// Per number slot, its declared amount `format`. Only consulted on the neural path; the template
+/// reader is format-agnostic. (`empty_is_zero` is deliberately NOT carried here: until Phase-2 threads
+/// blind status and calibrates the ink floor, the neural path fails closed and never fabricates a 0.)
+#[cfg(any(feature = "neural-reader", test))]
+#[derive(Clone, Copy, Debug)]
+struct SlotNum {
+    format: number_read::NumberFormat,
+}
+
+#[cfg(any(feature = "neural-reader", test))]
+impl Default for SlotNum {
+    fn default() -> Self {
+        SlotNum {
+            format: number_read::NumberFormat::Chips,
+        }
+    }
+}
+
+/// How numbers are read (`numbers.engine`), parallel to [`CardsEngine`].
+enum NumbersEngine {
+    /// each number slot's crop is matched against digit glyph templates (the default, unchanged)
+    Template,
+    /// a line recognizer reads each slot; [`Trust`] says how its read combines with the template's
+    #[cfg(any(feature = "neural-reader", test))]
+    Neural {
+        model: Box<dyn number_read::NumberFinder + Send>,
+        trust: Trust,
+        /// per-slot format + empty_is_zero, keyed by slot name
+        slots: HashMap<String, SlotNum>,
+    },
+}
+
+/// L2 confidence floor and best-vs-runner-up margin for a solo neural number read. Placeholders for
+/// the Foundation increment; Phase 2 calibrates them per font style on real frames.
+#[cfg(any(feature = "neural-reader", test))]
+const NEURAL_NUM_CONF_FLOOR: f64 = 0.5;
+#[cfg(any(feature = "neural-reader", test))]
+const NEURAL_NUM_MARGIN_FLOOR: f64 = 0.1;
+
+/// The template reader's `{value, text, reliable}` entry — the exact shape the state doc has always
+/// had. The template engine and the `shadow` trust level both emit through this, so their `numbers`
+/// JSON stays byte-identical to `main` (no `precision` or engine field is added on this path).
+fn template_number_json(reading: Option<&NumberReading>) -> Value {
+    match reading {
+        Some(r) => json!({ "value": r.value, "text": r.text, "reliable": r.reliable }),
+        None => json!({ "value": Value::Null, "text": "", "reliable": false }),
+    }
+}
+
+/// A rejected neural read: null value, never a guess. Carries the recognizer text for the Phase-2
+/// shadow-run review; no `precision` (there is no value to mis-size).
+#[cfg(any(feature = "neural-reader", test))]
+fn null_number_json(text: &str) -> Value {
+    json!({ "value": Value::Null, "text": text, "reliable": false })
+}
+
+/// A neural amount, carrying `precision`: an abbreviated read (`precision > 0`, e.g. `1.25M`) is
+/// `reliable` but NOT exact, so a consumer must not size a raise off it (the act-loop guard is
+/// Phase 2). This is the only new field the neural path adds; the template path never carries it.
+#[cfg(any(feature = "neural-reader", test))]
+fn neural_amount_json(amount: number_read::Amount, text: &str) -> Value {
+    json!({
+        "value": amount.value,
+        "text": text,
+        "reliable": true,
+        "precision": amount.precision,
+    })
+}
+
+/// The glyph-kind sequence of a predicted string, matching [`segmented_glyph_kinds`]: `true` = a tall
+/// glyph (digit, `$`, `K`/`M`/`B`), `false` = a separator (`.`/`,`). Fed to
+/// [`structure_witness`](number_read::structure_witness) so a dropped or added glyph OR a
+/// moved/missing separator shows up as a mismatch (a bare tall-count would miss a lost decimal point).
+#[cfg(any(feature = "neural-reader", test))]
+fn predicted_glyph_kinds(text: &str) -> Vec<bool> {
+    text.chars().map(|c| c != '.' && c != ',').collect()
+}
+
+/// Combine a neural read with the template read for one slot, per the trust level.
+#[cfg(any(feature = "neural-reader", test))]
+fn combine_neural(
+    crop: &GrayImage,
+    template: Option<&NumberReading>,
+    model: &(dyn number_read::NumberFinder + Send),
+    trust: Trust,
+    cfg: SlotNum,
+) -> Value {
+    let read = model.recognize(crop);
+    match trust {
+        // the neural read runs for logging only; the emitted value is the template's, unchanged
+        Trust::Shadow => {
+            if let Some(t) = template {
+                if t.reliable && t.text != read.text {
+                    eprintln!(
+                        "number reader (shadow): neural {:?} disagrees with template {:?}",
+                        read.text, t.text
+                    );
+                }
+            }
+            template_number_json(template)
+        }
+        Trust::Agree => agree_number_json(&read, crop, template, cfg.format),
+        Trust::Solo => solo_number_json(&read, crop, template, cfg),
+    }
+}
+
+/// `agree`: emit only when the neural string equals the template text (and the template read a
+/// value). Neural may veto to null; it may NEVER add a value the template did not have.
+#[cfg(any(feature = "neural-reader", test))]
+fn agree_number_json(
+    read: &number_read::LineRead,
+    crop: &GrayImage,
+    template: Option<&NumberReading>,
+    fmt: number_read::NumberFormat,
+) -> Value {
+    // L1: a clipped crop may have lost a digit — both readers can truncate it to the SAME wrong
+    // string and satisfy the match below, so abstain up front (as `solo` does). Fail-closed.
+    if number_read::crop_is_clipped(crop) {
+        return null_number_json(&read.text);
+    }
+    let Some(t) = template.filter(|t| t.reliable && t.value.is_some()) else {
+        return null_number_json(&read.text); // template silent → neural may not add
+    };
+    if read.text != t.text {
+        return null_number_json(&read.text); // disagree / veto
+    }
+    match number_read::classify_slot(&read.text, fmt) {
+        number_read::SlotState::Amount(a) => neural_amount_json(a, &read.text),
+        _ => null_number_json(&read.text),
+    }
+}
+
+/// `solo`: the neural value when layers L0-L3 pass and no reliable template disagrees. A neural
+/// abstain, a gate failure, or a disagreeing template all force null — there is NO fallback to the
+/// template value (that would make the accepted-wrong rate the sum of both readers').
+#[cfg(any(feature = "neural-reader", test))]
+fn solo_number_json(
+    read: &number_read::LineRead,
+    crop: &GrayImage,
+    template: Option<&NumberReading>,
+    cfg: SlotNum,
+) -> Value {
+    // L1: a clipped crop may have lost a digit → Obscured
+    let state = if number_read::crop_is_clipped(crop) {
+        number_read::SlotState::Obscured
+    } else {
+        // L0 + the positive-empty rule: an empty read on an INKED crop is Unreadable, never Empty→0
+        let s = number_read::classify_slot(&read.text, cfg.format);
+        if s == number_read::SlotState::Empty && number_read::crop_has_ink(crop) {
+            number_read::SlotState::Unreadable
+        } else {
+            s
+        }
+    };
+    // a reliable template that disagrees forces null (never the template's own value)
+    if let Some(t) = template {
+        if t.reliable && t.value.is_some() && t.text != read.text {
+            return null_number_json(&read.text);
+        }
+    }
+    match state {
+        number_read::SlotState::Amount(amount) => {
+            // L2: every char confident enough and its margin wide enough
+            if !number_read::confidence_ok(read, NEURAL_NUM_CONF_FLOOR, NEURAL_NUM_MARGIN_FLOOR) {
+                return null_number_json(&read.text);
+            }
+            // L3: an independent glyph-kind sequence (incl. separator positions) must AGREE;
+            // Unavailable is "no corroboration", not a pass.
+            let predicted = predicted_glyph_kinds(&read.text);
+            let seg = segmented_glyph_kinds(crop, &DigitConfig::default());
+            if number_read::structure_witness(&predicted, seg.as_deref())
+                != number_read::Witness::Pass
+            {
+                return null_number_json(&read.text);
+            }
+            neural_amount_json(amount, &read.text)
+        }
+        // FAIL CLOSED: an empty/unreadable/obscured/status slot resolves to null. `empty_is_zero` is
+        // forced off on the neural path — a positively-empty slot does NOT become 0 until Phase-2
+        // threads blind status (gap 1) and calibrates the ink floor (a dim real amount must not read
+        // as blank). So this never fabricates a 0 over a posted blind or a dim stack.
+        other => match number_read::resolve_slot_value(&other, false, false) {
+            (Some(v), reliable) => {
+                json!({ "value": v, "text": read.text, "reliable": reliable, "precision": 0.0 })
+            }
+            (None, _) => null_number_json(&read.text),
+        },
+    }
+}
+
+/// Per number slot, its declared `format` (`chips`|`money`|`bb`, default `chips`). A slot given as a
+/// bare `[x,y,w,h]` takes the default; the object form may add `format`. (`empty_is_zero` is accepted
+/// in the spec but NOT consumed yet — see [`SlotNum`]: the neural path fails closed until Phase-2.)
+#[cfg(feature = "neural-reader")]
+fn parse_number_slot_cfg(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<HashMap<String, SlotNum>, String> {
+    let mut out = HashMap::new();
+    let Some(slots) = nums.get("slots").and_then(Value::as_object) else {
+        return Ok(out);
+    };
+    for (sname, v) in slots {
+        let mut cfg = SlotNum::default();
+        if let Value::Object(o) = v {
+            cfg.format = match o.get("format").and_then(Value::as_str) {
+                None | Some("chips") => number_read::NumberFormat::Chips,
+                Some("money") => number_read::NumberFormat::Money,
+                Some("bb") => number_read::NumberFormat::Bb,
+                Some(other) => {
+                    return Err(format!(
+                        "{name}: number slot {sname} unknown format {other:?} (chips|money|bb)"
+                    ))
+                }
+            };
+        }
+        out.insert(sname.clone(), cfg);
+    }
+    Ok(out)
+}
+
+/// The file `numbers.model` names: a local path, or `{url, sha256}` fetched + hash-checked (mirrors
+/// [`card_model_path`]).
+#[cfg(feature = "neural-reader")]
+fn number_model_path(
+    nums: &serde_json::Map<String, Value>,
+    cache_dir: &Path,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let bad = || format!("{name}: numbers.model must be a path or {{url, sha256}}");
+    match nums.get("model") {
+        None => Err(format!(
+            "{name}: numbers.model missing (the neural reader needs a model)"
+        )),
+        Some(Value::String(path)) => {
+            check_local_path("numbers.model", path).map_err(|e| format!("{name}: {e}"))?;
+            Ok(PathBuf::from(path))
+        }
+        Some(model) => {
+            let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
+            ensure_model(field("url")?, field("sha256")?, cache_dir, false)
+                .map_err(|e| format!("{name}: {e}"))
+        }
+    }
+}
+
+/// Build the neural numbers engine: load the model, check its charset covers every configured
+/// format, and parse the trust level + per-slot config.
+#[cfg(feature = "neural-reader")]
+fn build_neural_numbers(
+    nums: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<NumbersEngine, String> {
+    let trust = match nums.get("trust").map(Value::as_str) {
+        None | Some(Some("shadow")) => Trust::Shadow,
+        Some(Some("agree")) => Trust::Agree,
+        Some(Some("solo")) => Trust::Solo,
+        Some(_) => {
+            return Err(format!(
+                "{name}: numbers.trust must be `shadow`, `agree` or `solo`"
+            ))
+        }
+    };
+    let slots = parse_number_slot_cfg(nums, name)?;
+    // beside the installed models, not among them (mirrors the card path)
+    let cache_dir = Path::new(&default_models_dir()).with_file_name("number-models");
+    let path = number_model_path(nums, &cache_dir, name)?;
+    let model = number_read::OrtLineReader::load(&path, Device::default())
+        .map_err(|e| format!("{name}: {e}"))?;
+    // completeness: the model must be able to emit every glyph each configured format needs.
+    let mut formats: Vec<number_read::NumberFormat> = Vec::new();
+    for cfg in slots.values() {
+        if !formats.contains(&cfg.format) {
+            formats.push(cfg.format);
+        }
+    }
+    number_read::check_charset(&model, &formats).map_err(|e| format!("{name}: {e}"))?;
+    Ok(NumbersEngine::Neural {
+        model: Box::new(model),
+        trust,
+        slots,
+    })
+}
+
+/// The file `cards.model` names: a local path ([`check_local_path`]), or `{url, sha256}`, fetched into
 /// `cache_dir` and checked against the hash.
 #[cfg(any(feature = "neural-reader", test))]
 fn card_model_path(
@@ -569,7 +1429,10 @@ fn card_model_path(
     let bad = || format!("{name}: cards.model must be a path or {{url, sha256}}");
     match cards.get("model") {
         None => Err(format!("{name}: cards.model missing")),
-        Some(Value::String(path)) => Ok(PathBuf::from(path)),
+        Some(Value::String(path)) => {
+            check_local_path("cards.model", path).map_err(|e| format!("{name}: {e}"))?;
+            Ok(PathBuf::from(path))
+        }
         Some(model) => {
             let field = |key| model.get(key).and_then(Value::as_str).ok_or_else(bad);
             ensure_model(field("url")?, field("sha256")?, cache_dir, false)
@@ -583,6 +1446,7 @@ fn card_model_path(
 fn neural_engine(
     cards: &serde_json::Map<String, Value>,
     (hole_band, board_band): (Rect, Rect),
+    corroboration: Corroboration,
     hole_slots: &[String],
     board_slots: &[String],
     name: &str,
@@ -592,18 +1456,21 @@ fn neural_engine(
             "{name}: the neural card engine needs `hole` and `board` slot lists"
         ));
     }
+    let bands = BandCfg {
+        hole_band,
+        board_band,
+        hole_slots: hole_slots.to_vec(),
+        board_slots: board_slots.to_vec(),
+    };
+    check_bands(&bands).map_err(|e| format!("{name}: {e}"))?;
     // beside the installed models, not among them
     let cache_dir = Path::new(&default_models_dir()).with_file_name("card-models");
     let path = card_model_path(cards, &cache_dir, name)?;
     let model = CardDetector::load(&path, Device::default()).map_err(|e| format!("{name}: {e}"))?;
     Ok(CardsEngine::Neural {
-        bands: BandCfg {
-            hole_band,
-            board_band,
-            hole_slots: hole_slots.to_vec(),
-            board_slots: board_slots.to_vec(),
-        },
+        bands,
         model: Box::new(model),
+        corroboration,
     })
 }
 
@@ -616,6 +1483,41 @@ fn card_json(card: &RecognizedCard) -> Value {
         "rank_confidence": card.rank_confidence,
         "suit_confidence": card.suit_confidence,
     })
+}
+
+/// The `cards.<slot>` entry under corroboration: the detector's card if the template confirms it,
+/// otherwise unread. `off_colour` says the pip on screen is not of the detector's suit colour, which
+/// rejects the card too: under the rank gate nothing else checks the suit. The template's own card is never emitted. A slot that either reader saw
+/// something in is marked `abstained`, so that it is not taken for an empty place.
+fn corroborated_json(
+    mode: Corroboration,
+    neural: Option<&RecognizedCard>,
+    template: &RecognizedCard,
+    off_colour: bool,
+) -> Value {
+    let color = |card: &RecognizedCard| card.suit.as_deref().and_then(suit_color_of);
+    let confirmed = neural.filter(|card| match mode {
+        Corroboration::RankGate => {
+            template.rank.is_some()
+                && template.rank == card.rank
+                && !off_colour
+                && (template.suit.is_none() || color(template) == color(card))
+        }
+        Corroboration::FullAgree => template.code().is_some() && template.code() == card.code(),
+        Corroboration::Off => true,
+    });
+    if let Some(card) = confirmed {
+        return card_json(card);
+    }
+    let mut unread = card_json(&RecognizedCard {
+        rank: None,
+        suit: None,
+        ..template.clone()
+    });
+    if neural.is_some() || template.rank.is_some() || template.suit.is_some() {
+        unread["abstained"] = json!(true);
+    }
+    unread
 }
 
 /// A card is in one place only: where `slots` hold the same code, unread all but the best. A
@@ -643,10 +1545,83 @@ fn unread_duplicate_cards(doc: &mut Value, slots: &[String], neural: &[String]) 
         .map(|read| read.0)
         .collect();
     for slot in beaten {
-        for key in ["rank", "suit", "code"] {
-            doc["cards"][slot][key] = Value::Null;
+        unread_card(doc, slot);
+    }
+}
+
+/// The most frames `cards.stability` may ask for: more would hold a card back for seconds.
+const MAX_STABILITY: u64 = 10;
+
+/// `cards.stability`: how many frames running a card slot must read the same card. A detector can
+/// be sure of a wrong card on a frame caught mid-flip, which this holds back.
+fn parse_stability(
+    cards: &serde_json::Map<String, Value>,
+    neural: bool,
+    name: &str,
+) -> Result<u32, String> {
+    let bad = || {
+        format!("{name}: cards.stability must be `off` or a whole number from 1 to {MAX_STABILITY}")
+    };
+    match cards.get("stability") {
+        None => Ok(if neural { 2 } else { 1 }),
+        Some(Value::String(s)) if s == "off" => Ok(1),
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=MAX_STABILITY).contains(n))
+            .map(|n| n as u32)
+            .ok_or_else(bad),
+    }
+}
+
+/// The card each slot read on the last frame, and on how many frames running. A slot that read no
+/// card has no entry.
+#[derive(Debug, Default)]
+pub(crate) struct CardHistory(HashMap<String, (String, u32)>);
+
+impl CardHistory {
+    /// Take in one frame's card slots, and unread those that have not read the same card on the
+    /// last `frames` frames. It only ever takes a card away, and does nothing at all for one frame.
+    fn hold_unstable(&mut self, doc: &mut Value, frames: u32) {
+        // `off`: not even a partial read, which has no code to count, is touched
+        if frames <= 1 {
+            return;
+        }
+        let mut last = std::mem::take(&mut self.0);
+        let mut held = Vec::new();
+        for (slot, card) in doc
+            .get("cards")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let code = card.get("code").and_then(Value::as_str);
+            let run = code.map_or(0, |code| match last.remove(slot) {
+                Some((prev, run)) if prev == code => run.saturating_add(1),
+                _ => 1,
+            });
+            if let Some(code) = code {
+                self.0.insert(slot.clone(), (code.to_string(), run));
+            }
+            // a partial read is held too; a slot that shows nothing stays an empty place
+            let seen = ["rank", "suit"]
+                .iter()
+                .any(|key| card.get(key).is_some_and(|v| !v.is_null()));
+            if seen && run < frames {
+                held.push(slot.clone());
+            }
+        }
+        for slot in held {
+            unread_card(doc, &slot);
         }
     }
+}
+
+/// Take back `slot`'s card: something is there, but it did not read.
+fn unread_card(doc: &mut Value, slot: &str) {
+    for key in ["rank", "suit", "code"] {
+        doc["cards"][slot][key] = Value::Null;
+    }
+    doc["cards"][slot]["abstained"] = json!(true);
 }
 
 /// The gui-free part of the desktop transport. It holds the recognizers, the named screen
@@ -660,6 +1635,8 @@ pub struct StateReader {
     card_recognizer: Option<CardRecognizer>,
     card_slots: Vec<(String, RegionInfo)>,
     cards_engine: CardsEngine,
+    /// how numbers are read: template (default, unchanged) or the feature-gated neural reader
+    numbers_engine: NumbersEngine,
     number_reader: Option<DigitReader>,
     /// number slots, each with the preprocessing style selecting which reader reads it. A
     /// `WhiteItalic` slot (the pot) reads through `italic_number_reader`; all others through
@@ -684,6 +1661,8 @@ pub struct StateReader {
     /// [`CardRecognizer::recognize_color_hero`], not the board/centre pip. Empty ⇒ every card slot
     /// reads the board way (unchanged behaviour for specs without `cards.hero_slots`).
     hero_card_slots: std::collections::HashSet<String>,
+    /// how many frames running a card slot must read the same before the card is emitted
+    stability: u32,
     /// optional frame-based UI matching for the `button`/`to_act`/`finished` keys. Produced off the
     /// SAME static frame as cards/numbers (so the offline gate grades them), unlike the live
     /// rustautogui template search. `None` ⇒ no UI section ⇒ those keys are never emitted.
@@ -788,6 +1767,19 @@ impl DesktopTransport {
         let tr = tr
             .as_object()
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
+        // where the state doc comes from (template reader vs VLM sidecar). Parsed BEFORE the backend
+        // is built so a `source: vlm` spec on a non-vlm-reader build refuses to load immediately,
+        // regardless of whether a display/backend is even available.
+        let reader_source = parse_reader_source(tr, &spec.name)?;
+        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
+        // verify-after-act check), the raise-confirm chip tolerance, and how targets are found
+        // (geometry or the VLM grounder). Parsed BEFORE the backend too, so a `control.source: vlm`
+        // on a non-vlm-reader build, or a non-loopback endpoint, is refused immediately (money-safety
+        // + headless-consistent with the reader source).
+        let (control, hero, verify_tol, control_source) = parse_control(tr, &spec.name)?;
+        // before a template is loaded or a host connected to
+        check_transport_paths(&Value::Object(tr.clone()))
+            .map_err(|e| format!("{}: {e}", spec.name))?;
 
         // choose the backend: `type: vnc` captures/injects over RFB from outside the guest
         // (ScreenShield-immune, behind the optional `vnc` cargo feature); anything else is the
@@ -941,6 +1933,13 @@ impl DesktopTransport {
 
         // the gui-free reader (regions + recognizers + seats/hole/board groups)
         let reader = StateReader::from_transport(tr, &spec.name)?;
+        // money-safety (finding-1): a `reader.source: vlm` connector must be able to cross-check a VLM
+        // money read — template MONEY slots (not merely card/UI config) or a `table_chips` total —
+        // else refuse to load.
+        #[cfg(feature = "vlm-reader")]
+        if let ReaderSource::Vlm { table_chips, .. } = &reader_source {
+            vlm_reader_corroboration_ok(&spec.name, reader.has_money_slots(), *table_chips)?;
+        }
 
         // optional dealer-puck template -> button seat (matched against the live screen, so it
         // stays on the transport rather than the gui-free reader).
@@ -967,10 +1966,6 @@ impl DesktopTransport {
             .get("button_max_dist")
             .and_then(Value::as_i64)
             .unwrap_or(120);
-
-        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
-        // verify-after-act check) and the raise-confirm chip tolerance.
-        let (control, hero, verify_tol) = parse_control(tr, &spec.name)?;
 
         // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
         // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
@@ -1013,12 +2008,15 @@ impl DesktopTransport {
             templates,
             actions,
             reader,
+            reader_source,
+            card_history: CardHistory::default(),
             button_puck,
             seat_anchors,
             button_max_dist,
             mode,
             lobby_rows,
             control,
+            control_source,
             hero,
             verify_tol,
             tracker,
@@ -1066,16 +2064,26 @@ impl DesktopTransport {
 
     /// read all configured regions and templates, build a JSON document for the session
     fn read_state(&mut self) -> Result<Value, String> {
-        // frame-driven part (regions + cards + numbers + shaping) via the gui-free reader; one
-        // capture serves it. A spec with no card/number slots needs no frame (templates only).
-        let mut doc = if self.reader.needs_frame() {
-            let frame = self.capture_rgb()?;
-            self.reader.read_from_rgb(&frame)
-        } else {
-            let mut d = json!({});
-            self.reader.read_regions_into(&mut d);
-            d
+        // put back only after a read: frames either side of a failed capture are not consecutive
+        let mut history = std::mem::take(&mut self.card_history);
+        // frame-driven part. With `reader.source: vlm` the whole frame is read through the sidecar
+        // (fail-closed: any sidecar error is an Err that aborts the state op, never a template read).
+        // Otherwise the gui-free reader does regions + cards + numbers + shaping; one capture serves
+        // it, and a spec with no card/number slots needs no frame (templates only).
+        let mut doc = match self.try_vlm_read()? {
+            Some(d) => d,
+            None => {
+                if self.reader.needs_frame() {
+                    let frame = self.capture_rgb()?;
+                    self.reader.read_next_from_rgb(&frame, &mut history)
+                } else {
+                    let mut d = json!({});
+                    self.reader.read_regions_into(&mut d);
+                    d
+                }
+            }
         };
+        self.card_history = history;
         // template matching runs against the live screen (rustautogui), so it stays here.
         // clone template names so we can borrow self mutably for find_template
         let names: Vec<String> = self.templates.keys().cloned().collect();
@@ -1112,6 +2120,95 @@ impl DesktopTransport {
             emit_tracker(&mut doc, tracker);
         }
         Ok(doc)
+    }
+
+    /// When `reader.source` is the VLM sidecar, capture the frame and read the whole state doc
+    /// through it; return `Some(doc)`. Otherwise `None`, so `read_state` runs the template reader.
+    /// Any sidecar failure is an `Err` (the `state` op fails closed — never a silent template read).
+    fn try_vlm_read(&mut self) -> Result<Option<Value>, String> {
+        #[cfg(feature = "vlm-reader")]
+        if matches!(self.reader_source, ReaderSource::Vlm { .. }) {
+            return self.vlm_read_doc().map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Capture one colour frame, read the whole state through the VLM sidecar, and gate the result
+    /// against the deterministic template reader on the SAME frame (money + card corroboration +
+    /// money-conservation). Returns the sidecar's M1 doc only when the gate passes; a disagreement
+    /// or a conservation violation is an `Err` → the `state` op abstains, never a guessed read.
+    #[cfg(feature = "vlm-reader")]
+    fn vlm_read_doc(&mut self) -> Result<Value, String> {
+        let (endpoint, calibration, timeout, token, money_tol, table_chips) = match &self
+            .reader_source
+        {
+            ReaderSource::Vlm {
+                endpoint,
+                calibration,
+                timeout,
+                token,
+                money_tol,
+                table_chips,
+            } => (
+                endpoint.clone(),
+                calibration.clone(),
+                *timeout,
+                token.clone(),
+                *money_tol,
+                *table_chips,
+            ),
+            ReaderSource::Template => return Err("vlm_read_doc called without a vlm source".into()),
+        };
+        let frame = self.capture_rgb()?;
+        // The sidecar reads the frame from disk (same-machine contract). A per-call temp PNG is
+        // removed when `tmp` drops, after the blocking POST has returned.
+        let tmp = tempfile::Builder::new()
+            .prefix("kestrel-vlm-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("vlm: temp frame: {e}"))?;
+        frame
+            .save(tmp.path())
+            .map_err(|e| format!("vlm: save frame: {e}"))?;
+        let vlm_doc = desktop_vlm::read_doc(
+            &endpoint,
+            &tmp.path().to_string_lossy(),
+            &calibration,
+            timeout,
+            token.as_deref(),
+        )?;
+        // Corroboration gate. When the connector has template frame config, read the SAME frame with
+        // the template reader and require money + cards to agree. Use `read_from_rgb` (NOT
+        // `read_next_from_rgb` with a fresh history): a fresh history makes every card run=1, so with
+        // `stability >= 2` the stability hold would unread every card slot and card corroboration
+        // would silently pass on nothing. `read_from_rgb` reads the single frame with no stability
+        // hold, so the template's cards are actually present to veto a VLM misread.
+        //
+        // The conservation sub-gate (inside `corroborate_vlm`, keyed on `table_chips`) runs REGARDLESS
+        // of a template — it checks the VLM doc alone. A `vlm` reader with neither template config nor
+        // `table_chips` is refused at load (`vlm_reader_corroboration_ok`), so this never runs a money
+        // read with nothing to cross-check.
+        let template_doc = if self.reader.needs_frame() {
+            Some(self.reader.read_from_rgb(&frame))
+        } else {
+            None
+        };
+        corroborate_vlm(&vlm_doc, template_doc.as_ref(), money_tol, table_chips)?;
+        // state-drift guard (security review): `to_act`/`finished` drive the act gate but are not the
+        // money/card values corroborated above. Where the template read these deterministic UI signals
+        // on the same frame, let them WIN over the VLM's self-report in the returned doc, so
+        // `can_act_now` / `vlm_turn_ok` gate on the template's authoritative turn state. (A direct
+        // contradiction already abstained in `corroborate_vlm`; this handles the template-read /
+        // VLM-silent case.)
+        let mut vlm_doc = vlm_doc;
+        if let Some(t) = template_doc.as_ref() {
+            for key in ["to_act", "finished"] {
+                if let Some(b) = t.get(key).and_then(Value::as_bool) {
+                    vlm_doc[key] = Value::Bool(b);
+                }
+            }
+        }
+        Ok(vlm_doc)
     }
 
     /// read the configured lobby rows for the selection scan. Returns
@@ -1224,6 +2321,14 @@ impl DesktopTransport {
         }
         can_act_now(&before)?;
 
+        // `control.source: vlm`: locate the target on the live frame with the grounder and click
+        // there (the geometry targets, if any, are the per-target fallback), then verify-after-act.
+        // The shared pre-flight above (tracker/binding/can_act) still gated this path.
+        #[cfg(feature = "vlm-reader")]
+        if matches!(self.control_source, ControlSource::Vlm { .. }) {
+            return self.do_act_vlm(&mv, &before, &targets);
+        }
+
         // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
         // a bad size fails the whole op rather than half-typing the bet field.
         let bet_text = match mv {
@@ -1253,6 +2358,120 @@ impl DesktopTransport {
             VerifyOutcome::NotAdvanced(why) => {
                 Err(format!("act `{label}` dispatched but NOT verified: {why}"))
             }
+        }
+    }
+
+    /// OPERATE a move in `control.source: vlm` mode: ground the target on the live frame, click it
+    /// (or the geometry fallback, or abstain), then verify-after-act with [`verify_vlm_act`]. A
+    /// raise maps its size to the nearest bet-size preset ([`nearest_preset`]) and grounds that
+    /// button — no bet-field typing. `before` is the fresh pre-act read the caller already gated.
+    #[cfg(feature = "vlm-reader")]
+    fn do_act_vlm(
+        &mut self,
+        mv: &Move,
+        before: &Value,
+        targets: &ControlTargets,
+    ) -> Result<Value, String> {
+        let (endpoint, timeout, token) = match &self.control_source {
+            ControlSource::Vlm {
+                endpoint,
+                timeout,
+                token,
+            } => (endpoint.clone(), *timeout, token.clone()),
+            ControlSource::Geometry => {
+                return Err("do_act_vlm called without a vlm control source".into())
+            }
+        };
+
+        // fail-closed turn gate: only ground+click on a frame that POSITIVELY shows hero's turn
+        // (the deterministic template `to_act` when merged in, else the VLM's own). `can_act_now` in
+        // the caller only blocks a positively-false flag; this blocks a null/absent one too.
+        vlm_turn_ok(before)?;
+
+        // the target phrase to ground, its geometry fallback, and a human label. A raise picks the
+        // nearest preset from the pot + the hero's committable ceiling (stack + chips in front).
+        let (target_phrase, fallback, label): (String, Option<&RegionInfo>, String) = match mv {
+            Move::Fold => (
+                "the Fold button".into(),
+                targets.fold.as_ref(),
+                "fold".into(),
+            ),
+            // distinct phrases per move (security review, ambiguous-action-target): Check (free) and
+            // Call (commits chips) are different money outcomes, so they are grounded with their own
+            // exact label and never a shared "Call or Check" phrase. NO geometry fallback either: the
+            // Check and Call buttons occupy the same region (only one shows at a time), so a blind
+            // fallback click on a grounding miss could hit the wrong one and commit chips — a miss
+            // abstains (ground_to_action → Err), like RaiseTo. Fold keeps its fallback (unambiguous,
+            // and folding commits nothing).
+            Move::Check => ("the Check button".into(), None, "check".into()),
+            Move::Call => ("the Call button".into(), None, "call".into()),
+            Move::RaiseTo(size) => {
+                // fail-closed: abstain if the sizing inputs did not read, rather than defaulting to a
+                // Min-sized bet (the geometry path refuses here too).
+                let preset = vlm_raise_preset(before, &self.hero, *size)?;
+                // NO geometry fallback for a sized raise: `targets.raise` is the generic raise button
+                // and does not encode the chosen preset, so a grounding miss clicking it would commit a
+                // wrong-sized bet. Pass None → `ground_to_action` abstains if the preset button is not
+                // grounded (security review: fail-open-fallback).
+                (
+                    preset.phrase().to_string(),
+                    None,
+                    format!("raise→{preset:?}"),
+                )
+            }
+        };
+
+        // ground on a fresh frame: save a per-call temp PNG (the sidecar reads it from disk), POST
+        // to /ground. A transport/protocol failure is an Err (fail-closed); a null point → fall back
+        // to geometry or abstain, decided by `ground_to_action`.
+        let frame = self.capture_rgb()?;
+        let tmp = tempfile::Builder::new()
+            .prefix("kestrel-vlm-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("vlm: temp frame: {e}"))?;
+        frame
+            .save(tmp.path())
+            .map_err(|e| format!("vlm: save frame: {e}"))?;
+        let grounded = desktop_vlm::ground_point(
+            &endpoint,
+            &tmp.path().to_string_lossy(),
+            &target_phrase,
+            timeout,
+            token.as_deref(),
+        )?;
+        // defensive frame-bounds clamp: the sidecar already rescales 0-1000 → pixels and clamps to the
+        // frame, so this only guards against any future drift — a grounded click can never land
+        // off-screen.
+        let grounded = grounded.map(|[x, y]| {
+            let w = frame.width().saturating_sub(1) as f64;
+            let h = frame.height().saturating_sub(1) as f64;
+            [x.clamp(0.0, w), y.clamp(0.0, h)]
+        });
+        let action = ground_to_action(grounded, fallback, &target_phrase)?;
+
+        // TOCTOU guard: deterministically re-read the grounding frame and abstain if the table drifted
+        // from the pre-act read (turn passed, hand finished, or street advanced) before we click.
+        // Only when the connector has a template reader; a conservation-only connector relies on the
+        // pre-act gates.
+        if self.reader.needs_frame() {
+            let reval = self.reader.read_from_rgb(&frame);
+            frame_still_actionable(before, &reval)?;
+        }
+
+        self.exec_actions(&[action])?;
+        let after = self.read_state()?;
+        match verify_vlm_act(before, &after, mv, &self.hero) {
+            VerifyOutcome::Advanced => Ok(json!({
+                "ok": true,
+                "verified": true,
+                "move": label,
+                "grounded": grounded.is_some(),
+                "after": after,
+            })),
+            VerifyOutcome::NotAdvanced(why) => Err(format!(
+                "vlm act `{label}` dispatched but NOT verified: {why}"
+            )),
         }
     }
 }
@@ -1377,6 +2596,8 @@ impl StateReader {
         tr: &serde_json::Map<String, Value>,
         name: &str,
     ) -> Result<StateReader, String> {
+        // before anything is opened: covers the card, digit and UI template folders
+        check_transport_paths(&Value::Object(tr.clone())).map_err(|e| format!("{name}: {e}"))?;
         let mut regions = HashMap::new();
         if let Some(regs) = tr.get("regions").and_then(Value::as_object) {
             for (rname, r) in regs.iter() {
@@ -1404,8 +2625,20 @@ impl StateReader {
         let mut card_slots = Vec::new();
         let mut hero_card_slots = std::collections::HashSet::new();
         let mut neural_bands = None;
-        if let Some(cards) = tr.get("cards").and_then(Value::as_object) {
+        let mut corroboration = Corroboration::default();
+        let mut stability = 1;
+        // the card engine and model may come from the environment
+        let cards_cfg = tr.get("cards").and_then(Value::as_object).map(|cards| {
+            cards_with_env(cards, |key| {
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            })
+        });
+        if let Some(cards) = cards_cfg.as_ref() {
             neural_bands = parse_neural_bands(cards, name)?;
+            corroboration = parse_corroboration(cards, name)?;
+            // a build without the neural engine reads with the templates, and defaults as they do
+            let neural = cfg!(feature = "neural-reader") && neural_bands.is_some();
+            stability = parse_stability(cards, neural, name)?;
             let ranks_dir = cards
                 .get("ranks_dir")
                 .and_then(Value::as_str)
@@ -1477,7 +2710,45 @@ impl StateReader {
         let mut italic_number_reader = None;
         let mut upright_number_reader = None;
         let mut italic_prep = ItalicPrep::default();
+        // only the feature-on build reassigns this (to the neural engine); feature-off stays Template.
+        #[cfg_attr(not(feature = "neural-reader"), allow(unused_mut))]
+        let mut numbers_engine = NumbersEngine::Template;
         if let Some(nums) = tr.get("numbers").and_then(Value::as_object) {
+            // engine/model may come from the environment; decide the engine FIRST so a feature-off
+            // `neural` spec refuses to load before any template folder is opened.
+            let nums_env = numbers_with_env(nums, |key| {
+                std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
+            });
+            let neural_requested = numbers_engine_requested(&nums_env, name)?;
+            // ACT GUARD (feature-on reachable; feature-off already refused above): at `solo`/`agree`
+            // the neural reader sets the money value a consumer could size a bet from, and a `control`
+            // section lets this connector COMMIT that bet — with no act-level re-read/confirm yet
+            // (Phase-2). Refuse the pairing up front, before any folder is opened. `shadow` emits the
+            // TEMPLATE value (neural logged only), so it is always safe to pair with control.
+            #[cfg(feature = "neural-reader")]
+            if neural_requested {
+                let trust = nums_env
+                    .get("trust")
+                    .and_then(Value::as_str)
+                    .unwrap_or("shadow");
+                if matches!(trust, "solo" | "agree") && tr.get("control").is_some() {
+                    return Err(format!(
+                        "{name}: numbers.trust {trust:?} lets the neural reader set a money value, \
+                         but this connector has a `control` section and could act on it — a neural \
+                         number must not drive an action until there is an act-level confirm; use \
+                         trust: shadow, or remove the control section"
+                    ));
+                }
+            }
+            // a bad conservation tolerance is a config error, caught at load (the cross-check is Phase-2).
+            parse_conservation_tol(&nums_env, name)?;
+            // the conservation anchor, when given, is a slot name (consumed in Phase 2).
+            if nums_env
+                .get("table_chips")
+                .is_some_and(|tc| tc.as_str().is_none())
+            {
+                return Err(format!("{name}: numbers.table_chips must be a slot name"));
+            }
             let digits_dir = nums
                 .get("digits_dir")
                 .and_then(Value::as_str)
@@ -1603,6 +2874,14 @@ impl StateReader {
                     "{name}: a white_upright number slot needs numbers.upright_white_digits_dir"
                 ));
             }
+            // build the neural engine (feature-on only; a feature-off `neural` spec already errored
+            // above). The template reader loaded above stays as the `shadow`/`agree`/`solo` witness.
+            #[cfg(feature = "neural-reader")]
+            if neural_requested {
+                numbers_engine = build_neural_numbers(&nums_env, name)?;
+            }
+            #[cfg(not(feature = "neural-reader"))]
+            let _ = neural_requested;
         }
 
         // optional semantic-shaping config: per-seat number slots -> players[], card-slot groups
@@ -1660,18 +2939,23 @@ impl StateReader {
         let hole_slots = str_list("hole");
         let board_slots = str_list("board");
 
-        let cards_engine = match (neural_bands, tr.get("cards").and_then(Value::as_object)) {
+        let cards_engine = match (neural_bands, cards_cfg.as_ref()) {
             #[cfg(feature = "neural-reader")]
             (Some(bands), Some(cards)) => {
-                neural_engine(cards, bands, &hole_slots, &board_slots, name)?
+                neural_engine(cards, bands, corroboration, &hole_slots, &board_slots, name)?
             }
             #[cfg(not(feature = "neural-reader"))]
             (Some(_), _) => {
-                eprintln!(
-                    "{name}: cards.engine is neural but this build has no neural-reader; \
-                     using the templates"
-                );
-                CardsEngine::Template
+                // Refuse, do NOT fall back. The template reader has none of the neural path's
+                // corroboration/stability guards and is the reader with known confident-wrong
+                // board reads; silently serving it to a connector that asked for `neural` would
+                // put the unguarded reader on real money behind a single stderr line. Fail loud.
+                let _ = corroboration;
+                return Err(format!(
+                    "{name}: cards.engine is `neural` but this build has no neural-reader feature; \
+                     refusing to fall back to the unguarded template reader \
+                     (rebuild with --features neural-reader, or set cards.engine: template)"
+                ));
             }
             _ => CardsEngine::Template,
         };
@@ -1684,6 +2968,7 @@ impl StateReader {
             card_recognizer,
             card_slots,
             cards_engine,
+            numbers_engine,
             number_reader,
             number_slots,
             italic_number_reader,
@@ -1693,6 +2978,7 @@ impl StateReader {
             hole_slots,
             board_slots,
             hero_card_slots,
+            stability,
             ui,
         })
     }
@@ -1701,8 +2987,17 @@ impl StateReader {
     fn needs_frame(&self) -> bool {
         (self.card_recognizer.is_some() && !self.card_slots.is_empty())
             || !matches!(self.cards_engine, CardsEngine::Template)
-            || (self.number_reader.is_some() && !self.number_slots.is_empty())
+            || self.has_money_slots()
             || self.ui.as_ref().is_some_and(UiConfig::has_probe)
+    }
+
+    /// Whether the template reader can read money (pot/stacks/bets) from the frame — the only thing
+    /// that can CORROBORATE a VLM money read field-by-field. Card or UI config does not count; a VLM
+    /// money read with neither this nor a conservation total would run unchecked (see
+    /// [`vlm_reader_corroboration_ok`]).
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    fn has_money_slots(&self) -> bool {
+        self.number_reader.is_some() && !self.number_slots.is_empty()
     }
 
     /// emit the geometry-only `regions` (no frame content needed).
@@ -1721,55 +3016,118 @@ impl StateReader {
     /// `players`/`hole`/`board`). Suits are matched on shape alone — no colour gating; use
     /// [`read_from_rgb`](Self::read_from_rgb) when the colour frame is available.
     pub fn read_from(&self, frame: &GrayImage) -> Value {
-        self.read_impl(frame, None)
+        self.read_impl(frame, None, None)
     }
 
     /// colour-aware read: suits are classified red vs black from `color` (the colour frame) and the
     /// shape match is restricted to that colour class (money-safe — a suit can never read the wrong
     /// colour). The grayscale frame the rest of the pipeline uses is derived from `color`, so the
     /// card/number/UI reads are otherwise identical to [`read_from`](Self::read_from). The offline
-    /// accuracy gate and the live transport both read through this, so the gate grades what runs.
+    /// accuracy gate reads through this, and grades each frame alone: `cards.stability` needs a
+    /// run of frames, which [`read_next_from_rgb`](Self::read_next_from_rgb) takes.
     pub fn read_from_rgb(&self, color: &RgbImage) -> Value {
         let gray = DynamicImage::ImageRgb8(color.clone()).to_luma8();
-        self.read_impl(&gray, Some(color))
+        self.read_impl(&gray, Some(color), None)
     }
 
-    /// With the neural engine and a colour frame, write the cards the detector is sure of into
-    /// `doc.cards` and return their slots.
-    fn read_cards_neural(&self, doc: &mut Value, color: Option<&RgbImage>) -> Vec<String> {
+    /// [`read_from_rgb`](Self::read_from_rgb) for the next frame of a live table: a card is emitted
+    /// only once `history` shows it on `cards.stability` frames running.
+    pub(crate) fn read_next_from_rgb(&self, color: &RgbImage, history: &mut CardHistory) -> Value {
+        let gray = DynamicImage::ImageRgb8(color.clone()).to_luma8();
+        self.read_impl(&gray, Some(color), Some(history))
+    }
+
+    /// With the neural engine and a colour frame, what the detector's cards make of the slots.
+    fn read_cards_neural(&self, color: Option<&RgbImage>) -> Assigned {
         match (&self.cards_engine, color) {
             #[cfg(any(feature = "neural-reader", test))]
-            (CardsEngine::Neural { bands, model }, Some(color)) => {
+            // bands that do not fit were not measured on this screen: the detector cannot read it
+            (CardsEngine::Neural { bands, model, .. }, Some(color))
+                if bands.fits(color.width(), color.height()) =>
+            {
                 let dets = model.find(color, NEURAL_DETECT_FLOOR);
                 assign(&dets, bands, NEURAL_CONF_ACCEPT)
-                    .into_iter()
-                    .map(|(slot, card)| {
-                        doc["cards"][&slot] = card_json(&card);
-                        slot
-                    })
-                    .collect()
             }
             _ => {
-                // only the neural engine uses these
-                let _ = (doc, color);
-                Vec::new()
+                #[cfg(any(feature = "neural-reader", test))]
+                if matches!(self.cards_engine, CardsEngine::Neural { .. }) && color.is_some() {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        eprintln!(
+                            "kestrel: cards.hole_band/board_band do not fit inside the frame; \
+                             the card detector cannot read it"
+                        );
+                    });
+                }
+                // only the neural engine uses this
+                let _ = color;
+                Assigned::default()
             }
         }
+    }
+
+    /// What the template must confirm, when the neural engine is active and asks for it.
+    fn corroboration(&self) -> Option<Corroboration> {
+        match &self.cards_engine {
+            #[cfg(any(feature = "neural-reader", test))]
+            CardsEngine::Neural { corroboration, .. } if *corroboration != Corroboration::Off => {
+                Some(*corroboration)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a card face shows just above or below a board slot, as when a run-it-twice hand
+    /// stacks a second row of cards about half a card from the board's. The strips are measured
+    /// in slot heights and keep clear of a single row: above, from 0.45 to 0.15 of a slot over
+    /// it; below, from 0.02 to 0.14 under it.
+    fn second_runout(&self, frame: &GrayImage, color: Option<&RgbImage>) -> bool {
+        let slots = self.card_slots.iter();
+        slots
+            .filter(|(name, _)| self.board_slots.contains(name))
+            .any(|(_, slot)| {
+                let part = |percent: u32| slot.h * percent / 100;
+                let above = (
+                    slot.y.saturating_sub(part(45)),
+                    slot.y.saturating_sub(part(15)),
+                );
+                let below = (slot.y + slot.h + part(2), slot.y + slot.h + part(14));
+                [above, below]
+                    .iter()
+                    .any(|&rows| shows_card_face(frame, color, (slot.x, slot.x + slot.w), rows))
+            })
     }
 
     /// turn a captured frame into the state doc. `frame` is grayscale (ranks, numbers, UI); `color`,
     /// when present, is the SAME frame in colour and gates the suit read by pip colour. A slot
     /// outside the frame reads `{error}`; an unreliable read stays `null` — a wrong value is never
     /// emitted. Gui-free, so the offline accuracy gate calls it on a frame loaded from disk.
-    fn read_impl(&self, frame: &GrayImage, color: Option<&RgbImage>) -> Value {
+    fn read_impl(
+        &self,
+        frame: &GrayImage,
+        color: Option<&RgbImage>,
+        history: Option<&mut CardHistory>,
+    ) -> Value {
         let mut doc = json!({});
         self.read_regions_into(&mut doc);
-        // the slots the neural engine read; every other card slot goes to the templates. No
-        // neural read means "unknown", never "no card there".
-        let neural = self.read_cards_neural(&mut doc, color);
+        // under corroboration the templates read every card slot and only confirm; otherwise a
+        // neural read stands and the other slots go to the templates. No neural read means
+        // "unknown", never "no card there".
+        let Assigned {
+            read: neural,
+            abstained,
+            mixed_board,
+        } = self.read_cards_neural(color);
+        let gate = self.corroboration();
+        if gate.is_none() {
+            for (slot, card) in &neural {
+                doc["cards"][slot] = card_json(card);
+            }
+        }
         if let Some(rec) = self.card_recognizer.as_ref() {
             for (name, slot) in &self.card_slots {
-                if neural.contains(name) {
+                let seen = neural.iter().find(|read| &read.0 == name).map(|r| &r.1);
+                if gate.is_none() && seen.is_some() {
                     continue;
                 }
                 if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
@@ -1787,14 +3145,47 @@ impl StateReader {
                 } else {
                     rec.recognize_color(&crop, color_crop.as_ref())
                 };
-                doc["cards"][name] = card_json(&card);
+                doc["cards"][name] = match gate {
+                    Some(mode) => {
+                        let hero = self.hero_card_slots.contains(name);
+                        let off_colour = seen.and_then(|n| n.suit.as_deref()).is_some_and(|suit| {
+                            color_crop
+                                .as_ref()
+                                .is_some_and(|c| rec.contradicts_suit_color(c, hero, suit))
+                        });
+                        corroborated_json(mode, seen, &card, off_colour)
+                    }
+                    None => card_json(&card),
+                };
+            }
+        }
+        // on a run-it-twice hand a board slot's template can read either runout. The detector sees
+        // the second row for itself; the templates only look where the slots are
+        if mixed_board
+            || (matches!(self.cards_engine, CardsEngine::Template)
+                && self.second_runout(frame, color))
+        {
+            for slot in &self.board_slots {
+                unread_card(&mut doc, slot);
+            }
+        }
+        // a slot the detector saw something in and nothing was emitted for is not an empty one
+        for slot in abstained.iter().chain(neural.iter().map(|read| &read.0)) {
+            if slot_code(&doc["cards"], slot).is_none() {
+                doc["cards"][slot]["abstained"] = json!(true);
             }
         }
         // the two readers have not seen each other's cards; templates alone stay as they were.
         #[cfg(any(feature = "neural-reader", test))]
         if color.is_some() && matches!(self.cards_engine, CardsEngine::Neural { .. }) {
             let slots = [self.hole_slots.as_slice(), self.board_slots.as_slice()].concat();
-            unread_duplicate_cards(&mut doc, &slots, &neural);
+            let detected: Vec<String> = neural.iter().map(|read| read.0.clone()).collect();
+            unread_duplicate_cards(&mut doc, &slots, &detected);
+        }
+        // last of the card guards, so it counts only what they let through, and before the
+        // shaping, so `hole` and `board` see what it holds back
+        if let Some(history) = history {
+            history.hold_unstable(&mut doc, self.stability);
         }
         for (name, slot, style) in &self.number_slots {
             if slot.x + slot.w > frame.width() || slot.y + slot.h > frame.height() {
@@ -1805,7 +3196,9 @@ impl StateReader {
             // pot) reads the COLOUR crop through the italic reader. A `WhiteItalic` slot with no colour
             // frame (the grayscale-only read path) or no italic reader yields null — a safe reject,
             // never a fabricated value.
-            let reading = match style {
+            // the template read: the default engine's output, and the witness the neural engine's
+            // `shadow`/`agree`/`solo` levels compare against.
+            let template = match style {
                 NumStyle::Bright => self.number_reader.as_ref().map(|rd| {
                     rd.read(&imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image())
                 }),
@@ -1826,9 +3219,21 @@ impl StateReader {
                     _ => None,
                 },
             };
-            doc["numbers"][name] = match reading {
-                Some(r) => json!({ "value": r.value, "text": r.text, "reliable": r.reliable }),
-                None => json!({ "value": Value::Null, "text": "", "reliable": false }),
+            doc["numbers"][name] = match &self.numbers_engine {
+                // byte-identical to the pre-neural output
+                NumbersEngine::Template => template_number_json(template.as_ref()),
+                #[cfg(any(feature = "neural-reader", test))]
+                NumbersEngine::Neural {
+                    model,
+                    trust,
+                    slots,
+                } => {
+                    let slot_cfg = slots.get(name).copied().unwrap_or_default();
+                    // the line recognizer always reads the grayscale crop (style selects only the
+                    // template witness's preprocessing)
+                    let crop = imageops::crop_imm(frame, slot.x, slot.y, slot.w, slot.h).to_image();
+                    combine_neural(&crop, template.as_ref(), model.as_ref(), *trust, slot_cfg)
+                }
             };
         }
         // semantic shaping: each key is omitted when its config is empty (keeps non-poker specs
@@ -1858,12 +3263,17 @@ impl StateReader {
             }
             doc["players"] = players;
         }
+        // tells verify-after-act that an empty hole may only be an unread one
+        let unsure = |slot: &String| doc["cards"][slot].get("abstained").is_some();
+        if self.hole_slots.iter().any(unsure) {
+            doc["hole_abstained"] = json!(true);
+        }
         if !self.hole_slots.is_empty() {
             let hole = shape_card_group(doc.get("cards").unwrap_or(&null), &self.hole_slots);
             doc["hole"] = hole;
         }
         if !self.board_slots.is_empty() {
-            let board = shape_card_group(doc.get("cards").unwrap_or(&null), &self.board_slots);
+            let board = shape_board(doc.get("cards").unwrap_or(&null), &self.board_slots);
             doc["board"] = board;
         }
         // frame-based UI state (button/to_act/finished): emitted ONLY for a spec with a `ui:`
@@ -1882,6 +3292,32 @@ impl StateReader {
         }
         doc
     }
+}
+
+/// every channel of a card face's white is above this; felt and table furniture are not
+const CARD_FACE_LEVEL: u8 = 200;
+/// The share of a probe strip that must be card face. On a recorded run-it-twice hand a card
+/// covers 0.6 of a strip or more; anything else seen over 30 minutes of play, 0.3 at most.
+const CARD_FACE_SHARE: f64 = 0.5;
+
+/// Whether the part of the strip `x0..x1` by `y0..y1` inside the frame is mostly card-face white.
+fn shows_card_face(
+    frame: &GrayImage,
+    color: Option<&RgbImage>,
+    (x0, x1): (u32, u32),
+    (y0, y1): (u32, u32),
+) -> bool {
+    let xs = x0.min(frame.width())..x1.min(frame.width());
+    let ys = y0.min(frame.height())..y1.min(frame.height());
+    let area = xs.len() * ys.len();
+    let white = ys
+        .flat_map(|y| xs.clone().map(move |x| (x, y)))
+        .filter(|&(x, y)| match color {
+            Some(c) => c.get_pixel(x, y).0.iter().all(|&v| v > CARD_FACE_LEVEL),
+            None => frame.get_pixel(x, y).0[0] > CARD_FACE_LEVEL,
+        })
+        .count();
+    area > 0 && white as f64 >= CARD_FACE_SHARE * area as f64
 }
 
 // ---- semantic shaping of the raw state doc (Phase 1b-ii, M1) --------------
@@ -1938,18 +3374,42 @@ fn shape_players(numbers: &Value, seats: &[SeatCfg]) -> Value {
 fn shape_card_group(cards: &Value, slots: &[String]) -> Value {
     let arr: Vec<Value> = slots
         .iter()
-        .filter_map(|slot| {
-            let c = cards.get(slot)?;
-            let rank_ok = c.get("rank").is_some_and(|v| !v.is_null());
-            let suit_ok = c.get("suit").is_some_and(|v| !v.is_null());
-            if rank_ok && suit_ok {
-                c.get("code").filter(|v| v.is_string()).cloned()
-            } else {
-                None
-            }
-        })
+        .filter_map(|slot| slot_code(cards, slot))
         .collect();
     Value::Array(arr)
+}
+
+/// A slot's card code, when both rank and suit were read.
+fn slot_code(cards: &Value, slot: &str) -> Option<Value> {
+    let c = cards.get(slot)?;
+    let read = |key: &str| c.get(key).is_some_and(|v| !v.is_null());
+    if read("rank") && read("suit") {
+        c.get("code").filter(|v| v.is_string()).cloned()
+    } else {
+        None
+    }
+}
+
+/// The board's codes, or `null` (unknown) when the street on the table cannot be told: a slot after
+/// the fully read ones shows a card (a partial read, an error, an abstention), or only one or two
+/// read, which no street has. Cards are dealt left to right, so anything less than that would report
+/// an earlier street than the real one.
+fn shape_board(cards: &Value, slots: &[String]) -> Value {
+    let prefix: Vec<Value> = slots
+        .iter()
+        .map_while(|slot| slot_code(cards, slot))
+        .collect();
+    let occupied = |slot: &String| {
+        cards.get(slot).is_some_and(|c| {
+            let set = |key: &str| c.get(key).is_some_and(|v| !v.is_null());
+            set("rank") || set("suit") || set("error") || set("abstained")
+        })
+    };
+    if matches!(prefix.len(), 1 | 2) || slots[prefix.len()..].iter().any(occupied) {
+        Value::Null
+    } else {
+        Value::Array(prefix)
+    }
 }
 
 // ---- action-log synthesis bridge (Phase 1b-ii, M2) -----------------------
@@ -2053,11 +3513,13 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    with the felt, the hand/actions are WITHHELD (null `hand`, empty `actions`) so the session
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
-    let fs = FrameState::parse(doc);
-    if matches!(
-        tracker.observe(&fs),
-        FrameOutcome::NewHand | FrameOutcome::Reconciled
-    ) {
+    // an unknown board would parse as an empty one, i.e. pre-flop: the tracker does not see it
+    let outcome = if board_unknown(doc) {
+        tracker.skip_frame()
+    } else {
+        tracker.observe(&FrameState::parse(doc))
+    };
+    if matches!(outcome, FrameOutcome::NewHand | FrameOutcome::Reconciled) {
         // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
         // hand/actions the session may act on.
         doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
@@ -2354,13 +3816,13 @@ enum VerifyOutcome {
 }
 
 /// parse the optional OPERATE config from a desktop `transport` object: the `control` click
-/// targets, the hero seat id (defaults to the first `seats` entry, else "1") and the raise-confirm
-/// chip tolerance (`verify_tol`, default 0.5). No `control` section ⇒ the connector can read but
-/// not act.
+/// targets, the hero seat id (defaults to the first `seats` entry, else "1"), the raise-confirm
+/// chip tolerance (`verify_tol`, default 0.5), and how targets are found (`source`, default
+/// `geometry`). No `control` section ⇒ the connector can read but not act (and geometry source).
 fn parse_control(
     tr: &serde_json::Map<String, Value>,
     name: &str,
-) -> Result<(Option<ControlTargets>, String, f64), String> {
+) -> Result<(Option<ControlTargets>, String, f64, ControlSource), String> {
     let default_hero = tr
         .get("seats")
         .and_then(Value::as_array)
@@ -2370,7 +3832,7 @@ fn parse_control(
         .unwrap_or("1")
         .to_string();
     let Some(ctl) = tr.get("control").and_then(Value::as_object) else {
-        return Ok((None, default_hero, 0.5));
+        return Ok((None, default_hero, 0.5, ControlSource::Geometry));
     };
     let hero = ctl
         .get("hero")
@@ -2378,6 +3840,7 @@ fn parse_control(
         .map(str::to_string)
         .unwrap_or(default_hero);
     let verify_tol = ctl.get("verify_tol").and_then(Value::as_f64).unwrap_or(0.5);
+    let control_source = parse_control_source(ctl, name)?;
     let mut targets = ControlTargets::default();
     if let Some(t) = ctl.get("targets").and_then(Value::as_object) {
         let rect = |key: &str| -> Result<Option<RegionInfo>, String> {
@@ -2394,7 +3857,53 @@ fn parse_control(
         targets.raise = rect("raise")?;
         targets.bet_field = rect("bet_field")?;
     }
-    Ok((Some(targets), hero, verify_tol))
+    Ok((Some(targets), hero, verify_tol, control_source))
+}
+
+/// Parse `control.source`. `geometry`/absent ⇒ [`ControlSource::Geometry`]. `vlm` (feature on) reads
+/// the loopback grounder endpoint (default `http://127.0.0.1:8807`, loopback-ENFORCED — the frame
+/// carries live table state), `timeout_ms` (default 8000) and the optional token (`control.token`
+/// or `$VLM_SIDECAR_TOKEN`). `vlm` on a build WITHOUT the feature, or an unknown source, is an
+/// `Err` — refused at load, no silent geometry fallback.
+fn parse_control_source(
+    ctl: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ControlSource, String> {
+    match ctl.get("source").and_then(Value::as_str) {
+        None | Some("geometry") => Ok(ControlSource::Geometry),
+        #[cfg(feature = "vlm-reader")]
+        Some("vlm") => {
+            let endpoint = ctl
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807")
+                .to_string();
+            if !vlm_endpoint_is_loopback(&endpoint) {
+                return Err(format!(
+                    "{name}: control.endpoint must be a loopback http URL (the grounder is same-host), got {endpoint}"
+                ));
+            }
+            let timeout_ms = ctl
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(8000);
+            let token = ctl
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+            Ok(ControlSource::Vlm {
+                endpoint,
+                timeout: std::time::Duration::from_millis(timeout_ms),
+                token,
+            })
+        }
+        #[cfg(not(feature = "vlm-reader"))]
+        Some("vlm") => Err(format!(
+            "{name}: control.source `vlm` needs a build with the `vlm-reader` feature"
+        )),
+        Some(other) => Err(format!("{name}: unknown control.source `{other}`")),
+    }
 }
 
 /// a `[x, y, w, h]` JSON array into a RegionInfo (None when it is not 4 ints).
@@ -2623,11 +4132,54 @@ fn finished_flag(doc: &Value) -> Option<bool> {
     doc.get("finished").and_then(Value::as_bool)
 }
 
+/// the reader could not tell which street is on the table ([`shape_board`]).
+fn board_unknown(doc: &Value) -> bool {
+    doc.get("board").is_some_and(Value::is_null)
+}
+
 /// refuse to act when we can SEE it is not hero's turn. When the turn signal is absent (the spec
 /// does not read it yet) we cannot tell, so we proceed — the verify-after-act still gates success.
 fn can_act_now(before: &Value) -> Result<(), String> {
-    if to_act_flag(before) == Some(false) {
+    if board_unknown(before) {
+        Err("the board did not read in full, so the street is unknown".into())
+    } else if to_act_flag(before) == Some(false) {
         Err("not hero's turn (the action bar is not shown)".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Stricter turn gate for the VLM CONTROL path (security review, fail-open-state-drift): acting
+/// requires a POSITIVE `to_act == true`, not merely "not false". Where the template reads a `to_act`
+/// probe, `vlm_read_doc` merges it in, so this gates on the deterministic signal; where it does not,
+/// the VLM must still positively report hero's turn. A null/absent flag fails closed — a grounded
+/// click only fires on a frame that affirmatively shows it is hero's turn.
+#[cfg(feature = "vlm-reader")]
+fn vlm_turn_ok(before: &Value) -> Result<(), String> {
+    if to_act_flag(before) == Some(true) {
+        Ok(())
+    } else {
+        Err(
+            "refusing to act (vlm control): the frame does not positively show it is hero's turn \
+             (to_act != true)"
+                .into(),
+        )
+    }
+}
+
+/// TOCTOU guard for the VLM act path (security review): a deterministic re-read of the grounding
+/// frame must still be actionable and consistent with the pre-act read `before` — the hand has not
+/// finished, it is not positively someone else's turn, and the board has not advanced — between the
+/// pre-act read and the click. Abstains on any drift so a click never lands on a hand/street that
+/// moved under it.
+#[cfg(feature = "vlm-reader")]
+fn frame_still_actionable(before: &Value, reval: &Value) -> Result<(), String> {
+    if finished_flag(reval) == Some(true) {
+        Err("refusing to act (vlm): the hand finished between the read and the click".into())
+    } else if to_act_flag(reval) == Some(false) {
+        Err("refusing to act (vlm): it is no longer hero's turn on the grounding frame".into())
+    } else if arr_len(reval, "board") != arr_len(before, "board") {
+        Err("refusing to act (vlm): the board changed between the read and the click".into())
     } else {
         Ok(())
     }
@@ -2642,7 +4194,8 @@ fn can_act_now(before: &Value) -> Result<(), String> {
 ///   or at least have grown toward it — an unreadable bet is NotAdvanced.
 /// - call: the hero's bet grew, or the street advanced (a board card appeared), or the turn passed.
 /// - check: the turn passed or the street advanced.
-/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table.
+/// - fold: the turn passed, the hand finished, or the hero's hole cards left the table (with no hole
+///   slot abstained, which would make an empty hole just an unread one).
 ///
 /// The turn/finished signals come from UI templates the spin spec does not read yet (frame-blocked),
 /// so until those land, check/fold fall back to the board/hole signals and otherwise fail closed.
@@ -2708,13 +4261,199 @@ fn verify_advanced(
             }
         }
         Move::Fold => {
-            let hole_gone = arr_len(before, "hole") > 0 && arr_len(after, "hole") == 0;
+            let hole_gone = arr_len(before, "hole") > 0
+                && arr_len(after, "hole") == 0
+                && after.get("hole_abstained").is_none();
             if turn_passed || hole_gone {
                 Advanced
             } else {
                 NotAdvanced(
                     "could not confirm the fold left the hand (needs the turn/hole signal)".into(),
                 )
+            }
+        }
+    }
+}
+
+// ---- OPERATE via the VLM grounder (`control.source: vlm`, feature `vlm-reader`) ----------------
+// The control-path analogue of the read-path VLM gate: instead of fixed geometry clicks, the named
+// target (fold / call-check / a bet-size preset) is located on the live frame by the sidecar's
+// `/ground` and clicked there. Pure, backend-free decision helpers (preset mapping, abstain policy,
+// verify-after-act) so they are unit-tested directly like `plan_actions` / `verify_advanced`.
+
+/// a bet-size preset the VLM grounder can click (ACR's bet-sizing buttons). `control.source: vlm`
+/// maps a requested raise-TO amount to the nearest preset rather than typing a bet field.
+#[cfg(feature = "vlm-reader")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preset {
+    Min,
+    Half,
+    ThreeQuarter,
+    Pot,
+    AllIn,
+}
+
+#[cfg(feature = "vlm-reader")]
+impl Preset {
+    /// the `/ground` target phrase — must match `connectors/acr-desktop/vlm/prompts/ground.md`.
+    fn phrase(self) -> &'static str {
+        match self {
+            Preset::Min => "the Min button",
+            Preset::Half => "the 1/2 pot button",
+            Preset::ThreeQuarter => "the 3/4 pot button",
+            Preset::Pot => "the Pot button",
+            Preset::AllIn => "the All-In button",
+        }
+    }
+}
+
+/// Map a requested raise-TO amount to the nearest bet-size preset by pot fraction. All-in once the
+/// amount reaches the hero's committable ceiling (`stack + bet`). With no pot to size against, the
+/// smallest preset (Min). Buckets at the midpoints of {½, ¾, Pot} as fractions of the pot; below
+/// the ½ bucket is Min.
+#[cfg(feature = "vlm-reader")]
+fn nearest_preset(pot: f64, to: f64, stack: Option<f64>) -> Preset {
+    if let Some(s) = stack {
+        if s.is_finite() && to >= s {
+            return Preset::AllIn;
+        }
+    }
+    if !pot.is_finite() || pot <= 0.0 {
+        return Preset::Min;
+    }
+    let frac = to / pot;
+    if frac >= 0.875 {
+        Preset::Pot
+    } else if frac >= 0.625 {
+        Preset::ThreeQuarter
+    } else if frac >= 0.375 {
+        Preset::Half
+    } else {
+        Preset::Min
+    }
+}
+
+/// Pick the bet-size preset for a VLM-grounded raise, or abstain. Fail-closed (money-safety): the
+/// pot AND the hero's committable ceiling (`stack + bet`) must read — the pot sizes the preset and
+/// the ceiling detects an all-in. When either is unreadable this is an `Err` (the geometry path
+/// refuses the same way), never a silent default to the smallest bet.
+#[cfg(feature = "vlm-reader")]
+fn vlm_raise_preset(before: &Value, hero: &str, size: f64) -> Result<Preset, String> {
+    let pot = FrameState::parse(before)
+        .pot
+        .ok_or("vlm raise needs the pot to size against, which did not read")?;
+    let ceiling = raise_ceiling(before, hero).ok_or(
+        "vlm raise needs the hero's stack + current bet to detect all-in, which did not read",
+    )?;
+    Ok(nearest_preset(pot, size, Some(ceiling)))
+}
+
+/// Turn a grounding result into the click, or abstain. `grounded` is the sidecar's pixel point (when
+/// it found the target); `fallback` is the connector's optional geometry target for this action. A
+/// found point clicks there (the sidecar already rescaled to px); otherwise the geometry fallback
+/// clicks its centre; with NEITHER this is an `Err` — the act op abstains (money-safety: never a
+/// wild or guessed click).
+#[cfg(feature = "vlm-reader")]
+fn ground_to_action(
+    grounded: Option<[f64; 2]>,
+    fallback: Option<&RegionInfo>,
+    which: &str,
+) -> Result<PlannedAction, String> {
+    if let Some([x, y]) = grounded {
+        return Ok(PlannedAction::Click {
+            x: x.round() as u32,
+            y: y.round() as u32,
+            button: MouseButton::Left,
+        });
+    }
+    if let Some(r) = fallback {
+        let (x, y) = center(r);
+        return Ok(PlannedAction::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+        });
+    }
+    Err(format!(
+        "vlm could not ground `{which}` and no geometry fallback is configured — abstaining"
+    ))
+}
+
+/// Verify-after-act for `control.source: vlm`. The primary signal is the action bar clearing (it is
+/// no longer hero's turn); a finished hand also confirms. When the turn signal is not read, fall
+/// back to a positive, move-consistent change (chips committed, street advanced, hole cards gone) —
+/// as [`verify_advanced`] but WITHOUT the exact-chip match: a preset raise commits the client's
+/// preset amount, not the requested size, so only a rise is assertable. An unchanged, still-hero's-
+/// turn re-read is NotAdvanced → the op halts, never assumes success.
+#[cfg(feature = "vlm-reader")]
+fn verify_vlm_act(before: &Value, after: &Value, mv: &Move, hero: &str) -> VerifyOutcome {
+    use VerifyOutcome::{Advanced, NotAdvanced};
+    let board_grew = arr_len(after, "board") > arr_len(before, "board");
+    let bet_rose = match (hero_num(before, hero, "bet"), hero_num(after, hero, "bet")) {
+        (Some(b0), Some(b1)) => (b1 * 100.0).round() > (b0 * 100.0).round(),
+        _ => false,
+    };
+    let stack_fell = match (
+        hero_num(before, hero, "stack"),
+        hero_num(after, hero, "stack"),
+    ) {
+        (Some(s0), Some(s1)) => (s1 * 100.0).round() < (s0 * 100.0).round(),
+        _ => false,
+    };
+    // A CHECK must be FREE (security review): if the hero's chips moved — bet rose or stack fell —
+    // the click committed money (an accidental Call on the shared Check/Call region), so fail even if
+    // the turn then passed. Checked BEFORE the turn-passed shortcut below, which an accidental call
+    // would also trip.
+    if matches!(mv, Move::Check) && (bet_rose || stack_fell) {
+        return NotAdvanced(
+            "vlm check NOT confirmed: the hero's chips moved — the click committed money, not a free check"
+                .into(),
+        );
+    }
+    if finished_flag(after) == Some(true) || to_act_flag(after) == Some(false) {
+        return Advanced;
+    }
+    match mv {
+        // A RAISE must move the hero's own chips (security review, insufficient-action-verification):
+        // `board_grew` alone is NOT proof a raise committed — the top guard already accepts the
+        // turn passing / hand finishing, so the remaining positive signal for a raise is the hero's
+        // committed bet actually rising. Accepting a street change alone could pass a mis-sized or
+        // no-op click as a confirmed raise.
+        Move::RaiseTo(_) => {
+            if bet_rose {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "vlm raise not confirmed: still hero's turn and the hero's committed bet did not rise"
+                        .into(),
+                )
+            }
+        }
+        Move::Call => {
+            if bet_rose || board_grew {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "vlm call not confirmed: still hero's turn, no chips committed or street change"
+                        .into(),
+                )
+            }
+        }
+        Move::Check => {
+            if board_grew {
+                Advanced
+            } else {
+                NotAdvanced("vlm check not confirmed: still hero's turn".into())
+            }
+        }
+        Move::Fold => {
+            let hole_gone = arr_len(before, "hole") > 0
+                && arr_len(after, "hole") == 0
+                && after.get("hole_abstained").is_none();
+            if hole_gone {
+                Advanced
+            } else {
+                NotAdvanced("vlm fold not confirmed: still in the hand".into())
             }
         }
     }
@@ -2760,6 +4499,44 @@ mod shape_tests {
             with.is_ok(),
             "the opt-in must let the incomplete pot reader build: {:?}",
             with.err()
+        );
+    }
+
+    #[test]
+    #[cfg(not(feature = "neural-reader"))]
+    fn from_transport_refuses_neural_engine_without_the_feature() {
+        // A build without `neural-reader` that is handed `cards.engine: neural` must REFUSE to
+        // load, not silently fall back to the bare template reader. The template reader has no
+        // corroboration or stability safety and is exactly the reader with known confident-wrong
+        // board reads; an operator who chose `neural` for its guards would otherwise get the
+        // unguarded reader on real money with only a stderr line to warn them. The default and
+        // release builds have no `neural-reader` feature, so this is the live-path case.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate dir has a parent (the repo root)");
+        let ranks = root.join("connectors/acr-desktop/templates/ranks");
+        let suits = root.join("connectors/acr-desktop/templates/suits");
+        if !ranks.is_dir() || !suits.is_dir() {
+            return; // templates not present in this build tree — don't false-fail
+        }
+        let m = json!({
+            "cards": {
+                "engine": "neural",
+                "model": "cards.onnx",
+                "ranks_dir": ranks.to_str().unwrap(),
+                "suits_dir": suits.to_str().unwrap(),
+                "hole_band": [594, 548, 134, 72],
+                "board_band": [432, 320, 412, 110],
+            },
+            "hole": ["hole1", "hole2"],
+            "board": ["board1", "board2", "board3", "board4", "board5"],
+        });
+        let got = StateReader::from_transport(m.as_object().unwrap(), "t");
+        let refused = matches!(&got, Err(e) if e.contains("neural-reader"));
+        assert!(
+            refused,
+            "a feature-off build must refuse cards.engine: neural, not fall back (err: {:?})",
+            got.err()
         );
     }
 
@@ -2866,6 +4643,7 @@ mod shape_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -2894,6 +4672,7 @@ mod shape_tests {
             board_slots: vec![],
             ui: None,
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
         };
         let frame = GrayImage::from_pixel(20, 20, image::Luma([200u8])); // card-bright
         let doc = reader.read_from(&frame);
@@ -2910,6 +4689,7 @@ mod shape_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -2932,6 +4712,7 @@ mod shape_tests {
             hole_slots: vec!["hole1".into(), "hole2".into()],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(1, 1));
@@ -3016,6 +4797,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3025,6 +4807,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: Some(ui),
         }
     }
@@ -3108,6 +4891,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3117,6 +4901,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = reader.read_from(&GrayImage::new(4, 4));
@@ -3156,6 +4941,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![slot.clone()],
             italic_number_reader: None,
@@ -3165,6 +4951,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = reader.read_from_rgb(&c);
@@ -3181,6 +4968,7 @@ mod ui_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![slot],
             italic_number_reader: None,
@@ -3190,6 +4978,7 @@ mod ui_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
         };
         let doc = no_reader.read_from_rgb(&c);
@@ -3486,6 +5275,27 @@ mod operate_tests {
     }
 
     #[test]
+    fn an_unknown_board_is_never_acted_on_or_tracked() {
+        assert!(can_act_now(&json!({"to_act": true, "board": null})).is_err());
+        assert!(can_act_now(&json!({"to_act": true, "board": []})).is_ok());
+        let mut tracker = HandTracker::default();
+        let preflop = shaped_preflop(100.0, 0.0, 95.0, 5.0, 90.0, 10.0, 15.0);
+        let mut first = preflop.clone();
+        emit_tracker(&mut first, &mut tracker);
+        assert_eq!(first["hand"], json!("1"));
+        let mut gapped = preflop.clone();
+        gapped["board"] = Value::Null;
+        emit_tracker(&mut gapped, &mut tracker);
+        assert_eq!(gapped["hand"], Value::Null);
+        assert_eq!(gapped["actions"], json!([]));
+        assert!(!act_outcome_ok(tracker.last_outcome()));
+        // the hand is still there once the board reads again
+        let mut again = preflop.clone();
+        emit_tracker(&mut again, &mut tracker);
+        assert_eq!(again["hand"], json!("1"));
+    }
+
+    #[test]
     fn can_act_now_refuses_only_a_visible_not_our_turn() {
         assert!(can_act_now(&json!({"to_act": false})).is_err());
         assert!(can_act_now(&json!({"to_act": true})).is_ok());
@@ -3501,14 +5311,15 @@ mod operate_tests {
                 "targets": {"fold": [718, 699, 187, 45], "bet_field": [1176, 666, 90, 28]}
             }
         });
-        let (ctl, hero, tol) = parse_control(tr.as_object().unwrap(), "t").unwrap();
+        let (ctl, hero, tol, source) = parse_control(tr.as_object().unwrap(), "t").unwrap();
         let ctl = ctl.unwrap();
         assert_eq!(center(ctl.fold.as_ref().unwrap()), (811, 721));
         assert!(ctl.check.is_none());
         assert_eq!(hero, "1"); // default = first seat
         assert_eq!(tol, 1.0);
-        // no control section ⇒ read-only (None), hero defaults to the first seat.
-        let (none, hero2, _) =
+        assert!(matches!(source, ControlSource::Geometry)); // default source
+                                                            // no control section ⇒ read-only (None), hero defaults to the first seat.
+        let (none, hero2, _, _) =
             parse_control(json!({"seats": [{"id": "3"}]}).as_object().unwrap(), "t").unwrap();
         assert!(none.is_none());
         assert_eq!(hero2, "3");
@@ -3588,6 +5399,7 @@ mod operate_tests {
             card_recognizer: None,
             card_slots: vec![],
             cards_engine: CardsEngine::Template,
+            numbers_engine: NumbersEngine::Template,
             number_reader: None,
             number_slots: vec![],
             italic_number_reader: None,
@@ -3602,7 +5414,154 @@ mod operate_tests {
             hole_slots: vec![],
             board_slots: vec![],
             hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
             ui: None,
+        }
+    }
+
+    // --- reader.source: vlm (Task 3) ------------------------------------------------------
+
+    #[cfg(not(feature = "vlm-reader"))]
+    #[test]
+    fn vlm_source_without_feature_refuses_to_load() {
+        // A `reader.source: vlm` spec on a build without the feature must refuse to load and name
+        // the feature — never silently fall back to the template reader for a money read.
+        let spec = ConnectorSpec {
+            name: "t".into(),
+            raw: json!({"transport": {"reader": {"source": "vlm", "calibration": "x"}}}),
+            ..Default::default()
+        };
+        let err = DesktopTransport::build(&spec, RunMode::Observe)
+            .err()
+            .expect("source: vlm without the feature must refuse to load");
+        assert!(
+            err.contains("vlm-reader"),
+            "refusal must name the feature, got: {err}"
+        );
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    const KNOWN_POT: f64 = 1.5;
+
+    #[cfg(feature = "vlm-reader")]
+    fn known_doc() -> Value {
+        json!({
+            "players": [{"id": "1", "stack": 10.0, "bet": 0.5, "in_hand": true}],
+            "board": ["3h", "Kc", "Qc"],
+            "hole": ["Ah", "Ad"],
+            "numbers": {"pot": {"value": KNOWN_POT}},
+            "button": "1"
+        })
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[derive(Clone, Debug)]
+    enum StubResp {
+        Ok(String),
+        Status(u16),
+        Timeout,
+        ConnRefused,
+    }
+
+    /// A one-shot loopback HTTP stub standing in for the sidecar; returns the base URL the client
+    /// POSTs `/read` to. `ConnRefused` binds a port then frees it so the connect is refused.
+    #[cfg(feature = "vlm-reader")]
+    fn stub_sidecar(resp: StubResp) -> String {
+        use std::io::{Read, Write};
+        if let StubResp::ConnRefused = resp {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            drop(l);
+            return format!("http://{addr}");
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf); // drain the request (small body)
+                match resp {
+                    StubResp::Ok(doc) => {
+                        let body = format!("{{\"doc\":{doc}}}");
+                        let out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    StubResp::Status(code) => {
+                        let out = format!(
+                            "HTTP/1.1 {code} ERR\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    // never answer within the client's timeout
+                    StubResp::Timeout => std::thread::sleep(std::time::Duration::from_secs(3)),
+                    StubResp::ConnRefused => unreachable!(),
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    fn vlm_transport(endpoint: String, timeout: std::time::Duration) -> DesktopTransport {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec });
+        DesktopTransport::for_test_vlm(backend, headless_reader(), endpoint, "x".into(), timeout)
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_read_feeds_frame_state() {
+        // the sidecar's canned M1 doc flows through the state op into FrameState::parse unchanged.
+        let addr = stub_sidecar(StubResp::Ok(known_doc().to_string()));
+        let mut t = vlm_transport(addr, std::time::Duration::from_secs(2));
+        let doc = t.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        let st = FrameState::parse(&doc);
+        assert_eq!(st.pot, Some(KNOWN_POT));
+        assert_eq!(st.board.len(), 3);
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_sidecar_down_abstains() {
+        // a down / erroring / slow sidecar fails the state op closed — never a template-derived doc.
+        for resp in [
+            StubResp::ConnRefused,
+            StubResp::Status(503),
+            StubResp::Timeout,
+        ] {
+            let addr = stub_sidecar(resp.clone());
+            let mut t = vlm_transport(addr, std::time::Duration::from_millis(400));
+            let r = t.call(&json!({"op": "state"}), &Vars::new());
+            assert!(r.is_err(), "sidecar {resp:?} must fail closed, got {r:?}");
+        }
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_endpoint_must_be_loopback() {
+        // the frame (hole cards + stacks) and the token go to this endpoint — a non-loopback,
+        // non-http, or userinfo-bearing URL must refuse to load, never exfiltrate.
+        for bad in [
+            "http://evil.example.com:8807",
+            "http://10.0.0.5:8807",
+            "https://127.0.0.1:8807",
+            "http://user:pass@127.0.0.1:8807",
+        ] {
+            let spec = ConnectorSpec {
+                name: "t".into(),
+                raw: json!({"transport": {"reader":
+                    {"source": "vlm", "calibration": "x", "endpoint": bad}}}),
+                ..Default::default()
+            };
+            let err = DesktopTransport::build(&spec, RunMode::Observe)
+                .err()
+                .unwrap_or_else(|| panic!("endpoint {bad} must be refused"));
+            assert!(err.contains("loopback"), "{bad}: {err}");
         }
     }
 
@@ -3976,15 +5935,53 @@ impl DesktopTransport {
             templates: HashMap::new(),
             actions: HashMap::new(),
             reader,
+            reader_source: ReaderSource::Template,
+            card_history: CardHistory::default(),
             button_puck: None,
             seat_anchors: vec![],
             button_max_dist: 120,
             mode: RunMode::Live,
             lobby_rows: vec![],
             control,
+            control_source: ControlSource::Geometry,
             hero,
             verify_tol,
             tracker,
+        }
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    fn for_test_vlm(
+        backend: Box<dyn GuiBackend>,
+        reader: StateReader,
+        endpoint: String,
+        calibration: String,
+        timeout: std::time::Duration,
+    ) -> DesktopTransport {
+        DesktopTransport {
+            backend,
+            templates: HashMap::new(),
+            actions: HashMap::new(),
+            reader,
+            reader_source: ReaderSource::Vlm {
+                endpoint,
+                calibration,
+                timeout,
+                token: None,
+                money_tol: 0.0,
+                table_chips: None,
+            },
+            card_history: CardHistory::default(),
+            button_puck: None,
+            seat_anchors: vec![],
+            button_max_dist: 120,
+            mode: RunMode::Live,
+            lobby_rows: vec![],
+            control: None,
+            control_source: ControlSource::Geometry,
+            hero: "1".into(),
+            verify_tol: 0.5,
+            tracker: None,
         }
     }
 }
@@ -4131,6 +6128,18 @@ mod neural_engine_tests {
     }
 
     fn neural(dets: Vec<Detection>) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
+        neural_with(dets, Corroboration::RankGate)
+    }
+
+    /// The reader that fills what the detector leaves from the templates.
+    fn uncorroborated(dets: Vec<Detection>) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
+        neural_with(dets, Corroboration::Off)
+    }
+
+    fn neural_with(
+        dets: Vec<Detection>,
+        corroboration: Corroboration,
+    ) -> (StateReader, Arc<Mutex<Vec<f32>>>) {
         let floors = Arc::new(Mutex::new(Vec::new()));
         let bands = BandCfg {
             hole_band: [0, 200, 200, 100],
@@ -4142,12 +6151,21 @@ mod neural_engine_tests {
             dets,
             floors: floors.clone(),
         });
-        (reader(CardsEngine::Neural { bands, model }), floors)
+        let engine = CardsEngine::Neural {
+            bands,
+            model,
+            corroboration,
+        };
+        (reader(engine), floors)
     }
 
     /// A white frame with a card (rank and suit ink) drawn in each named slot.
     fn frame(cards: &[(&str, [u8; 3])]) -> RgbImage {
         let mut f = RgbImage::from_pixel(200, 300, image::Rgb([255, 255, 255]));
+        // felt between the board slots and hero's: white there would be a second row of cards
+        for (x, y) in (0..200).flat_map(|x| (100..200).map(move |y| (x, y))) {
+            f.put_pixel(x, y, image::Rgb([30, 90, 50]));
+        }
         for &(name, ink) in cards {
             let &(_, x, y) = SLOTS.iter().find(|s| s.0 == name).unwrap();
             for (dx, dy, w, h) in [(6, 4, 10, 18), (8, 28, 18, 18)] {
@@ -4176,12 +6194,445 @@ mod neural_engine_tests {
         v.as_object().unwrap().keys().cloned().collect()
     }
 
+    /// `slot` in the doc: nothing emitted, and marked as not an empty place.
+    fn assert_unread(doc: &Value, slot: &str) {
+        for key in ["rank", "suit", "code"] {
+            assert_eq!(doc["cards"][slot][key], Value::Null, "{slot} {key}");
+        }
+        assert_eq!(doc["cards"][slot]["abstained"], json!(true), "{slot}");
+    }
+
+    #[test]
+    fn rank_gate_emits_the_neural_suit_when_the_template_rank_agrees() {
+        // the template reads Ah off the red card and Ac off the black one
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AD", 0.8), det("hole2", "AS", 0.9)];
+        let doc = neural(dets).0.read_from_rgb(&f);
+        assert_eq!(doc["hole"], json!(["Ad", "As"]));
+        assert_eq!(
+            doc["cards"]["hole1"]["suit_confidence"],
+            json!(0.8f32 as f64)
+        );
+        assert_eq!(doc["cards"]["hole1"].get("abstained"), None);
+    }
+
+    #[test]
+    fn rank_gate_abstains_when_the_template_rank_disagrees() {
+        // the detector's confident 8h where the template reads a queen
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let (mut r, _) = neural(vec![det("hole1", "8H", 0.99), det("board1", "8C", 0.99)]);
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("Q".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            CardConfig {
+                rank_threshold: 0.0,
+                rank_margin: 0.0,
+                rank_floor: 0.0,
+                rank_clear_margin: 0.0,
+                suit_threshold: 0.0,
+                suit_margin: 0.0,
+                profile: crate::connectors::card_vision::SuitProfile::Simulator,
+            },
+        ));
+        let doc = r.read_from_rgb(&frame(&[("hole1", RED), ("board1", BLACK)]));
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+        assert_eq!(doc["hole"], json!([]));
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[test]
+    fn rank_gate_abstains_when_the_template_reads_no_rank() {
+        // blank slots: the template has nothing to confirm with
+        let doc = neural(vec![det("hole1", "AH", 0.99), det("board1", "AC", 0.99)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[test]
+    fn rank_gate_abstains_on_a_neural_card_with_no_usable_template_slot() {
+        let f = frame(&[("hole1", RED)]);
+        // no template rect for the slot, then a rect off the frame
+        let (mut r, _) = neural(vec![det("hole1", "AH", 0.99)]);
+        r.card_slots.retain(|(name, _)| name != "hole1");
+        assert_unread(&r.read_from_rgb(&f), "hole1");
+        let (mut r, _) = neural(vec![det("hole1", "AH", 0.99)]);
+        for (_, slot) in &mut r.card_slots {
+            slot.x += 500;
+        }
+        let doc = r.read_from_rgb(&f);
+        assert_eq!(doc["cards"]["hole1"]["code"], Value::Null);
+        assert_eq!(doc["cards"]["hole1"]["abstained"], json!(true));
+    }
+
+    #[test]
+    fn rank_gate_never_fills_a_slot_from_the_template_alone() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        // nothing detected, then a sighting too weak to emit
+        for dets in [vec![], vec![det("hole1", "AH", 0.3)]] {
+            let doc = neural(dets).0.read_from_rgb(&f);
+            assert_unread(&doc, "hole1");
+            assert_unread(&doc, "board1");
+            assert_eq!(doc["hole"], json!([]));
+            assert_eq!(doc["board"], Value::Null);
+        }
+        // the same where the detector cannot run: a grayscale frame, or bands that do not fit
+        let gray = DynamicImage::ImageRgb8(f.clone()).to_luma8();
+        let (mut r, _) = neural(vec![det("hole1", "AH", 0.99)]);
+        assert_unread(&r.read_from(&gray), "hole1");
+        if let CardsEngine::Neural { bands, .. } = &mut r.cards_engine {
+            bands.board_band = [0, 0, 500, 100];
+        }
+        assert_unread(&r.read_from_rgb(&f), "hole1");
+    }
+
+    #[test]
+    fn rank_gate_leaves_an_empty_slot_empty() {
+        let doc = neural(vec![]).0.read_from_rgb(&frame(&[]));
+        for slot in ["hole1", "board1"] {
+            assert_eq!(doc["cards"][slot]["code"], Value::Null);
+            assert_eq!(doc["cards"][slot].get("abstained"), None, "{slot}");
+        }
+        assert_eq!(doc["board"], json!([]));
+    }
+
+    /// A second row of board cards, under the first: a run-it-twice hand.
+    fn second_runout() -> Vec<Detection> {
+        let mut low = det("board2", "AS", 0.9);
+        low.bbox[1] += 45.0;
+        low.bbox[3] += 45.0;
+        vec![det("board1", "AH", 0.9), low]
+    }
+
+    #[test]
+    fn a_second_runout_leaves_the_board_unknown_whatever_the_templates_read() {
+        let f = frame(&[("hole1", RED), ("board1", RED), ("board2", BLACK)]);
+        for mode in [
+            Corroboration::RankGate,
+            Corroboration::FullAgree,
+            Corroboration::Off,
+        ] {
+            let mut dets = second_runout();
+            dets.push(det("hole1", "AD", 0.9));
+            let doc = neural_with(dets, mode).0.read_from_rgb(&f);
+            assert_unread(&doc, "board1");
+            assert_unread(&doc, "board2");
+            assert_eq!(doc["board"], Value::Null, "{mode:?}");
+        }
+        // the hole cards are read as before
+        let mut dets = second_runout();
+        dets.push(det("hole1", "AD", 0.9));
+        assert_eq!(neural(dets).0.read_from_rgb(&f)["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn a_second_runout_restarts_the_stability_count() {
+        let f = frame(&[("board1", RED)]);
+        let (mut one, _) = neural(vec![det("board1", "AH", 0.9)]);
+        let (mut two, _) = neural(second_runout());
+        one.stability = 2;
+        two.stability = 2;
+        // one clean read since the second row: not yet two running
+        let mut history = CardHistory::default();
+        one.read_next_from_rgb(&f, &mut history);
+        two.read_next_from_rgb(&f, &mut history);
+        let doc = one.read_next_from_rgb(&f, &mut history);
+        assert_unread(&doc, "board1");
+    }
+
+    #[test]
+    fn full_agree_needs_the_template_suit_too() {
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AS", 0.8), det("hole2", "AC", 0.9)];
+        let doc = neural_with(dets, Corroboration::FullAgree)
+            .0
+            .read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_eq!(doc["hole"], json!(["Ac"]));
+    }
+
+    #[test]
+    fn corroboration_defaults_to_the_rank_gate_and_refuses_typos() {
+        let parse = |v: Value| parse_corroboration(v.as_object().unwrap(), "t");
+        assert_eq!(parse(json!({})), Ok(Corroboration::RankGate));
+        for (text, mode) in [
+            ("rank_gate", Corroboration::RankGate),
+            ("full_agree", Corroboration::FullAgree),
+            ("off", Corroboration::Off),
+        ] {
+            assert_eq!(parse(json!({ "corroboration": text })), Ok(mode));
+        }
+        for bad in [json!("rankgate"), json!(""), json!(false), Value::Null] {
+            assert!(parse(json!({ "corroboration": bad })).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rank_gate_abstains_on_a_suit_of_the_wrong_colour() {
+        // a black suit on the red card and a red one on the black card
+        let f = frame(&[("hole1", RED), ("hole2", BLACK)]);
+        let dets = vec![det("hole1", "AS", 0.99), det("hole2", "AH", 0.99)];
+        let doc = neural(dets).0.read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "hole2");
+        assert_eq!(doc["hole"], json!([]));
+    }
+
+    /// The template often reads no suit at all, so the colour has to come from the pip itself.
+    #[test]
+    fn rank_gate_takes_the_pip_colour_when_the_template_reads_no_suit() {
+        let f = frame(&[("hole1", RED), ("board1", BLACK)]);
+        let dets = vec![det("hole1", "AC", 0.99), det("board1", "AD", 0.99)];
+        let (mut r, _) = neural(dets);
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("A".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            CardConfig {
+                rank_threshold: 0.0,
+                rank_margin: 0.0,
+                rank_floor: 0.0,
+                rank_clear_margin: 0.0,
+                // no suit ever scores this well
+                suit_threshold: 2.0,
+                ..CardConfig::default()
+            },
+        ));
+        let doc = r.read_from_rgb(&f);
+        assert_unread(&doc, "hole1");
+        assert_unread(&doc, "board1");
+    }
+
+    /// Hole cards the reader would not vouch for have not left the table. The board says nothing
+    /// about them.
+    #[test]
+    fn only_an_abstained_hole_slot_blocks_the_empty_hole_fold_signal() {
+        let before = json!({"hole": ["As", "Ad"]});
+        let fold = |after: Value| verify_advanced(&before, &after, &Move::Fold, "1", 0.5);
+        // a card too weak to emit, in a hole slot and then on the board
+        let unsure_hole = neural(vec![det("hole1", "AS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(unsure_hole["hole"], json!([]));
+        assert!(matches!(fold(unsure_hole), VerifyOutcome::NotAdvanced(_)));
+        let unsure_board = neural(vec![det("board1", "QS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(unsure_board["cards"]["board1"]["abstained"], json!(true));
+        assert!(matches!(fold(unsure_board), VerifyOutcome::Advanced));
+    }
+
+    fn set_dets(r: &mut StateReader, dets: Vec<Detection>) {
+        if let CardsEngine::Neural { model, .. } = &mut r.cards_engine {
+            *model = Box::new(Stub {
+                dets,
+                floors: Default::default(),
+            });
+        }
+    }
+
+    /// A rank-gate reader that wants a card on `n` frames running, and a frame with one red card.
+    fn stable(n: u32, label: &str) -> (StateReader, RgbImage) {
+        let mut r = neural(vec![det("hole1", label, 0.9)]).0;
+        r.stability = n;
+        (r, frame(&[("hole1", RED)]))
+    }
+
+    #[test]
+    fn a_card_is_emitted_once_it_has_read_the_same_on_n_frames() {
+        for n in [2, 3] {
+            let (r, f) = stable(n, "AD");
+            let mut seen = CardHistory::default();
+            for _ in 1..n {
+                let doc = r.read_next_from_rgb(&f, &mut seen);
+                assert_unread(&doc, "hole1");
+                assert_eq!(doc["hole"], json!([]));
+                assert_eq!(doc["hole_abstained"], json!(true));
+            }
+            // and it stays emitted while it keeps reading the same
+            for _ in 0..3 {
+                let doc = r.read_next_from_rgb(&f, &mut seen);
+                assert_eq!(doc["hole"], json!(["Ad"]));
+                assert!(doc.get("hole_abstained").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_changing_card_abstains_until_it_settles() {
+        let (mut r, f) = stable(2, "AD");
+        let mut seen = CardHistory::default();
+        r.read_next_from_rgb(&f, &mut seen);
+        assert_eq!(r.read_next_from_rgb(&f, &mut seen)["hole"], json!(["Ad"]));
+        set_dets(&mut r, vec![det("hole1", "AH", 0.9)]);
+        assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        set_dets(&mut r, vec![det("hole1", "AD", 0.9)]);
+        assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        assert_eq!(r.read_next_from_rgb(&f, &mut seen)["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn an_abstained_or_empty_frame_restarts_the_count() {
+        let (mut r, f) = stable(2, "AD");
+        for (dets, gap) in [
+            // the detector reads nothing, though the slot is inked
+            (vec![], frame(&[("hole1", RED)])),
+            // and an empty place
+            (vec![], frame(&[])),
+        ] {
+            let mut seen = CardHistory::default();
+            set_dets(&mut r, vec![det("hole1", "AD", 0.9)]);
+            r.read_next_from_rgb(&f, &mut seen);
+            set_dets(&mut r, dets);
+            r.read_next_from_rgb(&gap, &mut seen);
+            set_dets(&mut r, vec![det("hole1", "AD", 0.9)]);
+            assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        }
+    }
+
+    #[test]
+    fn stability_never_overrides_the_rank_gate_or_a_guard() {
+        // a wrong-colour suit, however often it repeats
+        let (r, f) = stable(2, "AS");
+        let mut seen = CardHistory::default();
+        for _ in 0..4 {
+            assert_unread(&r.read_next_from_rgb(&f, &mut seen), "hole1");
+        }
+        // and the template finds no rank on a blank slot
+        let (r, _) = stable(2, "AD");
+        let mut seen = CardHistory::default();
+        for _ in 0..4 {
+            assert_unread(&r.read_next_from_rgb(&frame(&[]), &mut seen), "hole1");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_board_card_leaves_the_street_unknown_not_preflop() {
+        let mut r = neural(vec![det("board1", "AS", 0.9)]).0;
+        r.stability = 2;
+        let f = frame(&[("board1", BLACK)]);
+        let doc = r.read_next_from_rgb(&f, &mut CardHistory::default());
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[test]
+    fn a_stability_of_one_reads_each_frame_alone() {
+        let (r, f) = stable(1, "AD");
+        let doc = r.read_next_from_rgb(&f, &mut CardHistory::default());
+        assert_eq!(doc, r.read_from_rgb(&f));
+        assert_eq!(doc["hole"], json!(["Ad"]));
+    }
+
+    #[test]
+    fn a_stability_of_one_leaves_partial_reads_as_they_were() {
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let cfg = CardConfig {
+            rank_threshold: 0.0,
+            rank_margin: 0.0,
+            rank_floor: 0.0,
+            rank_clear_margin: 0.0,
+            suit_threshold: 0.0,
+            suit_margin: 0.0,
+            profile: crate::connectors::card_vision::SuitProfile::Simulator,
+        };
+        let rank = vec![("A".into(), glyph.clone())];
+        let suit = vec![("hearts".into(), glyph)];
+        // with no templates for one half of the card, only the other half reads
+        for (ranks, suits, read, unread) in [
+            (rank, Vec::new(), "rank", "suit"),
+            (Vec::new(), suit, "suit", "rank"),
+        ] {
+            let mut r = reader(CardsEngine::Template);
+            r.card_recognizer = Some(CardRecognizer::from_templates(ranks, suits, cfg));
+            r.stability = 1;
+            let f = frame(&[("hole1", RED)]);
+            let ungated = r.read_from_rgb(&f);
+            assert!(!ungated["cards"]["hole1"][read].is_null(), "{read}");
+            assert!(ungated["cards"]["hole1"][unread].is_null(), "{unread}");
+            let mut seen = CardHistory::default();
+            for _ in 0..2 {
+                assert_eq!(r.read_next_from_rgb(&f, &mut seen), ungated, "{read} only");
+            }
+        }
+    }
+
+    #[test]
+    fn stability_defaults_by_engine_and_refuses_typos() {
+        let parse = |v: Value, neural| parse_stability(v.as_object().unwrap(), neural, "t");
+        assert_eq!(parse(json!({}), true), Ok(2));
+        assert_eq!(parse(json!({}), false), Ok(1));
+        for neural in [true, false] {
+            assert_eq!(parse(json!({"stability": "off"}), neural), Ok(1));
+            assert_eq!(parse(json!({"stability": 1}), neural), Ok(1));
+            assert_eq!(parse(json!({"stability": 3}), neural), Ok(3));
+        }
+        for bad in [
+            json!(0),
+            json!(-1),
+            json!(2.5),
+            json!("2"),
+            json!("of"),
+            json!(false),
+            json!(11),
+            Value::Null,
+        ] {
+            assert!(parse(json!({"stability": bad}), true).is_err(), "{bad}");
+        }
+    }
+
+    /// A screen that always shows the same frame.
+    struct Still(RgbImage);
+
+    impl GuiBackend for Still {
+        fn capture_rgb(&mut self) -> Result<RgbImage, String> {
+            Ok(self.0.clone())
+        }
+        fn save_debug_capture(&mut self) -> Result<String, String> {
+            unimplemented!()
+        }
+        fn click_at(&mut self, _: u32, _: u32, _: MouseButton) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn type_text(&mut self, _: &str) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn scroll(&mut self, _: ScrollDir, _: u32) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn prepare_template(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: Option<(u32, u32, u32, u32)>,
+            _: MatchMode,
+        ) -> Result<(), String> {
+            unimplemented!()
+        }
+        fn find_template(&mut self, _: f32, _: &str) -> Result<Option<(u32, u32, f32)>, String> {
+            unimplemented!()
+        }
+    }
+
+    #[test]
+    fn the_state_op_carries_the_card_history_from_poll_to_poll() {
+        let (r, f) = stable(2, "AD");
+        let mut t = DesktopTransport::for_test(Box::new(Still(f)), r, None, "1".into(), 0.5);
+        let mut read = || t.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        assert_eq!(read()["hole"], json!([]));
+        assert_eq!(read()["hole"], json!(["Ad"]));
+    }
+
     #[test]
     fn neural_engine_emits_same_cards_shape() {
         let f = frame(&[("hole1", RED), ("board1", BLACK)]);
         let template = reader(CardsEngine::Template).read_from_rgb(&f);
         assert_eq!(template["hole"], json!(["Ah"]));
-        assert_eq!(template["board"], json!(["Ac"]));
+        // the card reads, but one card is no street
+        assert_eq!(template["cards"]["board1"]["code"], json!("Ac"));
+        assert_eq!(template["board"], Value::Null);
         let (r, floors) = neural(vec![det("hole1", "AH", 0.8), det("board1", "AC", 0.9)]);
         let doc = r.read_from_rgb(&f);
         assert_eq!(keys(&doc), keys(&template));
@@ -4211,7 +6662,7 @@ mod neural_engine_tests {
             vec![det("hole1", "KD", 0.8)],
             vec![det("hole1", "KD", 0.8), det("hole2", "QS", 0.3)],
         ] {
-            let doc = neural(dets).0.read_from_rgb(&f);
+            let doc = uncorroborated(dets).0.read_from_rgb(&f);
             // the neural read stands over what the template would say
             assert_eq!(doc["hole"], json!(["Kd", "Ac"]));
         }
@@ -4220,7 +6671,7 @@ mod neural_engine_tests {
     #[test]
     fn an_empty_neural_result_is_the_template_read_not_an_absence() {
         let f = frame(&[("hole1", RED), ("board1", BLACK)]);
-        let doc = neural(vec![]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![]).0.read_from_rgb(&f);
         assert_eq!(doc, reader(CardsEngine::Template).read_from_rgb(&f));
         assert_eq!(doc["hole"], json!(["Ah"]));
     }
@@ -4229,7 +6680,9 @@ mod neural_engine_tests {
     fn a_template_fallback_never_duplicates_a_neural_card() {
         // the template scores higher than the neural read, and still does not displace it
         let f = frame(&[("hole2", RED)]);
-        let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![det("hole1", "AH", 0.6)])
+            .0
+            .read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
         assert_eq!(doc["cards"]["hole1"]["code"], json!("Ah"));
         assert_eq!(doc["cards"]["hole2"]["code"], Value::Null);
@@ -4237,22 +6690,136 @@ mod neural_engine_tests {
         assert_eq!(doc["cards"]["hole2"]["suit"], Value::Null);
         // the same across the hole cards and the board
         let f = frame(&[("board1", RED)]);
-        let doc = neural(vec![det("hole1", "AH", 0.6)]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![det("hole1", "AH", 0.6)])
+            .0
+            .read_from_rgb(&f);
         assert_eq!(doc["hole"], json!(["Ah"]));
-        assert_eq!(doc["board"], json!([]));
+        assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    /// Any read after a gap: compacting it would report an earlier street than the one on the
+    /// table, so the board is unknown.
+    #[test]
+    fn a_board_with_a_gap_is_unknown_not_a_shorter_street() {
+        let slots: Vec<String> = (1..=5).map(|i| format!("board{i}")).collect();
+        let board = |codes: [Option<&str>; 5]| {
+            let mut cards = json!({});
+            for (slot, code) in slots.iter().zip(codes) {
+                if let Some(code) = code {
+                    cards[slot] = json!({"rank": "A", "suit": "s", "code": code});
+                }
+            }
+            shape_board(&cards, &slots)
+        };
+        let (a, b, c, d) = (Some("2c"), Some("7d"), Some("9h"), Some("Ks"));
+        for gap in [
+            [a, None, c, d, None],
+            [None, b, c, d, None],
+            [a, b, c, None, d],
+            [None, None, None, None, d],
+        ] {
+            assert_eq!(board(gap), Value::Null, "{gap:?}");
+        }
+        assert_eq!(board([None; 5]), json!([]));
+        // no street has one or two board cards
+        assert_eq!(board([a, None, None, None, None]), Value::Null);
+        assert_eq!(board([a, b, None, None, None]), Value::Null);
+        assert_eq!(board([a, b, c, d, a]).as_array().map(Vec::len), Some(5));
+        assert_eq!(board([a, b, c, None, None]), json!(["2c", "7d", "9h"]));
+        assert_eq!(board([a, b, c, d, None]), json!(["2c", "7d", "9h", "Ks"]));
+    }
+
+    /// A slot after the flop that shows any sign of a card is a card that did not read, not an
+    /// empty place on the felt.
+    #[test]
+    fn a_later_slot_with_a_partial_read_or_an_abstention_is_unknown() {
+        let slots: Vec<String> = (1..=5).map(|i| format!("board{i}")).collect();
+        let flop = json!({"rank": "A", "suit": "s", "code": "As"});
+        let board = |later: &str, slot: Value| {
+            let mut cards = json!({"board1": flop, "board2": flop, "board3": flop});
+            cards[later] = slot;
+            shape_board(&cards, &slots)
+        };
+        let empty = json!({"rank": null, "suit": null, "code": null});
+        assert_eq!(board("board4", empty).as_array().map(Vec::len), Some(3));
+        for later in ["board4", "board5"] {
+            for sign in [
+                json!({"rank": "K", "suit": null, "code": null}),
+                json!({"rank": null, "suit": "hearts", "code": null}),
+                json!({"error": "slot out of frame bounds"}),
+                json!({"rank": null, "suit": null, "code": null, "abstained": true}),
+            ] {
+                assert_eq!(board(later, sign.clone()), Value::Null, "{later} {sign}");
+            }
+        }
+        // the same in the flop itself
+        assert_eq!(board("board2", json!({"abstained": true})), Value::Null);
+    }
+
+    #[cfg(any(feature = "neural-reader", test))]
+    #[test]
+    fn a_neural_abstention_is_recorded_in_the_slot() {
+        // too weak to emit, and nothing for the template to read
+        let doc = neural(vec![det("board1", "QS", 0.3)])
+            .0
+            .read_from_rgb(&frame(&[]));
+        assert_eq!(doc["cards"]["board1"]["abstained"], json!(true));
+        assert_eq!(doc["board"], Value::Null);
+        // a card centred on the edge between the hole columns
+        let mut edge = det("hole1", "QS", 0.9);
+        edge.bbox = [90.0, 210.0, 110.0, 250.0];
+        let doc = neural(vec![edge]).0.read_from_rgb(&frame(&[]));
+        for slot in ["hole1", "hole2"] {
+            assert_eq!(doc["cards"][slot]["abstained"], json!(true), "{slot}");
+        }
+    }
+
+    #[test]
+    fn a_gapped_board_read_off_a_frame_is_null() {
+        let f = frame(&[("board2", BLACK)]);
+        let doc = reader(CardsEngine::Template).read_from_rgb(&f);
+        assert_eq!(doc["board"], Value::Null);
+    }
+
+    #[cfg(feature = "neural-reader")]
+    #[test]
+    fn an_insane_band_fails_when_the_engine_is_loaded() {
+        let slots = ["a".to_string(), "b".to_string()];
+        let cards = json!({"model": "no/such.onnx"});
+        let why = neural_engine(
+            cards.as_object().unwrap(),
+            ([0, 200, 10, 100], [0, 0, 200, 100]),
+            Corroboration::RankGate,
+            &slots,
+            &slots,
+            "t",
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(why.contains("hole_band"), "{why}");
+    }
+
+    /// A frame the bands do not fit in is not the screen they were measured on.
+    #[test]
+    fn a_frame_smaller_than_the_bands_is_not_read_by_the_neural_engine() {
+        let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
+        let doc = r.read_from_rgb(&RgbImage::new(150, 300));
+        assert_eq!(doc["cards"]["hole1"]["code"], Value::Null);
+        assert!(floors.lock().unwrap().is_empty());
     }
 
     #[test]
     fn two_equally_sure_fallbacks_of_one_card_both_abstain() {
         let f = frame(&[("hole1", RED), ("hole2", RED)]);
-        let doc = neural(vec![]).0.read_from_rgb(&f);
+        let doc = uncorroborated(vec![]).0.read_from_rgb(&f);
         assert_eq!(doc["hole"], json!([]));
     }
 
     #[test]
     fn the_grayscale_read_stays_on_the_template() {
         let f = DynamicImage::ImageRgb8(frame(&[("hole1", RED)])).to_luma8();
-        let (r, floors) = neural(vec![det("hole1", "KD", 0.9)]);
+        let (r, floors) = uncorroborated(vec![det("hole1", "KD", 0.9)]);
         assert_eq!(r.read_from(&f), reader(CardsEngine::Template).read_from(&f));
         assert!(floors.lock().unwrap().is_empty());
     }
@@ -4284,6 +6851,192 @@ mod neural_engine_tests {
         assert!(path(fetched).unwrap_err().contains("sha256"));
     }
 
+    const UNSAFE_PATHS: [&str; 10] = [
+        "",
+        r"\\attacker\share\x",
+        r"\\?\C:\x",
+        r"\\?\UNC\attacker\share\x",
+        r"\\.\pipe\x",
+        r"\??\UNC\attacker\share\x",
+        r"/\attacker\share\x",
+        "//attacker/share/x",
+        "smb://attacker/x",
+        "file:///etc/x",
+    ];
+
+    /// Every field of a desktop transport that names a file or folder, with a transport holding
+    /// `path` in just that field.
+    fn transports_naming(path: &str) -> Vec<(&'static str, Value)> {
+        vec![
+            ("cards.model", json!({"cards": {"model": path}})),
+            ("cards.ranks_dir", json!({"cards": {"ranks_dir": path}})),
+            ("cards.suits_dir", json!({"cards": {"suits_dir": path}})),
+            (
+                "cards.hero_suits_dir",
+                json!({"cards": {"hero_suits_dir": path}}),
+            ),
+            (
+                "numbers.digits_dir",
+                json!({"numbers": {"digits_dir": path}}),
+            ),
+            (
+                "numbers.italic_digits_dir",
+                json!({"numbers": {"italic_digits_dir": path}}),
+            ),
+            (
+                "numbers.upright_white_digits_dir",
+                json!({"numbers": {"upright_white_digits_dir": path}}),
+            ),
+            ("ui.dir", json!({"ui": {"dir": path}})),
+            (
+                "templates.fold.file",
+                json!({"templates": {"fold": {"file": path}}}),
+            ),
+        ]
+    }
+
+    /// A desktop connector with `transport`, as `load_connector` reads it.
+    fn load_transport(kind: &str, mut transport: Value) -> Result<ConnectorSpec, String> {
+        transport["type"] = json!(kind);
+        let spec = json!({
+            "name": "t", "codec": "structured",
+            "transport": transport,
+            "routes": {"state": {"op": "state"}, "act": {"op": "act"}},
+            "flow": {"start": "state", "act": "act"},
+            "fields": {},
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.json");
+        std::fs::write(&file, spec.to_string()).unwrap();
+        crate::connectors::connector::load_connector(file.to_str().unwrap())
+    }
+
+    /// Refused when the connector is checked or installed, and again where the path is used: a
+    /// spec can reach the reader or the transport without having been through `load_connector`.
+    #[test]
+    fn no_desktop_path_field_may_leave_this_machine() {
+        const REFUSED: &str = "must be a file or folder on this machine";
+        for bad in UNSAFE_PATHS {
+            for (field, transport) in transports_naming(bad) {
+                for kind in ["desktop", "vnc"] {
+                    let why = load_transport(kind, transport.clone())
+                        .err()
+                        .unwrap_or_default();
+                    assert!(
+                        why.contains(field) && why.contains(REFUSED),
+                        "{kind} {field} {bad}: {why}"
+                    );
+                }
+                let why = StateReader::from_transport(transport.as_object().unwrap(), "t")
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    why.contains(field) && why.contains(REFUSED),
+                    "reader {field} {bad}: {why}"
+                );
+                let spec = ConnectorSpec {
+                    name: "t".into(),
+                    raw: json!({"transport": transport}),
+                    ..Default::default()
+                };
+                let why = DesktopTransport::build(&spec, RunMode::Observe)
+                    .err()
+                    .unwrap_or_default();
+                assert!(
+                    why.contains(field) && why.contains(REFUSED),
+                    "transport {field} {bad}: {why}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_local_paths_stay_allowed() {
+        for good in [
+            "connectors/acr-desktop/templates/ranks",
+            "../shared/templates",
+            "/opt/kestrel/templates",
+            r"C:\kestrel\templates",
+        ] {
+            for (field, transport) in transports_naming(good) {
+                let r = load_transport("desktop", transport);
+                assert!(r.is_ok(), "{field} {good}: {:?}", r.err());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cards = json!({"model": "/opt/kestrel/cards.onnx"});
+        assert_eq!(
+            card_model_path(cards.as_object().unwrap(), dir.path(), "t"),
+            Ok("/opt/kestrel/cards.onnx".into())
+        );
+        for bad in UNSAFE_PATHS {
+            let cards = json!({"model": bad});
+            assert!(
+                card_model_path(cards.as_object().unwrap(), dir.path(), "t").is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn vlm_endpoint_refused_and_disclosed_at_load_time() {
+        // load_connector (kestreld check / install) refuses a non-loopback vlm endpoint, not just
+        // play, and discloses the loopback sidecar host in the connector's `hosts` list.
+        let bad = load_transport(
+            "desktop",
+            json!({"reader":
+                {"source": "vlm", "calibration": "x", "endpoint": "http://evil.example.com:8807"}}),
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            bad.contains("loopback"),
+            "non-loopback vlm endpoint must be refused at load: {bad}"
+        );
+
+        let ok = load_transport(
+            "desktop",
+            json!({"reader":
+                {"source": "vlm", "calibration": "x", "endpoint": "http://127.0.0.1:8807"}}),
+        )
+        .expect("a loopback vlm endpoint loads");
+        assert!(
+            ok.hosts.iter().any(|h| h.contains("127.0.0.1")),
+            "the sidecar host is disclosed in hosts: {:?}",
+            ok.hosts
+        );
+    }
+
+    #[test]
+    fn the_environment_supplies_the_cards_engine_and_model() {
+        let spec = json!({"hole_band": [1, 2, 300, 4], "board_band": [5, 6, 700, 8]});
+        let with = |spec: &Value, vars: &[(&str, &str)]| {
+            cards_with_env(spec.as_object().unwrap(), |key| {
+                vars.iter().find(|v| v.0 == key).map(|v| v.1.to_string())
+            })
+        };
+        let neural = with(&spec, &[("KESTREL_CARDS_ENGINE", "neural")]);
+        assert!(parse_neural_bands(&neural, "t").unwrap().is_some());
+        // it overrides the file, both ways
+        let mut yaml = spec.clone();
+        yaml["engine"] = json!("neural");
+        yaml["model"] = json!({"url": "https://models.example/m", "sha256": "0"});
+        let off = with(&yaml, &[("KESTREL_CARDS_ENGINE", "template")]);
+        assert_eq!(parse_neural_bands(&off, "t"), Ok(None));
+        let dir = tempfile::tempdir().unwrap();
+        let path = |model| {
+            let cards = with(&yaml, &[("KESTREL_CARDS_MODEL", model)]);
+            card_model_path(&cards, dir.path(), "t")
+        };
+        assert_eq!(path("mine.onnx"), Ok("mine.onnx".into()));
+        // the same rule as for a path in the file
+        assert!(path(r"\\attacker\share\model.onnx").is_err());
+        // unset or empty: the file stands
+        for vars in [&[][..], &[("KESTREL_CARDS_ENGINE", "")][..]] {
+            assert_eq!(Value::Object(with(&yaml, vars)), yaml);
+        }
+    }
+
     #[test]
     fn cards_engine_config_parses() {
         let parse = |v: Value| parse_neural_bands(v.as_object().unwrap(), "t");
@@ -4300,5 +7053,1038 @@ mod neural_engine_tests {
         ] {
             assert!(parse(bad.clone()).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod numbers_trust_tests {
+    use super::*;
+    use crate::connectors::digit_vision::harvest_number;
+    use crate::connectors::number_read::{required_charset, LineRead, NumberFormat, StubFinder};
+    use image::Rgb;
+
+    /// An RGB frame with `n` separated tall bright bars on dark felt (upright white-on-dark digits):
+    /// `digit_vision::segment` finds `n` tall, non-wide glyphs, none touching a side edge.
+    fn bars(n: u32) -> RgbImage {
+        let w = 20 * n + 20;
+        let mut f = RgbImage::from_pixel(w, 30, Rgb([30, 30, 30]));
+        for i in 0..n {
+            let x0 = 14 + 20 * i;
+            for x in x0..x0 + 5 {
+                for y in 5..25 {
+                    f.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        f
+    }
+
+    /// A positively-blank dark frame (no ink), the size of `bars(3)`.
+    fn blank() -> RgbImage {
+        RgbImage::from_pixel(80, 30, Rgb([30, 30, 30]))
+    }
+
+    /// A frame with one over-wide bright block: `segment` sees a tall-but-WIDE glyph, so
+    /// `segmented_glyph_kinds` returns `None` — an Unavailable structure witness.
+    fn wide_block() -> RgbImage {
+        let mut f = RgbImage::from_pixel(80, 30, Rgb([30, 30, 30]));
+        for x in 10..60 {
+            for y in 6..24 {
+                f.put_pixel(x, y, Rgb([240, 240, 240]));
+            }
+        }
+        f
+    }
+
+    /// A frame laid out to match `pattern`, left to right: each `.`/`,` is a short baseline dot,
+    /// every other char a tall bar. So `segmented_glyph_kinds` reproduces the pattern's tall/separator
+    /// sequence — lets a test corroborate separator POSITION, not just the tall count.
+    fn layout_crop(pattern: &str) -> RgbImage {
+        let n = pattern.chars().count() as u32;
+        let mut f = RgbImage::from_pixel(20 * n + 20, 30, Rgb([30, 30, 30]));
+        for (i, ch) in pattern.chars().enumerate() {
+            let x0 = 14 + 20 * i as u32;
+            let (w, ys) = if ch == '.' || ch == ',' {
+                (4, 20..24) // short dot, sitting on the baseline
+            } else {
+                (5, 5..25) // tall glyph
+            };
+            for x in x0..x0 + w {
+                for y in ys.clone() {
+                    f.put_pixel(x, y, Rgb([240, 240, 240]));
+                }
+            }
+        }
+        f
+    }
+
+    fn gray_of(f: &RgbImage) -> GrayImage {
+        DynamicImage::ImageRgb8(f.clone()).to_luma8()
+    }
+
+    /// A dark gray crop with bright ink on the LEFT edge column, so a digit may be cut off:
+    /// `crop_is_clipped` is true.
+    fn clipped_gray() -> GrayImage {
+        let mut g = GrayImage::from_pixel(40, 20, image::Luma([30]));
+        for y in 0..20 {
+            g.put_pixel(0, y, image::Luma([255]));
+        }
+        g
+    }
+
+    /// Read `frame`'s `numbers.n` with a reader sized to it.
+    fn read_on(engine: NumbersEngine, template: Option<DigitReader>, frame: &RgbImage) -> Value {
+        read_n(
+            &reader(engine, template, frame.width(), frame.height()),
+            frame,
+        )
+    }
+
+    /// A template `DigitReader` that reads every tall bar of `f` as a `1` (so `bars(n)` → "11..1").
+    fn ones_reader(f: &RgbImage) -> DigitReader {
+        let gray = gray_of(f);
+        let n = segmented_glyph_kinds(&gray, &DigitConfig::default())
+            .map_or(0, |k| k.iter().filter(|&&tall| tall).count());
+        let mut tmpl = Vec::new();
+        harvest_number(&gray, &"1".repeat(n), &mut tmpl);
+        DigitReader::from_templates(tmpl, DigitConfig::default())
+    }
+
+    /// A stub line recognizer that always returns `text` with uniform per-char confidence and margin.
+    fn stub(text: &str, conf: f64, margin: f64) -> StubFinder {
+        let n = text.chars().count();
+        StubFinder {
+            read: LineRead {
+                text: text.to_string(),
+                char_conf: vec![conf; n],
+                char_margin: vec![margin; n],
+            },
+            charset: required_charset(&[
+                NumberFormat::Chips,
+                NumberFormat::Money,
+                NumberFormat::Bb,
+            ]),
+        }
+    }
+
+    /// A reader with one `Bright` number slot `n` covering the whole `w`×`h` frame.
+    fn reader(engine: NumbersEngine, template: Option<DigitReader>, w: u32, h: u32) -> StateReader {
+        StateReader {
+            regions: HashMap::new(),
+            card_recognizer: None,
+            card_slots: vec![],
+            cards_engine: CardsEngine::Template,
+            numbers_engine: engine,
+            number_reader: template,
+            number_slots: vec![(
+                "n".to_string(),
+                RegionInfo { x: 0, y: 0, w, h },
+                NumStyle::Bright,
+            )],
+            italic_number_reader: None,
+            upright_number_reader: None,
+            italic_prep: ItalicPrep::default(),
+            seats: vec![],
+            hole_slots: vec![],
+            board_slots: vec![],
+            hero_card_slots: std::collections::HashSet::new(),
+            stability: 1,
+            ui: None,
+        }
+    }
+
+    fn slot(format: NumberFormat) -> SlotNum {
+        SlotNum { format }
+    }
+
+    fn neural(trust: Trust, model: StubFinder, slot: SlotNum) -> NumbersEngine {
+        let mut slots = HashMap::new();
+        slots.insert("n".to_string(), slot);
+        NumbersEngine::Neural {
+            model: Box::new(model),
+            trust,
+            slots,
+        }
+    }
+
+    /// The `numbers.n` entry of a read of `frame`.
+    fn read_n(r: &StateReader, frame: &RgbImage) -> Value {
+        r.read_from_rgb(frame)["numbers"]["n"].clone()
+    }
+
+    // ---- contract: the template engine is byte-identical --------------------
+
+    #[test]
+    fn the_template_engine_numbers_json_is_unchanged() {
+        let f = bars(3);
+        let r = reader(NumbersEngine::Template, Some(ones_reader(&f)), 80, 30);
+        let got = read_n(&r, &f);
+        // exact shape/value, with NO `precision` or engine field added on the template path
+        assert_eq!(
+            got,
+            json!({"value": 111.0, "text": "111", "reliable": true})
+        );
+        assert!(got.get("precision").is_none(), "{got}");
+    }
+
+    // ---- shadow: emit the template value, never the neural one --------------
+
+    #[test]
+    fn shadow_emits_the_template_value_despite_a_disagreeing_neural() {
+        let f = bars(3);
+        let template = read_n(
+            &reader(NumbersEngine::Template, Some(ones_reader(&f)), 80, 30),
+            &f,
+        );
+        // the neural read says something else, but shadow must emit the template value byte-for-byte
+        let engine = neural(
+            Trust::Shadow,
+            stub("999", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let shadow = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(shadow, template);
+        assert_eq!(shadow["value"], json!(111.0));
+        assert!(shadow.get("precision").is_none(), "{shadow}");
+    }
+
+    // ---- agree: value only on a match; veto, never add ----------------------
+
+    #[test]
+    fn agree_emits_only_when_the_readers_match() {
+        let f = bars(3);
+        // agree → the shared value
+        let engine = neural(
+            Trust::Agree,
+            stub("111", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], json!(111.0));
+        assert_eq!(got["reliable"], json!(true));
+
+        // disagree → null (neural vetoes)
+        let engine = neural(
+            Trust::Agree,
+            stub("205", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], Value::Null);
+
+        // template silent → null (neural may never ADD a value the template did not have)
+        let engine = neural(
+            Trust::Agree,
+            stub("111", 0.9, 0.9),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, None, 80, 30), &f);
+        assert_eq!(got["value"], Value::Null);
+    }
+
+    /// final-review fix: `agree` must also reject a CLIPPED crop (L1), like `solo`. A clipped number
+    /// can read as a confident wrong one, and both readers can truncate it to the SAME wrong string —
+    /// which would otherwise satisfy `agree`. The clip check makes `agree` abstain → null. Strictly
+    /// fail-closed: it only ever WITHHOLDS a value, never adds one.
+    #[test]
+    fn agree_abstains_on_a_clipped_crop_even_when_the_readers_match() {
+        let read = number_read::LineRead {
+            text: "99".to_string(),
+            char_conf: vec![0.9, 0.9],
+            char_margin: vec![0.5, 0.5],
+        };
+        let template = NumberReading {
+            value: Some(99.0),
+            text: "99".to_string(),
+            reliable: true,
+        };
+        // clipped crop → abstain, though neural and template agree on "99"
+        let clipped = clipped_gray();
+        assert!(number_read::crop_is_clipped(&clipped));
+        let got = agree_number_json(&read, &clipped, Some(&template), NumberFormat::Chips);
+        assert_eq!(got["value"], Value::Null, "clipped must abstain: {got}");
+        // control: the SAME matching readers on a CLEAN crop do agree → the clip is what withholds
+        let clean = gray_of(&blank());
+        assert!(!number_read::crop_is_clipped(&clean));
+        let got = agree_number_json(&read, &clean, Some(&template), NumberFormat::Chips);
+        assert_eq!(got["value"], json!(99.0), "clean must agree: {got}");
+    }
+
+    // ---- solo: neural value on a clean read; no silent template fallback -----
+
+    #[test]
+    fn solo_emits_the_neural_value_when_the_gate_passes() {
+        let f = bars(3);
+        let engine = neural(
+            Trust::Solo,
+            stub("205", 0.9, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        // template silent: the solo value rests on L0-L3 alone
+        let got = read_n(&reader(engine, None, 80, 30), &f);
+        assert_eq!(got["value"], json!(205.0));
+        assert_eq!(got["reliable"], json!(true));
+        assert_eq!(got["precision"], json!(0.0));
+    }
+
+    #[test]
+    fn solo_a_disagreeing_template_forces_null_with_no_fallback() {
+        let f = bars(3);
+        // the neural read is clean (and would pass the gate), but the template disagrees → null,
+        // and NOT the template's own 111 (no fallback).
+        let engine = neural(
+            Trust::Solo,
+            stub("205", 0.9, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], Value::Null);
+        assert_ne!(got["value"], json!(111.0));
+    }
+
+    #[test]
+    fn solo_a_neural_abstain_is_null_never_the_template() {
+        let f = bars(3);
+        // neural text matches the template (so the disagree-veto does NOT fire), but its confidence is
+        // below the floor → L2 abstain. The result is null, never the template's 111 (no fallback).
+        let engine = neural(
+            Trust::Solo,
+            stub("111", 0.1, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, Some(ones_reader(&f)), 80, 30), &f);
+        assert_eq!(got["value"], Value::Null, "{got}");
+        assert_ne!(got["value"], json!(111.0));
+    }
+
+    // ---- fix #4+5 (carry #1): an empty slot NEVER fabricates a 0 on the neural path --
+
+    #[test]
+    fn solo_never_fabricates_a_zero_for_an_empty_slot() {
+        // FAIL CLOSED: `empty_is_zero` is NOT honored on the neural path (Phase-2 must first thread
+        // blind status and calibrate the ink floor) — a positively-blank read resolves to null, not 0.
+        let engine = neural(Trust::Solo, stub("", 0.9, 0.9), slot(NumberFormat::Chips));
+        let got = read_n(&reader(engine, None, 80, 30), &blank());
+        assert_eq!(got["value"], Value::Null, "{got}");
+
+        // an empty read on an INKED crop is also null (a failed read, Unreadable) — never a 0
+        let engine = neural(Trust::Solo, stub("", 0.9, 0.9), slot(NumberFormat::Chips));
+        let got = read_n(&reader(engine, None, 80, 30), &bars(3));
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    // ---- carry #2: an abbreviated amount keeps its precision on the neural path
+
+    #[test]
+    fn solo_carries_precision_for_an_abbreviated_amount() {
+        // "1.2M" segments to tall, separator, tall, tall — the layout matches the predicted kinds
+        let f = layout_crop("1.2M");
+        let engine = neural(
+            Trust::Solo,
+            stub("1.2M", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], json!(1_200_000.0));
+        assert_eq!(got["reliable"], json!(true));
+        // the imprecision is visible, so a consumer cannot size a raise off it
+        assert_eq!(got["precision"], json!(50_000.0));
+    }
+
+    // ---- fix #1: a dropped/added decimal separator must not pass the gate ----
+
+    #[test]
+    fn solo_rejects_a_dropped_decimal_separator() {
+        // screen shows "12.50"; the neural read lost the point → "1250", a 100x error. The tall-glyph
+        // count matches (4 vs 4), so only a SEPARATOR-aware witness catches it.
+        let f = layout_crop("12.50");
+        let engine = neural(
+            Trust::Solo,
+            stub("1250", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    #[test]
+    fn solo_accepts_a_matching_decimal_separator() {
+        // the same crop, read correctly as "12.50" → the separator position agrees → emit
+        let f = layout_crop("12.50");
+        let engine = neural(
+            Trust::Solo,
+            stub("12.50", 0.9, 0.5),
+            slot(NumberFormat::Money),
+        );
+        let got = read_on(engine, None, &f);
+        assert_eq!(got["value"], json!(12.50), "{got}");
+        assert_eq!(got["reliable"], json!(true));
+    }
+
+    // ---- carry #5: an Unavailable structure witness is not a pass -----------
+
+    #[test]
+    fn solo_an_unavailable_structure_witness_does_not_pass() {
+        // L0-L2 pass, but the crop will not segment cleanly → L3 Unavailable (NOT a pass) → null
+        let engine = neural(
+            Trust::Solo,
+            stub("205", 0.9, 0.5),
+            slot(NumberFormat::Chips),
+        );
+        let got = read_n(&reader(engine, None, 80, 30), &wide_block());
+        assert_eq!(got["value"], Value::Null, "{got}");
+    }
+
+    // ---- parsing: env override, conservation tol, table_chips ---------------
+
+    #[test]
+    fn the_environment_supplies_the_numbers_engine_and_model() {
+        let spec = json!({"digits_dir": "d"});
+        let with = |spec: &Value, vars: &[(&str, &str)]| {
+            numbers_with_env(spec.as_object().unwrap(), |k| {
+                vars.iter().find(|v| v.0 == k).map(|v| v.1.to_string())
+            })
+        };
+        let neural = with(&spec, &[("KESTREL_NUMBERS_ENGINE", "neural")]);
+        assert_eq!(neural.get("engine").and_then(Value::as_str), Some("neural"));
+        // it overrides the file, both ways
+        let mut yaml = spec.clone();
+        yaml["engine"] = json!("neural");
+        yaml["model"] = json!("m.onnx");
+        let off = with(&yaml, &[("KESTREL_NUMBERS_ENGINE", "template")]);
+        assert_eq!(off.get("engine").and_then(Value::as_str), Some("template"));
+        let m = with(&yaml, &[("KESTREL_NUMBERS_MODEL", "mine.onnx")]);
+        assert_eq!(m.get("model").and_then(Value::as_str), Some("mine.onnx"));
+        // unset or empty: the file stands
+        for vars in [&[][..], &[("KESTREL_NUMBERS_ENGINE", "")][..]] {
+            assert_eq!(Value::Object(with(&yaml, vars)), yaml);
+        }
+    }
+
+    #[test]
+    fn a_bad_conservation_tol_is_refused_at_load() {
+        let m = json!({"numbers": {"conservation_tol": -0.5}});
+        let why = StateReader::from_transport(m.as_object().unwrap(), "t")
+            .err()
+            .unwrap_or_default();
+        assert!(why.contains("conservation_tol"), "{why}");
+        let m = json!({"numbers": {"conservation_tol": "x"}});
+        assert!(StateReader::from_transport(m.as_object().unwrap(), "t").is_err());
+    }
+
+    #[test]
+    fn table_chips_must_be_a_slot_name() {
+        let m = json!({"numbers": {"table_chips": 5}});
+        let why = StateReader::from_transport(m.as_object().unwrap(), "t")
+            .err()
+            .unwrap_or_default();
+        assert!(why.contains("table_chips"), "{why}");
+    }
+
+    /// fix #3 (act guard): a neural reader at solo/agree trust sets the money value a consumer could
+    /// size a bet from; a connector that can ACT on it (a `control` section) must not pair with that
+    /// until there is an act-level confirm (Phase-2). Refused at LOAD, naming the conflict. shadow
+    /// emits the TEMPLATE value, so it may always pair with a control section.
+    #[cfg(feature = "neural-reader")]
+    #[test]
+    fn a_neural_reader_that_can_act_is_refused_at_load() {
+        let control = json!({"targets": {"fold": [0, 0, 1, 1]}});
+        let why = |trust: &str, with_control: bool| {
+            let mut m = json!({"numbers": {"engine": "neural", "trust": trust}});
+            if with_control {
+                m["control"] = control.clone();
+            }
+            StateReader::from_transport(m.as_object().unwrap(), "t")
+                .err()
+                .unwrap_or_default()
+        };
+        // solo/agree + a control section → refused up front, naming the act conflict
+        for trust in ["solo", "agree"] {
+            assert!(
+                why(trust, true).contains("must not drive an action"),
+                "{trust} + control should be refused, got {:?}",
+                why(trust, true)
+            );
+        }
+        // the SAME trust with no control section passes the guard (next error is the missing dir)
+        assert!(!why("solo", false).contains("must not drive an action"));
+        // shadow emits the template value, so it may pair with a control section
+        assert!(!why("shadow", true).contains("must not drive an action"));
+    }
+
+    /// Feature-off: a `neural` numbers spec refuses to load at EVERY trust level (no silent degrade
+    /// to the template reader — a wrong amount is direct EV loss). Mirrors the card-path hard refuse.
+    #[cfg(not(feature = "neural-reader"))]
+    #[test]
+    fn a_feature_off_build_refuses_a_neural_numbers_spec() {
+        for trust in ["shadow", "agree", "solo"] {
+            let m = json!({"numbers": {"engine": "neural", "trust": trust}});
+            let why = StateReader::from_transport(m.as_object().unwrap(), "t")
+                .err()
+                .unwrap_or_default();
+            assert!(why.contains("neural-reader"), "{trust}: {why}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod template_runout_tests {
+    use super::*;
+    use crate::connectors::card_vision::{fit_to_canvas, SuitProfile};
+
+    const FELT: image::Rgb<u8> = image::Rgb([30, 90, 50]);
+    const WHITE: image::Rgb<u8> = image::Rgb([250, 250, 250]);
+
+    /// The board slots of the spin and of the 6-max connectors, as (x, y, w, h).
+    const SPIN: [[u32; 4]; 5] = [
+        [432, 320, 76, 110],
+        [516, 320, 76, 110],
+        [600, 320, 76, 110],
+        [684, 320, 76, 110],
+        [768, 320, 76, 110],
+    ];
+    const SIX_MAX: [[u32; 4]; 5] = [
+        [428, 314, 86, 116],
+        [518, 314, 88, 116],
+        [610, 314, 90, 116],
+        [683, 314, 84, 116],
+        [768, 314, 84, 116],
+    ];
+    const HOLE: [u32; 4] = [594, 550, 66, 70];
+
+    /// Card tops as recorded on a run-it-twice hand: the board's row, and the two runouts.
+    const ROW: u32 = 314;
+    const UPPER: u32 = 255;
+    const LOWER: u32 = 373;
+
+    /// A reader whose templates accept anything inked, so only a guard can hold a slot back.
+    fn reader(slots: [[u32; 4]; 5]) -> StateReader {
+        let glyph = fit_to_canvas(&GrayImage::from_pixel(20, 20, image::Luma([255])));
+        let cfg = CardConfig {
+            rank_threshold: 0.0,
+            rank_margin: 0.0,
+            rank_floor: 0.0,
+            rank_clear_margin: 0.0,
+            suit_threshold: 0.0,
+            suit_margin: 0.0,
+            profile: SuitProfile::Simulator,
+        };
+        let board = ["board1", "board2", "board3", "board4", "board5"];
+        let m = json!({"hole": ["hole1"], "board": board});
+        let mut r = StateReader::from_transport(m.as_object().unwrap(), "t").unwrap();
+        r.card_recognizer = Some(CardRecognizer::from_templates(
+            vec![("A".into(), glyph.clone())],
+            vec![("hearts".into(), glyph.clone()), ("clubs".into(), glyph)],
+            cfg,
+        ));
+        r.card_slots = board
+            .iter()
+            .zip(slots)
+            .chain([(&"hole1", HOLE)])
+            .map(|(name, [x, y, w, h])| (name.to_string(), RegionInfo { x, y, w, h }))
+            .collect();
+        r
+    }
+
+    /// A card face 115 tall with red rank and suit ink, its left edge at column `col` of the board.
+    fn card(f: &mut RgbImage, x: u32, y: u32) {
+        let fill = |f: &mut RgbImage, x, y, w, h, ink| {
+            for px in x..x + w {
+                for py in y..y + h {
+                    f.put_pixel(px, py, ink);
+                }
+            }
+        };
+        fill(f, x, y, 76, 115, WHITE);
+        let red = image::Rgb([200, 20, 20]);
+        fill(f, x + 8, y + 10, 10, 18, red);
+        fill(f, x + 8, y + 36, 18, 18, red);
+    }
+
+    /// A felt table with hero's card and a card at each (board column, top).
+    fn table(cards: &[(usize, u32)]) -> RgbImage {
+        let mut f = RgbImage::from_pixel(1280, 800, FELT);
+        card(&mut f, HOLE[0], HOLE[1]);
+        for &(col, top) in cards {
+            card(&mut f, SPIN[col][0], top);
+        }
+        f
+    }
+
+    /// The flop, with the given further cards.
+    fn flop_and(more: &[(usize, u32)]) -> RgbImage {
+        let mut cards = vec![(0, ROW), (1, ROW), (2, ROW)];
+        cards.extend_from_slice(more);
+        table(&cards)
+    }
+
+    fn assert_board_unknown(f: &RgbImage, what: &str) {
+        for slots in [SPIN, SIX_MAX] {
+            let r = reader(slots);
+            let gray = DynamicImage::ImageRgb8(f.clone()).to_luma8();
+            for doc in [r.read_from_rgb(f), r.read_from(&gray)] {
+                assert_eq!(doc["board"], Value::Null, "{what}");
+                for n in 1..=5 {
+                    let card = &doc["cards"][format!("board{n}")];
+                    assert_eq!(card["code"], Value::Null, "{what} board{n}");
+                    assert_eq!(card["abstained"], json!(true), "{what} board{n}");
+                }
+                assert_eq!(doc["hole"].as_array().map(Vec::len), Some(1), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn both_runouts_leave_the_board_unknown() {
+        let f = flop_and(&[(3, UPPER), (3, LOWER), (4, UPPER), (4, LOWER)]);
+        assert_board_unknown(&f, "both runouts");
+    }
+
+    #[test]
+    fn the_first_runout_alone_is_not_read_as_the_flop() {
+        assert_board_unknown(&flop_and(&[(3, UPPER)]), "upper row");
+    }
+
+    #[test]
+    fn a_lower_row_alone_is_not_read_as_the_board() {
+        let f = table(&[(0, LOWER), (1, LOWER), (2, LOWER), (3, LOWER), (4, LOWER)]);
+        assert_board_unknown(&f, "lower row");
+    }
+
+    #[test]
+    fn a_single_row_board_still_reads() {
+        for slots in [SPIN, SIX_MAX] {
+            for n in [0, 3, 4, 5] {
+                let cards: Vec<_> = (0..n).map(|col| (col, ROW)).collect();
+                let doc = reader(slots).read_from_rgb(&table(&cards));
+                assert_eq!(doc["board"].as_array().map(Vec::len), Some(n), "{n} cards");
+            }
+        }
+    }
+
+    #[test]
+    fn a_shown_hand_well_under_the_board_does_not_hide_it() {
+        // where another seat's shown card was recorded
+        let doc = reader(SPIN).read_from_rgb(&flop_and(&[(0, 444)]));
+        assert_eq!(doc["board"].as_array().map(Vec::len), Some(3));
+    }
+}
+
+#[cfg(all(test, feature = "vlm-reader"))]
+mod vlm_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    // a one-seat M1 doc: pot, seat "1" stack/bet, board, hole.
+    fn doc(pot: f64, stack: f64, bet: f64, board: &[&str], hole: &[&str]) -> Value {
+        json!({
+            "players": [{"id": "1", "stack": stack, "bet": bet, "in_hand": true}],
+            "board": board,
+            "hole": hole,
+            "numbers": {"pot": {"value": pot}},
+        })
+    }
+
+    #[test]
+    fn vlm_template_agree_emits() {
+        // vlm and template agree on cards + money → the gate passes (caller emits the vlm doc).
+        let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).is_ok());
+    }
+
+    #[test]
+    fn vlm_template_money_disagree_abstains() {
+        // vlm pot 0.05, template pot 0.50 → abstain (NEITHER value is emitted).
+        let vlm = doc(0.05, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("pot"), "{err}");
+    }
+
+    #[test]
+    fn vlm_card_disagree_abstains() {
+        // a board card the template read differently from the vlm → abstain (rank-gate).
+        let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Jd"], &[]);
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).is_err());
+    }
+
+    #[test]
+    fn vlm_money_conservation_violation_abstains() {
+        // sum(stack+bet)+pot inconsistent with table_chips beyond tol → abstain.
+        // stacks+bets = 98 + 2 = 100; pot 0.50 → 100.50, so a claimed total of 1000 violates it.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(1000.0)).unwrap_err();
+        assert!(err.contains("conservation"), "{err}");
+        // …and it holds when the total matches (100 + 0.50).
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_conservation_runs_without_a_template() {
+        // C1: the conservation sub-gate must apply even with NO template (no frame config) — it is a
+        // property of the VLM doc alone. A connector that sets table_chips but reads no templates
+        // must still have its VLM money read conservation-checked.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]); // sum(stack+bet)+pot = 100.50
+        let err = corroborate_vlm(&vlm, None, 0.0, Some(1000.0)).unwrap_err();
+        assert!(err.contains("conservation"), "{err}");
+        assert!(corroborate_vlm(&vlm, None, 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_reader_needs_something_to_corroborate_against() {
+        // C1 + finding-1 load guard: a vlm reader must be able to CROSS-CHECK its money read — either
+        // the template reads money (arg 1) or a table_chips total is set. Card/UI-only config (arg 1
+        // false) with no total means money would run unchecked → refused.
+        assert!(vlm_reader_corroboration_ok("t", false, None).is_err()); // nothing checks money
+        assert!(vlm_reader_corroboration_ok("t", true, None).is_ok()); // template money slots
+        assert!(vlm_reader_corroboration_ok("t", false, Some(100.0)).is_ok()); // conservation total
+    }
+
+    #[test]
+    fn vlm_missing_value_is_disagreement() {
+        // security review (fail-open-corroboration): a value the template read RELIABLY but the VLM
+        // DID NOT report must count as a disagreement (abstain), not a silent pass — otherwise the
+        // VLM could drop a money field or a board card the template saw and slip the gate.
+
+        // (a) the VLM omits the pot the template read.
+        let v_no_pot = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {},
+        });
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let err = corroborate_vlm(&v_no_pot, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("pot"), "{err}");
+
+        // (b) the VLM board is SHORTER than the template's (it missed a card the template read).
+        let v_short = doc(0.50, 98.0, 2.0, &["3h", "Kc"], &[]);
+        let t_full = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        assert!(corroborate_vlm(&v_short, Some(&t_full), 0.0, None).is_err());
+
+        // (c) the template read money for a seat the VLM does not report at all.
+        let v_one = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": [], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let t_two = json!({
+            "players": [
+                {"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true},
+                {"id": "2", "stack": 50.0, "bet": 0.0, "in_hand": true},
+            ],
+            "board": [], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let err = corroborate_vlm(&v_one, Some(&t_two), 0.0, None).unwrap_err();
+        assert!(err.contains("seat 2"), "{err}");
+    }
+
+    #[test]
+    fn vlm_uncorroborated_money_abstains_without_conservation() {
+        // finding-1 STRICT: a VLM money value the template could NOT read this frame, with no
+        // table_chips total to conservation-check it, has nothing cross-checking it → abstain.
+        // vlm reads pot 0.50 + seat money; the template read the cards but NOT the pot.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let t_no_pot = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {},
+        });
+        let err = corroborate_vlm(&vlm, Some(&t_no_pot), 0.0, None).unwrap_err();
+        assert!(err.contains("pot") && err.contains("table_chips"), "{err}");
+
+        // a table_chips total IS the backstop: with conservation available, the same read is accepted
+        // (pot 0.50 + stack 98 + bet 2 = 100.50).
+        assert!(corroborate_vlm(&vlm, Some(&t_no_pot), 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_to_act_disagreement_abstains() {
+        // state-drift: when the template's action-bar probe contradicts the VLM's turn signal, the
+        // read abstains rather than letting a hallucinated turn drive an out-of-turn act.
+        let vlm = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": true,
+        });
+        let tmpl = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": false,
+        });
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("to_act"), "{err}");
+        // agreement is fine.
+        let tmpl_ok = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": true,
+        });
+        assert!(corroborate_vlm(&vlm, Some(&tmpl_ok), 0.0, None).is_ok());
+    }
+
+    #[test]
+    fn vlm_invented_money_seat_abstains_without_conservation() {
+        // security review (money-gate bypass): the template-seat loop does not visit a VLM seat that
+        // has no template counterpart. A VLM seat carrying money the template never read, with no
+        // conservation total to sum it in, is uncorroborated → abstain.
+        let vlm = json!({
+            "players": [
+                {"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true},
+                {"id": "2", "stack": 50.0, "bet": 0.0, "in_hand": true},
+            ],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let tmpl = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("seat 2"), "{err}");
+        // with a conservation total the invented seat IS summed in (98+2 + 50+0 + 0.50 = 150.50).
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(150.5)).is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "vlm-reader"))]
+mod vlm_control_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+
+    // ---- pure decision helpers (the money-safety surface), tested directly like plan_actions ----
+
+    #[test]
+    fn raise_size_maps_to_nearest_preset() {
+        assert_eq!(nearest_preset(100.0, 100.0, None), Preset::Pot); // pot-sized -> Pot
+        assert_eq!(nearest_preset(100.0, 52.0, None), Preset::Half); // ~half -> 1/2
+        assert_eq!(nearest_preset(100.0, 75.0, None), Preset::ThreeQuarter); // ~3/4
+        assert_eq!(nearest_preset(100.0, 20.0, None), Preset::Min); // tiny -> Min
+        assert_eq!(nearest_preset(100.0, 1000.0, Some(1000.0)), Preset::AllIn); // shove -> All-In
+        assert_eq!(nearest_preset(0.0, 50.0, None), Preset::Min); // no pot to size against -> Min
+    }
+
+    #[test]
+    fn vlm_raise_abstains_on_unreadable_sizing() {
+        // I2: fail-closed — an unreadable pot or hero stack/bet must abstain (Err), not min-bet.
+        // deep stack (ceiling 900) so a raise-to of 100 is pot-sized, not all-in.
+        let full = json!({
+            "players": [{"id": "1", "stack": 900.0, "bet": 0.0}],
+            "numbers": {"pot": {"value": 100.0}},
+        });
+        assert_eq!(vlm_raise_preset(&full, "1", 100.0).unwrap(), Preset::Pot);
+        // pot missing -> abstain
+        let no_pot = json!({"players": [{"id": "1", "stack": 900.0, "bet": 0.0}]});
+        assert!(vlm_raise_preset(&no_pot, "1", 100.0).is_err());
+        // hero stack missing -> abstain (cannot detect all-in)
+        let no_stack = json!({
+            "players": [{"id": "1", "bet": 0.0}],
+            "numbers": {"pot": {"value": 100.0}},
+        });
+        assert!(vlm_raise_preset(&no_stack, "1", 100.0).is_err());
+    }
+
+    #[test]
+    fn vlm_ground_fold_clicks_point() {
+        // a grounded pixel point becomes a left-click there (the sidecar already rescaled to px).
+        let a = ground_to_action(Some([806.0, 719.0]), None, "the Fold button").unwrap();
+        assert_eq!(
+            a,
+            PlannedAction::Click {
+                x: 806,
+                y: 719,
+                button: MouseButton::Left
+            }
+        );
+    }
+
+    #[test]
+    fn vlm_ground_fail_money_act_abstains() {
+        // /ground returned null AND no geometry fallback configured -> abstain (Err), no click.
+        assert!(ground_to_action(None, None, "the Call or Check button").is_err());
+        // but a configured geometry fallback is used when grounding fails.
+        let rect = RegionInfo {
+            x: 900,
+            y: 700,
+            w: 100,
+            h: 40,
+        };
+        let a = ground_to_action(None, Some(&rect), "the Call or Check button").unwrap();
+        assert_eq!(
+            a,
+            PlannedAction::Click {
+                x: 950,
+                y: 720,
+                button: MouseButton::Left
+            }
+        );
+    }
+
+    #[test]
+    fn vlm_act_verify_mismatch_halts() {
+        // post-click re-read STILL shows hero-to-act with no chips/board change -> NotAdvanced (halt).
+        let before = json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": true});
+        let after = before.clone();
+        assert!(matches!(
+            verify_vlm_act(&before, &after, &Move::Call, "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // …and the action registering (turn passed) verifies.
+        let passed =
+            json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": false});
+        assert!(matches!(
+            verify_vlm_act(&before, &passed, &Move::Call, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_turn_ok_requires_positive_to_act() {
+        // state-drift gate: the vlm act path fires only on a frame that POSITIVELY shows hero's turn.
+        assert!(vlm_turn_ok(&json!({"to_act": true})).is_ok());
+        assert!(vlm_turn_ok(&json!({"to_act": false})).is_err());
+        assert!(vlm_turn_ok(&json!({})).is_err()); // absent/null → fail closed
+    }
+
+    #[test]
+    fn vlm_raise_needs_hero_bet_to_rise() {
+        // insufficient-action-verification: a RAISE is confirmed only when the hero's committed bet
+        // actually rises — a street change alone (board grew) while it is still hero's turn is NOT
+        // proof the raise committed.
+        let before = json!({"players": [{"id": "1", "bet": 2.0}], "board": ["3h"], "to_act": true});
+        let board_only = json!({
+            "players": [{"id": "1", "bet": 2.0}], "board": ["3h", "Kc", "Qc"], "to_act": true,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &board_only, &Move::RaiseTo(20.0), "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // the hero's bet rising IS proof.
+        let bet_rose =
+            json!({"players": [{"id": "1", "bet": 20.0}], "board": ["3h"], "to_act": true});
+        assert!(matches!(
+            verify_vlm_act(&before, &bet_rose, &Move::RaiseTo(20.0), "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_check_that_commits_chips_fails() {
+        // security review: a "check" that moved the hero's chips is an accidental Call — fail even if
+        // the turn then passed (the turn-passed shortcut must NOT rescue it).
+        let before = json!({
+            "players": [{"id": "1", "bet": 0.0, "stack": 100.0}], "board": ["3h"], "to_act": true,
+        });
+        // bet rose AND turn passed (to_act false) — an accidental call on the Check/Call region.
+        let committed = json!({
+            "players": [{"id": "1", "bet": 5.0, "stack": 95.0}], "board": ["3h"], "to_act": false,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &committed, &Move::Check, "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // a genuine free check that advances the street is fine.
+        let free = json!({
+            "players": [{"id": "1", "bet": 0.0, "stack": 100.0}],
+            "board": ["3h", "Kc", "Qc"], "to_act": true,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &free, &Move::Check, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_toctou_abstains_on_drift() {
+        // security review: a deterministic re-read of the grounding frame must match the pre-act read
+        // or the click abstains — the hand/street/turn moving between read and click is a drift.
+        let before = json!({"board": ["3h", "Kc"], "to_act": true});
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "to_act": true}))
+                .is_ok()
+        );
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "to_act": false}))
+                .is_err()
+        );
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "finished": true}))
+                .is_err()
+        );
+        assert!(frame_still_actionable(
+            &before,
+            &json!({"board": ["3h", "Kc", "Qc"], "to_act": true})
+        )
+        .is_err());
+    }
+
+    // ---- the /ground HTTP client (desktop_vlm::ground_point), against a one-shot stub ------------
+
+    /// Bind a loopback TcpListener, answer ONE request with `200 {"point": <point>}`, return the URL.
+    fn stub_ground(point: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!("{{\"point\": {point}}}");
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn ground_point_parses_pixel() {
+        let url = stub_ground("[806, 719]");
+        let got = desktop_vlm::ground_point(
+            &url,
+            "/tmp/frame.png",
+            "the Fold button",
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got, Some([806.0, 719.0]));
+    }
+
+    #[test]
+    fn ground_point_null_is_none() {
+        let url = stub_ground("null");
+        let got = desktop_vlm::ground_point(
+            &url,
+            "/tmp/frame.png",
+            "the All-In button",
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    // ---- loopback enforcement on the control endpoint (SSRF / frame-exfil guard) -----------------
+
+    #[test]
+    fn control_vlm_endpoint_must_be_loopback() {
+        let ok = json!({"source": "vlm", "endpoint": "http://127.0.0.1:8807"});
+        assert!(parse_control_source(ok.as_object().unwrap(), "t").is_ok());
+        let bad = json!({"source": "vlm", "endpoint": "http://10.0.0.5:8807"});
+        assert!(parse_control_source(bad.as_object().unwrap(), "t").is_err());
+    }
+}
+
+#[cfg(all(test, not(feature = "vlm-reader")))]
+mod vlm_control_nofeature_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn control_source_vlm_refuses_without_feature() {
+        let ctl = json!({"source": "vlm"});
+        let err = parse_control_source(ctl.as_object().unwrap(), "t")
+            .expect_err("vlm control source must refuse to parse without the vlm-reader feature");
+        assert!(err.contains("vlm-reader"), "{err}");
     }
 }

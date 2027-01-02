@@ -6,11 +6,9 @@ mod common;
 use common::{data, pack, s, Checks};
 use kestrel::core::buckets::{bucket_of, buckets_init, river_board, river_bucket};
 use kestrel::core::icm::{end_stacks, icm};
+use kestrel::core::mtt_search::{mtt_search, OppDecision, SearchConfig};
+use kestrel::core::mtt_spot::{concede_action, mtt_decide, NMAction, NMOption, NMPlayer, NMSpot};
 use kestrel::core::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
-use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
-use kestrel::core::ninemax_spot::{
-    concede_action, ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot,
-};
 use kestrel::core::random::{discrete, Mt64};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -65,7 +63,7 @@ fn part_bounty(c: &mut Checks, data: &str) -> Result<(), String> {
                 min_ess: 0.0,
                 ..Default::default()
             };
-            let r = ninemax_search(&net, &sp.t, &sp.ctx, &sp.hist, sp.hero, [0, 5], &[], &cfg)?;
+            let r = mtt_search(&net, &sp.t, &sp.ctx, &sp.hist, sp.hero, [0, 5], &[], &cfg)?;
             let mut f = sp.t.clone();
             f.step(0)?;
             let st0: Vec<f64> = sp.t.stack.iter().map(|&x| x as f64).collect();
@@ -196,7 +194,7 @@ fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Re
         };
         for floor in [0.0, 1.01] {
             cfg.min_ess = floor;
-            let r = ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?;
+            let r = mtt_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?;
             let st = s.t.street();
             let nb = [0usize, 3, 4, 5];
             let mut cards = vec![s.hole[0], s.hole[1]];
@@ -233,7 +231,7 @@ fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Re
             samples: 256,
             ..Default::default()
         };
-        let r = ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &d)?;
+        let r = mtt_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &d)?;
         println!(
             "    spot ess {:.1} of 256: {}",
             r.ess,
@@ -264,9 +262,7 @@ fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Re
                     rollout_seed: 1000 + k as u64,
                     ..Default::default()
                 };
-                q.push(
-                    ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?.q,
-                );
+                q.push(mtt_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?.q);
             }
             for a in 0..q[0].len() {
                 for b in a + 1..q[0].len() {
@@ -375,7 +371,7 @@ fn part_inplay(c: &mut Checks, data: &str) -> Result<(), String> {
             known,
             ..Default::default()
         };
-        let free = ninemax_search(
+        let free = mtt_search(
             &net,
             &sp.t,
             &sp.ctx,
@@ -386,7 +382,7 @@ fn part_inplay(c: &mut Checks, data: &str) -> Result<(), String> {
             &cfg(std::collections::BTreeMap::new()),
         )?;
         // As Ah = 12*4+3, 12*4+2; 7s 2h = 5*4+3, 0*4+2
-        let aa = ninemax_search(
+        let aa = mtt_search(
             &net,
             &sp.t,
             &sp.ctx,
@@ -396,7 +392,7 @@ fn part_inplay(c: &mut Checks, data: &str) -> Result<(), String> {
             &[],
             &cfg(pin(opp, [51, 50])),
         )?;
-        let low = ninemax_search(
+        let low = mtt_search(
             &net,
             &sp.t,
             &sp.ctx,
@@ -430,7 +426,7 @@ fn part_inplay(c: &mut Checks, data: &str) -> Result<(), String> {
             ),
         );
         for (why, seat) in [("the hero", sp.hero), ("an empty seat", 3usize)] {
-            let e = ninemax_search(
+            let e = mtt_search(
                 &net,
                 &sp.t,
                 &sp.ctx,
@@ -515,7 +511,7 @@ fn a_known_hand_that_is_not_seated_is_refused() {
         min_ess: 0.0,
         ..Default::default()
     };
-    let adv = ninemax_decide(&net, &sp, Some(&cfg)).expect("decide");
+    let adv = mtt_decide(&net, &sp, Some(&cfg)).expect("decide");
     assert!(
         adv.error
             .contains("a known hand for D is not a seated opponent"),
@@ -688,7 +684,7 @@ fn part_pinned_routes_to_search(c: &mut Checks, data: &str) -> Result<(), String
         ..Default::default()
     };
     for (peer, why) in [(["Ah", "Ad"] as [&str; 2], "AA"), (["7s", "2h"], "72o")] {
-        let adv = ninemax_decide(&net, &spot(peer), Some(&cfg))?;
+        let adv = mtt_decide(&net, &spot(peer), Some(&cfg))?;
         c.check(
             adv.error.is_empty(),
             &format!("pinned {why}: the spot decided, not refused: {}", adv.error),
@@ -705,8 +701,8 @@ fn part_pinned_routes_to_search(c: &mut Checks, data: &str) -> Result<(), String
             ),
         );
     }
-    let aa = ninemax_decide(&net, &spot(["Ah", "Ad"]), Some(&cfg))?;
-    let low = ninemax_decide(&net, &spot(["7s", "2h"]), Some(&cfg))?;
+    let aa = mtt_decide(&net, &spot(["Ah", "Ad"]), Some(&cfg))?;
+    let low = mtt_decide(&net, &spot(["7s", "2h"]), Some(&cfg))?;
     let moved = aa
         .options
         .iter()
