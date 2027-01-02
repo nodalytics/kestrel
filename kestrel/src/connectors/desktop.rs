@@ -748,6 +748,22 @@ fn corroborate_vlm(
                 None => {}
             }
         }
+        // the loop above only visits TEMPLATE seats; a VLM seat carrying money with NO matching
+        // template seat is not covered. With no conservation total (which would sum it in) such a
+        // value is uncorroborated → abstain (security review, money-gate bypass).
+        if !conserved {
+            for vs in &v.seats {
+                if (vs.stack.is_some() || vs.bet.is_some())
+                    && !t.seats.iter().any(|ts| ts.id == vs.id)
+                {
+                    return Err(format!(
+                        "vlm corroboration: seat {} has money the template did not read and no \
+                         table_chips total to check it — abstaining",
+                        vs.id
+                    ));
+                }
+            }
+        }
 
         let cards_ok = |what: &str, vc: &[String], tc: &[String]| -> Result<(), String> {
             for (i, t_card) in tc.iter().enumerate() {
@@ -2339,17 +2355,13 @@ impl DesktopTransport {
             ),
             // distinct phrases per move (security review, ambiguous-action-target): Check (free) and
             // Call (commits chips) are different money outcomes, so they are grounded with their own
-            // exact label and never a shared "Call or Check" phrase that could land on the wrong one.
-            Move::Check => (
-                "the Check button".into(),
-                targets.check.as_ref(),
-                "check".into(),
-            ),
-            Move::Call => (
-                "the Call button".into(),
-                targets.call.as_ref(),
-                "call".into(),
-            ),
+            // exact label and never a shared "Call or Check" phrase. NO geometry fallback either: the
+            // Check and Call buttons occupy the same region (only one shows at a time), so a blind
+            // fallback click on a grounding miss could hit the wrong one and commit chips — a miss
+            // abstains (ground_to_action → Err), like RaiseTo. Fold keeps its fallback (unambiguous,
+            // and folding commits nothing).
+            Move::Check => ("the Check button".into(), None, "check".into()),
+            Move::Call => ("the Call button".into(), None, "call".into()),
             Move::RaiseTo(size) => {
                 // fail-closed: abstain if the sizing inputs did not read, rather than defaulting to a
                 // Min-sized bet (the geometry path refuses here too).
@@ -2394,6 +2406,15 @@ impl DesktopTransport {
             [x.clamp(0.0, w), y.clamp(0.0, h)]
         });
         let action = ground_to_action(grounded, fallback, &target_phrase)?;
+
+        // TOCTOU guard: deterministically re-read the grounding frame and abstain if the table drifted
+        // from the pre-act read (turn passed, hand finished, or street advanced) before we click.
+        // Only when the connector has a template reader; a conservation-only connector relies on the
+        // pre-act gates.
+        if self.reader.needs_frame() {
+            let reval = self.reader.read_from_rgb(&frame);
+            frame_still_actionable(before, &reval)?;
+        }
 
         self.exec_actions(&[action])?;
         let after = self.read_state()?;
@@ -4103,6 +4124,24 @@ fn vlm_turn_ok(before: &Value) -> Result<(), String> {
     }
 }
 
+/// TOCTOU guard for the VLM act path (security review): a deterministic re-read of the grounding
+/// frame must still be actionable and consistent with the pre-act read `before` — the hand has not
+/// finished, it is not positively someone else's turn, and the board has not advanced — between the
+/// pre-act read and the click. Abstains on any drift so a click never lands on a hand/street that
+/// moved under it.
+#[cfg(feature = "vlm-reader")]
+fn frame_still_actionable(before: &Value, reval: &Value) -> Result<(), String> {
+    if finished_flag(reval) == Some(true) {
+        Err("refusing to act (vlm): the hand finished between the read and the click".into())
+    } else if to_act_flag(reval) == Some(false) {
+        Err("refusing to act (vlm): it is no longer hero's turn on the grounding frame".into())
+    } else if arr_len(reval, "board") != arr_len(before, "board") {
+        Err("refusing to act (vlm): the board changed between the read and the click".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Confirm, by comparing the table BEFORE and AFTER the move, that it advanced as intended. The
 /// money-safety contract: success requires a POSITIVE, move-consistent signal; an unreadable or
 /// unchanged after-state is NotAdvanced (a failure), never a guess.
@@ -4306,14 +4345,31 @@ fn ground_to_action(
 #[cfg(feature = "vlm-reader")]
 fn verify_vlm_act(before: &Value, after: &Value, mv: &Move, hero: &str) -> VerifyOutcome {
     use VerifyOutcome::{Advanced, NotAdvanced};
-    if finished_flag(after) == Some(true) || to_act_flag(after) == Some(false) {
-        return Advanced;
-    }
     let board_grew = arr_len(after, "board") > arr_len(before, "board");
     let bet_rose = match (hero_num(before, hero, "bet"), hero_num(after, hero, "bet")) {
         (Some(b0), Some(b1)) => (b1 * 100.0).round() > (b0 * 100.0).round(),
         _ => false,
     };
+    let stack_fell = match (
+        hero_num(before, hero, "stack"),
+        hero_num(after, hero, "stack"),
+    ) {
+        (Some(s0), Some(s1)) => (s1 * 100.0).round() < (s0 * 100.0).round(),
+        _ => false,
+    };
+    // A CHECK must be FREE (security review): if the hero's chips moved — bet rose or stack fell —
+    // the click committed money (an accidental Call on the shared Check/Call region), so fail even if
+    // the turn then passed. Checked BEFORE the turn-passed shortcut below, which an accidental call
+    // would also trip.
+    if matches!(mv, Move::Check) && (bet_rose || stack_fell) {
+        return NotAdvanced(
+            "vlm check NOT confirmed: the hero's chips moved — the click committed money, not a free check"
+                .into(),
+        );
+    }
+    if finished_flag(after) == Some(true) || to_act_flag(after) == Some(false) {
+        return Advanced;
+    }
     match mv {
         // A RAISE must move the hero's own chips (security review, insufficient-action-verification):
         // `board_grew` alone is NOT proof a raise committed — the top guard already accepts the
@@ -7719,6 +7775,28 @@ mod vlm_gate_tests {
         });
         assert!(corroborate_vlm(&vlm, Some(&tmpl_ok), 0.0, None).is_ok());
     }
+
+    #[test]
+    fn vlm_invented_money_seat_abstains_without_conservation() {
+        // security review (money-gate bypass): the template-seat loop does not visit a VLM seat that
+        // has no template counterpart. A VLM seat carrying money the template never read, with no
+        // conservation total to sum it in, is uncorroborated → abstain.
+        let vlm = json!({
+            "players": [
+                {"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true},
+                {"id": "2", "stack": 50.0, "bet": 0.0, "in_hand": true},
+            ],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let tmpl = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("seat 2"), "{err}");
+        // with a conservation total the invented seat IS summed in (98+2 + 50+0 + 0.50 = 150.50).
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(150.5)).is_ok());
+    }
 }
 
 #[cfg(all(test, feature = "vlm-reader"))]
@@ -7841,6 +7919,56 @@ mod vlm_control_tests {
             verify_vlm_act(&before, &bet_rose, &Move::RaiseTo(20.0), "1"),
             VerifyOutcome::Advanced
         ));
+    }
+
+    #[test]
+    fn vlm_check_that_commits_chips_fails() {
+        // security review: a "check" that moved the hero's chips is an accidental Call — fail even if
+        // the turn then passed (the turn-passed shortcut must NOT rescue it).
+        let before = json!({
+            "players": [{"id": "1", "bet": 0.0, "stack": 100.0}], "board": ["3h"], "to_act": true,
+        });
+        // bet rose AND turn passed (to_act false) — an accidental call on the Check/Call region.
+        let committed = json!({
+            "players": [{"id": "1", "bet": 5.0, "stack": 95.0}], "board": ["3h"], "to_act": false,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &committed, &Move::Check, "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // a genuine free check that advances the street is fine.
+        let free = json!({
+            "players": [{"id": "1", "bet": 0.0, "stack": 100.0}],
+            "board": ["3h", "Kc", "Qc"], "to_act": true,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &free, &Move::Check, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_toctou_abstains_on_drift() {
+        // security review: a deterministic re-read of the grounding frame must match the pre-act read
+        // or the click abstains — the hand/street/turn moving between read and click is a drift.
+        let before = json!({"board": ["3h", "Kc"], "to_act": true});
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "to_act": true}))
+                .is_ok()
+        );
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "to_act": false}))
+                .is_err()
+        );
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "finished": true}))
+                .is_err()
+        );
+        assert!(frame_still_actionable(
+            &before,
+            &json!({"board": ["3h", "Kc", "Qc"], "to_act": true})
+        )
+        .is_err());
     }
 
     // ---- the /ground HTTP client (desktop_vlm::ground_point), against a one-shot stub ------------
