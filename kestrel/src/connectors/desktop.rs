@@ -636,7 +636,10 @@ fn parse_reader_source(
                 // a non-finite or negative tolerance would defeat the gate (`|a-b| > NaN` is always
                 // false ⇒ nothing ever vetoes) — reject at load, exactly like the tracker's chip_tol.
                 let money_tol = match reader.get("money_tol") {
-                    None => 0.0,
+                    // default: half a cent — below poker's 1-cent chip granularity (so a real ≥1¢
+                    // discrepancy still vetoes) but enough to absorb float-sum rounding in the
+                    // conservation check, which exact 0.0 made fragile. A connector can still pin 0.0.
+                    None => 0.005,
                     Some(v) => v
                         .as_f64()
                         .filter(|x| x.is_finite() && *x >= 0.0)
@@ -680,9 +683,14 @@ fn parse_reader_source(
 /// consensus shape (a RELIABLE template vetoes; a template that abstained does not) and
 /// `number_read::conservation_ok`.
 ///
-/// - Money (`pot`; each seat's `stack`, `bet`) and cards (`board`/`hole` by slot): checked ONLY when
-///   a `template` doc is given — where the template read a value/card, the VLM must agree (money
-///   within `money_tol`, cards exactly; the rank-gate idea).
+/// - Money (`pot`; each seat's `stack`, `bet`): STRICT (finding-1). Where the template read a value,
+///   the VLM must agree within `money_tol`. Where only one side read a value: a template value the VLM
+///   dropped always abstains; a VLM value the template did not read abstains UNLESS a `table_chips`
+///   total is set (then conservation is the backstop). So a VLM money read is never emitted with
+///   nothing checking it.
+/// - Cards (`board`/`hole` by slot): checked where the template read a card — the VLM must match it
+///   exactly, and a card the template read but the VLM dropped abstains (partial boards are not
+///   trusted). A card only the VLM read is allowed (the VLM is primary for cards).
 /// - Conservation: checked whenever `table_chips` is known, WITH OR WITHOUT a template — it is a
 ///   property of the VLM doc alone (`sum(stack + bet) + pot` must equal the total within `money_tol`).
 ///   This is why it is independent of the template: a connector with no template regions still gets
@@ -696,12 +704,18 @@ fn corroborate_vlm(
     table_chips: Option<f64>,
 ) -> Result<(), String> {
     let v = FrameState::parse(vlm);
+    // STRICT money gate (finding-1): every VLM money value must be cross-checked — by a template value
+    // that agrees, or by the conservation invariant when a `table_chips` total is configured. With no
+    // conservation backstop, a VLM money value the template could not corroborate this frame is
+    // abstained on, not trusted.
+    let conserved = table_chips.is_some();
 
     if let Some(template) = template {
         let t = FrameState::parse(template);
-        // `vlm` = a, `template` = b. Fail-closed both ways (security review): a value the template
-        // read RELIABLY but the VLM did NOT report (a None) is a DISAGREEMENT, not a pass — otherwise
-        // the VLM could silently drop a money field the template saw and slip the gate.
+        // `vlm` = a, `template` = b. Fail-closed every way (security review + finding-1):
+        //   (Some, Some) beyond tol → disagreement.
+        //   (None, Some) → the template read a value the VLM dropped → abstain.
+        //   (Some, None) with no conservation total → the VLM read money nothing can check → abstain.
         let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
             match (a, b) {
                 (Some(a), Some(b)) if (a - b).abs() > money_tol => Err(format!(
@@ -709,6 +723,10 @@ fn corroborate_vlm(
                 )),
                 (None, Some(b)) => Err(format!(
                     "vlm corroboration: {what} did not read but the template read {b} — abstaining"
+                )),
+                (Some(a), None) if !conserved => Err(format!(
+                    "vlm corroboration: {what} {a} has no template value and no table_chips total to \
+                     check it against — abstaining"
                 )),
                 _ => Ok(()),
             }
@@ -755,6 +773,22 @@ fn corroborate_vlm(
         };
         cards_ok("board", &v.board, &t.board)?;
         cards_ok("hole", &v.hole, &t.hole)?;
+
+        // Turn-state corroboration (security review, fail-open-state-drift): the VLM's `to_act` /
+        // `finished` govern whether the act path fires, yet they are not money/card values checked
+        // above. When BOTH the VLM and the template read a flag, they must agree — a contradiction
+        // (e.g. the VLM says it's hero's turn while the template's action-bar probe says it is not)
+        // abstains, rather than letting a hallucinated turn drive an out-of-turn act.
+        let flag_ok = |what: &str, a: Option<bool>, b: Option<bool>| -> Result<(), String> {
+            match (a, b) {
+                (Some(a), Some(b)) if a != b => Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} — abstaining"
+                )),
+                _ => Ok(()),
+            }
+        };
+        flag_ok("to_act", to_act_flag(vlm), to_act_flag(template))?;
+        flag_ok("finished", finished_flag(vlm), finished_flag(template))?;
     }
 
     if let Some(total) = table_chips {
@@ -773,23 +807,24 @@ fn corroborate_vlm(
     Ok(())
 }
 
-/// Money-safety load guard for a `reader.source: vlm` connector: a VLM money read must have SOMETHING
-/// to cross-check it against — either template frame config (so [`corroborate_vlm`] can compare money
-/// and cards) or a `table_chips` total (so the conservation sub-gate applies). A `vlm` reader with
-/// NEITHER would emit the VLM's stacks/bets/pot wholly unchecked — the design's rejected "VLM-solo"
-/// anti-goal — so it is refused at load.
+/// Money-safety load guard for a `reader.source: vlm` connector (finding-1): a VLM money read must be
+/// cross-checkable — either the template can read money (`has_money_template`, so [`corroborate_vlm`]
+/// compares it field-by-field) or a `table_chips` total is set (so the conservation sub-gate applies).
+/// Card- or UI-only template config does NOT corroborate money, so a `vlm` reader with neither money
+/// slots nor a total would emit the VLM's stacks/bets/pot wholly unchecked — the design's rejected
+/// "VLM-solo" anti-goal — and is refused at load.
 #[cfg(feature = "vlm-reader")]
 fn vlm_reader_corroboration_ok(
     name: &str,
-    has_frame_config: bool,
+    has_money_template: bool,
     table_chips: Option<f64>,
 ) -> Result<(), String> {
-    if has_frame_config || table_chips.is_some() {
+    if has_money_template || table_chips.is_some() {
         return Ok(());
     }
     Err(format!(
-        "{name}: a `reader.source: vlm` connector needs either template frame config (for the \
-         money + card corroboration gate) or a `reader.table_chips` total (for the money-conservation \
+        "{name}: a `reader.source: vlm` connector needs either template money slots (pot/stacks/bets, \
+         for the money corroboration gate) or a `reader.table_chips` total (for the money-conservation \
          gate) — a VLM money read must not run with nothing to cross-check it"
     ))
 }
@@ -1839,11 +1874,12 @@ impl DesktopTransport {
 
         // the gui-free reader (regions + recognizers + seats/hole/board groups)
         let reader = StateReader::from_transport(tr, &spec.name)?;
-        // money-safety: a `reader.source: vlm` connector must have something to cross-check a VLM
-        // money read against (template frame config or a `table_chips` total) — else refuse to load.
+        // money-safety (finding-1): a `reader.source: vlm` connector must be able to cross-check a VLM
+        // money read — template MONEY slots (not merely card/UI config) or a `table_chips` total —
+        // else refuse to load.
         #[cfg(feature = "vlm-reader")]
         if let ReaderSource::Vlm { table_chips, .. } = &reader_source {
-            vlm_reader_corroboration_ok(&spec.name, reader.needs_frame(), *table_chips)?;
+            vlm_reader_corroboration_ok(&spec.name, reader.has_money_slots(), *table_chips)?;
         }
 
         // optional dealer-puck template -> button seat (matched against the live screen, so it
@@ -2099,6 +2135,20 @@ impl DesktopTransport {
             None
         };
         corroborate_vlm(&vlm_doc, template_doc.as_ref(), money_tol, table_chips)?;
+        // state-drift guard (security review): `to_act`/`finished` drive the act gate but are not the
+        // money/card values corroborated above. Where the template read these deterministic UI signals
+        // on the same frame, let them WIN over the VLM's self-report in the returned doc, so
+        // `can_act_now` / `vlm_turn_ok` gate on the template's authoritative turn state. (A direct
+        // contradiction already abstained in `corroborate_vlm`; this handles the template-read /
+        // VLM-silent case.)
+        let mut vlm_doc = vlm_doc;
+        if let Some(t) = template_doc.as_ref() {
+            for key in ["to_act", "finished"] {
+                if let Some(b) = t.get(key).and_then(Value::as_bool) {
+                    vlm_doc[key] = Value::Bool(b);
+                }
+            }
+        }
         Ok(vlm_doc)
     }
 
@@ -2274,6 +2324,11 @@ impl DesktopTransport {
             }
         };
 
+        // fail-closed turn gate: only ground+click on a frame that POSITIVELY shows hero's turn
+        // (the deterministic template `to_act` when merged in, else the VLM's own). `can_act_now` in
+        // the caller only blocks a positively-false flag; this blocks a null/absent one too.
+        vlm_turn_ok(before)?;
+
         // the target phrase to ground, its geometry fallback, and a human label. A raise picks the
         // nearest preset from the pot + the hero's committable ceiling (stack + chips in front).
         let (target_phrase, fallback, label): (String, Option<&RegionInfo>, String) = match mv {
@@ -2282,13 +2337,16 @@ impl DesktopTransport {
                 targets.fold.as_ref(),
                 "fold".into(),
             ),
+            // distinct phrases per move (security review, ambiguous-action-target): Check (free) and
+            // Call (commits chips) are different money outcomes, so they are grounded with their own
+            // exact label and never a shared "Call or Check" phrase that could land on the wrong one.
             Move::Check => (
-                "the Call or Check button".into(),
+                "the Check button".into(),
                 targets.check.as_ref(),
                 "check".into(),
             ),
             Move::Call => (
-                "the Call or Check button".into(),
+                "the Call button".into(),
                 targets.call.as_ref(),
                 "call".into(),
             ),
@@ -2327,6 +2385,14 @@ impl DesktopTransport {
             timeout,
             token.as_deref(),
         )?;
+        // defensive frame-bounds clamp: the sidecar already rescales 0-1000 → pixels and clamps to the
+        // frame, so this only guards against any future drift — a grounded click can never land
+        // off-screen.
+        let grounded = grounded.map(|[x, y]| {
+            let w = frame.width().saturating_sub(1) as f64;
+            let h = frame.height().saturating_sub(1) as f64;
+            [x.clamp(0.0, w), y.clamp(0.0, h)]
+        });
         let action = ground_to_action(grounded, fallback, &target_phrase)?;
 
         self.exec_actions(&[action])?;
@@ -2857,8 +2923,17 @@ impl StateReader {
     fn needs_frame(&self) -> bool {
         (self.card_recognizer.is_some() && !self.card_slots.is_empty())
             || !matches!(self.cards_engine, CardsEngine::Template)
-            || (self.number_reader.is_some() && !self.number_slots.is_empty())
+            || self.has_money_slots()
             || self.ui.as_ref().is_some_and(UiConfig::has_probe)
+    }
+
+    /// Whether the template reader can read money (pot/stacks/bets) from the frame — the only thing
+    /// that can CORROBORATE a VLM money read field-by-field. Card or UI config does not count; a VLM
+    /// money read with neither this nor a conservation total would run unchecked (see
+    /// [`vlm_reader_corroboration_ok`]).
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    fn has_money_slots(&self) -> bool {
+        self.number_reader.is_some() && !self.number_slots.is_empty()
     }
 
     /// emit the geometry-only `regions` (no frame content needed).
@@ -4010,6 +4085,24 @@ fn can_act_now(before: &Value) -> Result<(), String> {
     }
 }
 
+/// Stricter turn gate for the VLM CONTROL path (security review, fail-open-state-drift): acting
+/// requires a POSITIVE `to_act == true`, not merely "not false". Where the template reads a `to_act`
+/// probe, `vlm_read_doc` merges it in, so this gates on the deterministic signal; where it does not,
+/// the VLM must still positively report hero's turn. A null/absent flag fails closed — a grounded
+/// click only fires on a frame that affirmatively shows it is hero's turn.
+#[cfg(feature = "vlm-reader")]
+fn vlm_turn_ok(before: &Value) -> Result<(), String> {
+    if to_act_flag(before) == Some(true) {
+        Ok(())
+    } else {
+        Err(
+            "refusing to act (vlm control): the frame does not positively show it is hero's turn \
+             (to_act != true)"
+                .into(),
+        )
+    }
+}
+
 /// Confirm, by comparing the table BEFORE and AFTER the move, that it advanced as intended. The
 /// money-safety contract: success requires a POSITIVE, move-consistent signal; an unreadable or
 /// unchanged after-state is NotAdvanced (a failure), never a guess.
@@ -4222,12 +4315,27 @@ fn verify_vlm_act(before: &Value, after: &Value, mv: &Move, hero: &str) -> Verif
         _ => false,
     };
     match mv {
-        Move::RaiseTo(_) | Move::Call => {
+        // A RAISE must move the hero's own chips (security review, insufficient-action-verification):
+        // `board_grew` alone is NOT proof a raise committed — the top guard already accepts the
+        // turn passing / hand finishing, so the remaining positive signal for a raise is the hero's
+        // committed bet actually rising. Accepting a street change alone could pass a mis-sized or
+        // no-op click as a confirmed raise.
+        Move::RaiseTo(_) => {
+            if bet_rose {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "vlm raise not confirmed: still hero's turn and the hero's committed bet did not rise"
+                        .into(),
+                )
+            }
+        }
+        Move::Call => {
             if bet_rose || board_grew {
                 Advanced
             } else {
                 NotAdvanced(
-                    "vlm act not confirmed: still hero's turn, no chips committed or street change"
+                    "vlm call not confirmed: still hero's turn, no chips committed or street change"
                         .into(),
                 )
             }
@@ -7528,11 +7636,12 @@ mod vlm_gate_tests {
 
     #[test]
     fn vlm_reader_needs_something_to_corroborate_against() {
-        // C1 load guard: a vlm reader with neither template frame config nor a table_chips total is
-        // refused (it would emit a wholly-unchecked money read); either alone is accepted.
-        assert!(vlm_reader_corroboration_ok("t", false, None).is_err());
-        assert!(vlm_reader_corroboration_ok("t", true, None).is_ok()); // template corroboration
-        assert!(vlm_reader_corroboration_ok("t", false, Some(100.0)).is_ok()); // conservation
+        // C1 + finding-1 load guard: a vlm reader must be able to CROSS-CHECK its money read — either
+        // the template reads money (arg 1) or a table_chips total is set. Card/UI-only config (arg 1
+        // false) with no total means money would run unchecked → refused.
+        assert!(vlm_reader_corroboration_ok("t", false, None).is_err()); // nothing checks money
+        assert!(vlm_reader_corroboration_ok("t", true, None).is_ok()); // template money slots
+        assert!(vlm_reader_corroboration_ok("t", false, Some(100.0)).is_ok()); // conservation total
     }
 
     #[test]
@@ -7569,6 +7678,46 @@ mod vlm_gate_tests {
         });
         let err = corroborate_vlm(&v_one, Some(&t_two), 0.0, None).unwrap_err();
         assert!(err.contains("seat 2"), "{err}");
+    }
+
+    #[test]
+    fn vlm_uncorroborated_money_abstains_without_conservation() {
+        // finding-1 STRICT: a VLM money value the template could NOT read this frame, with no
+        // table_chips total to conservation-check it, has nothing cross-checking it → abstain.
+        // vlm reads pot 0.50 + seat money; the template read the cards but NOT the pot.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let t_no_pot = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {},
+        });
+        let err = corroborate_vlm(&vlm, Some(&t_no_pot), 0.0, None).unwrap_err();
+        assert!(err.contains("pot") && err.contains("table_chips"), "{err}");
+
+        // a table_chips total IS the backstop: with conservation available, the same read is accepted
+        // (pot 0.50 + stack 98 + bet 2 = 100.50).
+        assert!(corroborate_vlm(&vlm, Some(&t_no_pot), 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_to_act_disagreement_abstains() {
+        // state-drift: when the template's action-bar probe contradicts the VLM's turn signal, the
+        // read abstains rather than letting a hallucinated turn drive an out-of-turn act.
+        let vlm = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": true,
+        });
+        let tmpl = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": false,
+        });
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("to_act"), "{err}");
+        // agreement is fine.
+        let tmpl_ok = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": true,
+        });
+        assert!(corroborate_vlm(&vlm, Some(&tmpl_ok), 0.0, None).is_ok());
     }
 }
 
@@ -7660,6 +7809,36 @@ mod vlm_control_tests {
             json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": false});
         assert!(matches!(
             verify_vlm_act(&before, &passed, &Move::Call, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_turn_ok_requires_positive_to_act() {
+        // state-drift gate: the vlm act path fires only on a frame that POSITIVELY shows hero's turn.
+        assert!(vlm_turn_ok(&json!({"to_act": true})).is_ok());
+        assert!(vlm_turn_ok(&json!({"to_act": false})).is_err());
+        assert!(vlm_turn_ok(&json!({})).is_err()); // absent/null → fail closed
+    }
+
+    #[test]
+    fn vlm_raise_needs_hero_bet_to_rise() {
+        // insufficient-action-verification: a RAISE is confirmed only when the hero's committed bet
+        // actually rises — a street change alone (board grew) while it is still hero's turn is NOT
+        // proof the raise committed.
+        let before = json!({"players": [{"id": "1", "bet": 2.0}], "board": ["3h"], "to_act": true});
+        let board_only = json!({
+            "players": [{"id": "1", "bet": 2.0}], "board": ["3h", "Kc", "Qc"], "to_act": true,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &board_only, &Move::RaiseTo(20.0), "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // the hero's bet rising IS proof.
+        let bet_rose =
+            json!({"players": [{"id": "1", "bet": 20.0}], "board": ["3h"], "to_act": true});
+        assert!(matches!(
+            verify_vlm_act(&before, &bet_rose, &Move::RaiseTo(20.0), "1"),
             VerifyOutcome::Advanced
         ));
     }

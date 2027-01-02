@@ -50,8 +50,11 @@ def money(ans):
     a = ans.strip().lower()
     if a.startswith(("none", "no ", "no.", "n/a", "-")) or a in ("none", "no", "", "0", "$0"):
         return None
-    m = re.search(r"\$?\s*(\d+(?:\.\d+)?)", a)
-    return float(m.group(1)) if m else None
+    # Prefer a $-anchored amount so a stray leading label number ("seat 3: $12.50" -> 12.50, not 3)
+    # never wins over the real chip value. Allow thousands commas. Fall back to the first bare number
+    # only when no $ is present. Corroboration in Rust still cross-checks this against the template.
+    m = re.search(r"\$\s*(\d[\d,]*(?:\.\d+)?)", a) or re.search(r"(\d[\d,]*(?:\.\d+)?)", a)
+    return float(m.group(1).replace(",", "")) if m else None
 
 
 def yes(ans):

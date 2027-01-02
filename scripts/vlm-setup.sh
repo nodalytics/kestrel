@@ -36,10 +36,15 @@ if [ ! -x "$PY" ]; then
   echo "creating venv at $VENV"
   python3 -m venv "$VENV"
 fi
-if ! "$PY" -c "import torch, transformers, qwen_vl_utils, PIL" >/dev/null 2>&1; then
+if ! "$PY" -c "import torch, transformers, qwen_vl_utils, accelerate, PIL" >/dev/null 2>&1; then
   echo "installing deps into $VENV"
   "$PY" -m pip install -q --upgrade pip
-  "$PY" -m pip install -q torch transformers qwen-vl-utils pillow
+  # Pinned to the versions validated on the lab (reproducibility + supply-chain: an unpinned
+  # transformers/qwen-vl-utils can change the model-loading code path, and trust_remote_code runs
+  # model-repo code — pair this with serve.py --revision to freeze the weights/code too). torch is
+  # pinned without the local +cuXXX tag so pip selects the right CUDA build for the host.
+  "$PY" -m pip install -q \
+    "torch==2.11.0" "transformers==5.27.1" "qwen-vl-utils==0.0.14" "accelerate==1.16.0" "pillow==13.0.0"
 fi
 
 # 2. model weights (idempotent: download only if not already cached)
