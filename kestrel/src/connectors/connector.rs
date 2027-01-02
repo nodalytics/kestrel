@@ -254,6 +254,52 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
                 url_host(url).unwrap_or_else(|| "a number model url that cannot be read".into()),
             );
         }
+        // a `reader.source: vlm` connector POSTs the captured frame + token to a sidecar: refuse a
+        // non-loopback endpoint at check/install time (not only at play), and disclose the host.
+        if tr
+            .get("reader")
+            .and_then(|r| r.get("source"))
+            .and_then(Value::as_str)
+            == Some("vlm")
+        {
+            let endpoint = tr
+                .get("reader")
+                .and_then(|r| r.get("endpoint"))
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807");
+            if !super::desktop::vlm_endpoint_is_loopback(endpoint) {
+                return Err(format!(
+                    "{}: transport.reader.endpoint must be a loopback http URL \
+                     (e.g. http://127.0.0.1:8807), got {endpoint:?}",
+                    c.name
+                ));
+            }
+            c.hosts
+                .push(url_host(endpoint).unwrap_or_else(|| "the vlm sidecar endpoint".into()));
+        }
+        // a `control.source: vlm` connector POSTs the captured frame + token to the grounder
+        // sidecar: same refusal + disclosure as the reader source above.
+        if tr
+            .get("control")
+            .and_then(|c| c.get("source"))
+            .and_then(Value::as_str)
+            == Some("vlm")
+        {
+            let endpoint = tr
+                .get("control")
+                .and_then(|c| c.get("endpoint"))
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807");
+            if !super::desktop::vlm_endpoint_is_loopback(endpoint) {
+                return Err(format!(
+                    "{}: transport.control.endpoint must be a loopback http URL \
+                     (e.g. http://127.0.0.1:8807), got {endpoint:?}",
+                    c.name
+                ));
+            }
+            c.hosts
+                .push(url_host(endpoint).unwrap_or_else(|| "the vlm grounder endpoint".into()));
+        }
     } else {
         let ws = value_str(tr, "websocket", "")?; // default worked out first, as the C++ argument is
         let base = value_str(tr, "base_url", &ws)?;

@@ -7,6 +7,8 @@ pub mod card_vision;
 pub mod codec_acpc;
 pub mod connector;
 pub mod desktop;
+#[cfg(feature = "vlm-reader")]
+pub mod desktop_vlm;
 pub mod digit_vision;
 pub mod gateway;
 pub mod gossip;
@@ -14,7 +16,7 @@ pub mod grind;
 pub mod hand_tracker;
 pub mod http;
 pub mod model_fetch;
-#[cfg(any(feature = "neural-reader", test))]
+#[cfg(any(feature = "neural-reader", feature = "vlm-reader", test))]
 pub(crate) mod number_read;
 pub use crate::core::json_util;
 pub mod observe_score;

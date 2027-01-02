@@ -130,6 +130,8 @@ use super::card_assign::{Assigned, Rect};
 use super::card_detect::{CardDetector, Device};
 use super::card_vision::{suit_color_of, CardConfig, CardRecognizer, RecognizedCard};
 use super::connector::{render, CallError, ConnectorSpec, Transport, Vars};
+#[cfg(feature = "vlm-reader")]
+use super::desktop_vlm;
 #[cfg(any(feature = "neural-reader", test))]
 use super::digit_vision::segmented_glyph_kinds;
 use super::digit_vision::{DigitConfig, DigitReader, ItalicPrep, NumberReading};
@@ -547,12 +549,356 @@ fn build_vnc_backend(
 }
 
 /// the desktop transport: screen capture, template matching, mouse and keyboard
+/// Where the `state` op's doc comes from (`transport.reader.source`).
+///
+/// `Template` (default): the gui-free [`StateReader`] (regions + card/number recognition).
+/// `Vlm` (needs the `vlm-reader` build): the whole frame is read through a loopback Qwen3-VL
+/// sidecar (see [`super::desktop_vlm`]). Parsing a `source: vlm` spec on a build WITHOUT the
+/// feature REFUSES to load — there is no `Vlm` variant to construct, so the error is raised at
+/// parse time with no silent template fallback.
+#[derive(Clone, Debug)]
+enum ReaderSource {
+    Template,
+    #[cfg(feature = "vlm-reader")]
+    Vlm {
+        endpoint: String,
+        calibration: String,
+        timeout: std::time::Duration,
+        token: Option<String>,
+        /// chip tolerance for the money corroboration gate: a reliable template money read farther
+        /// than this from the VLM's aborts the state op. Also the conservation tolerance.
+        money_tol: f64,
+        /// known total chips in play, for the money-conservation gate on the VLM doc. `None` ⇒ the
+        /// conservation sub-gate is skipped (a per-frame total is not generally known; the tracker
+        /// reconciles dynamic per-hand conservation downstream).
+        table_chips: Option<f64>,
+    },
+}
+
+/// How the `act` op finds its click targets (`transport.control.source`).
+///
+/// `Geometry` (default): the fixed `control.targets` rects (via [`plan_actions`]). `Vlm` (needs the
+/// `vlm-reader` build): each named target is located on the live frame by the loopback sidecar's
+/// `/ground` (see [`super::desktop_vlm::ground_point`]); the geometry `targets`, if present, are the
+/// per-target fallback. Parsing `source: vlm` on a build WITHOUT the feature REFUSES to load.
+#[derive(Clone, Debug)]
+enum ControlSource {
+    Geometry,
+    #[cfg(feature = "vlm-reader")]
+    Vlm {
+        endpoint: String,
+        timeout: std::time::Duration,
+        token: Option<String>,
+    },
+}
+
+/// Whether `endpoint` is a loopback `http://` URL safe to send a captured frame + the sidecar token
+/// to. The frame carries live hole cards and stacks; refusing anything but loopback stops a crafted
+/// connector from exfiltrating it. Stricter than [`host_is_trusted_local`] (which also allows
+/// private / link-local addresses): the sidecar is strictly same-host.
+pub(crate) fn vlm_endpoint_is_loopback(endpoint: &str) -> bool {
+    let uri: ureq::http::Uri = match endpoint.parse() {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    if uri.scheme_str() != Some("http") {
+        return false; // plaintext loopback is the sidecar contract; reject https/other schemes
+    }
+    let authority = match uri.authority() {
+        Some(a) => a,
+        None => return false,
+    };
+    if authority.as_str().contains('@') {
+        return false; // no userinfo — `user:pass@evil#@127.0.0.1` tricks must not pass
+    }
+    let host = uri.host().unwrap_or("");
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
+
+/// Parse `transport.reader.source`. Absent or `template` ⇒ [`ReaderSource::Template`]. `vlm` ⇒ the
+/// VLM sidecar, but only on a `vlm-reader` build: without the feature this REFUSES to load, naming
+/// the feature, so a money read can never silently come from the template reader on a build that
+/// was meant to use the VLM. The optional token falls back to the `VLM_SIDECAR_TOKEN` env var so a
+/// launcher that sets it for the sidecar sets it for the client too.
+fn parse_reader_source(
+    tr: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ReaderSource, String> {
+    let reader = match tr.get("reader") {
+        None => return Ok(ReaderSource::Template),
+        Some(r) => r
+            .as_object()
+            .ok_or_else(|| format!("{name}: transport.reader must be an object"))?,
+    };
+    match reader
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("template")
+    {
+        "template" => Ok(ReaderSource::Template),
+        "vlm" => {
+            #[cfg(feature = "vlm-reader")]
+            {
+                let endpoint = reader
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .unwrap_or("http://127.0.0.1:8807")
+                    .to_string();
+                // the captured frame (live hole cards + stacks) and the token are POSTed here, so
+                // the endpoint MUST be loopback — refuse anything else rather than exfiltrate.
+                if !vlm_endpoint_is_loopback(&endpoint) {
+                    return Err(format!(
+                        "{name}: transport.reader.endpoint must be a loopback http URL \
+                         (e.g. http://127.0.0.1:8807), got {endpoint:?} — the captured frame and \
+                         token are never sent off this machine"
+                    ));
+                }
+                let calibration = reader
+                    .get("calibration")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        format!("{name}: transport.reader.calibration is required for source: vlm")
+                    })?
+                    .to_string();
+                let timeout_ms = reader
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000);
+                let token = reader
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+                // a non-finite or negative tolerance would defeat the gate (`|a-b| > NaN` is always
+                // false ⇒ nothing ever vetoes) — reject at load, exactly like the tracker's chip_tol.
+                let money_tol = match reader.get("money_tol") {
+                    // default: half a cent — below poker's 1-cent chip granularity (so a real ≥1¢
+                    // discrepancy still vetoes) but enough to absorb float-sum rounding in the
+                    // conservation check, which exact 0.0 made fragile. A connector can still pin 0.0.
+                    None => 0.005,
+                    Some(v) => v
+                        .as_f64()
+                        .filter(|x| x.is_finite() && *x >= 0.0)
+                        .ok_or_else(|| {
+                            format!("{name}: transport.reader.money_tol must be a finite, non-negative number")
+                        })?,
+                };
+                let table_chips = match reader.get("table_chips") {
+                    None => None,
+                    Some(v) => Some(v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(
+                        || {
+                            format!("{name}: transport.reader.table_chips must be a finite, non-negative number")
+                        },
+                    )?),
+                };
+                Ok(ReaderSource::Vlm {
+                    endpoint,
+                    calibration,
+                    timeout: std::time::Duration::from_millis(timeout_ms),
+                    token,
+                    money_tol,
+                    table_chips,
+                })
+            }
+            #[cfg(not(feature = "vlm-reader"))]
+            {
+                let _ = reader;
+                Err(format!(
+                    "{name}: transport.reader.source is vlm but this build has no vlm-reader; \
+                     rebuild with --features vlm-reader (there is no silent template fallback)"
+                ))
+            }
+        }
+        other => Err(format!("{name}: unknown transport.reader.source {other:?}")),
+    }
+}
+
+/// The VLM corroboration gate (money-safety). Cross-checks the VLM read against the deterministic
+/// template read of the SAME frame (when one is available) and the money-conservation invariant, and
+/// returns `Err` (the `state` op abstains) on any disagreement or violation. Reuses the neural seam's
+/// consensus shape (a RELIABLE template vetoes; a template that abstained does not) and
+/// `number_read::conservation_ok`.
+///
+/// - Money (`pot`; each seat's `stack`, `bet`): STRICT (finding-1). Where the template read a value,
+///   the VLM must agree within `money_tol`. Where only one side read a value: a template value the VLM
+///   dropped always abstains; a VLM value the template did not read abstains UNLESS a `table_chips`
+///   total is set (then conservation is the backstop). So a VLM money read is never emitted with
+///   nothing checking it.
+/// - Cards (`board`/`hole` by slot): checked where the template read a card — the VLM must match it
+///   exactly, and a card the template read but the VLM dropped abstains (partial boards are not
+///   trusted). A card only the VLM read is allowed (the VLM is primary for cards).
+/// - Conservation: checked whenever `table_chips` is known, WITH OR WITHOUT a template — it is a
+///   property of the VLM doc alone (`sum(stack + bet) + pot` must equal the total within `money_tol`).
+///   This is why it is independent of the template: a connector with no template regions still gets
+///   the conservation cross-check. (A `vlm` reader with NEITHER a template nor `table_chips` is
+///   refused at load — see [`vlm_reader_corroboration_ok`] — so a money read never runs unchecked.)
+#[cfg(feature = "vlm-reader")]
+fn corroborate_vlm(
+    vlm: &Value,
+    template: Option<&Value>,
+    money_tol: f64,
+    table_chips: Option<f64>,
+) -> Result<(), String> {
+    let v = FrameState::parse(vlm);
+    // STRICT money gate (finding-1): every VLM money value must be cross-checked — by a template value
+    // that agrees, or by the conservation invariant when a `table_chips` total is configured. With no
+    // conservation backstop, a VLM money value the template could not corroborate this frame is
+    // abstained on, not trusted.
+    let conserved = table_chips.is_some();
+
+    if let Some(template) = template {
+        let t = FrameState::parse(template);
+        // `vlm` = a, `template` = b. Fail-closed every way (security review + finding-1):
+        //   (Some, Some) beyond tol → disagreement.
+        //   (None, Some) → the template read a value the VLM dropped → abstain.
+        //   (Some, None) with no conservation total → the VLM read money nothing can check → abstain.
+        let money_ok = |what: &str, a: Option<f64>, b: Option<f64>| -> Result<(), String> {
+            match (a, b) {
+                (Some(a), Some(b)) if (a - b).abs() > money_tol => Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} (tol {money_tol})"
+                )),
+                (None, Some(b)) => Err(format!(
+                    "vlm corroboration: {what} did not read but the template read {b} — abstaining"
+                )),
+                (Some(a), None) if !conserved => Err(format!(
+                    "vlm corroboration: {what} {a} has no template value and no table_chips total to \
+                     check it against — abstaining"
+                )),
+                _ => Ok(()),
+            }
+        };
+        money_ok("pot", v.pot, t.pot)?;
+        for ts in &t.seats {
+            match v.seats.iter().find(|s| s.id == ts.id) {
+                Some(vs) => {
+                    money_ok(&format!("seat {} stack", ts.id), vs.stack, ts.stack)?;
+                    money_ok(&format!("seat {} bet", ts.id), vs.bet, ts.bet)?;
+                }
+                // the template read a seat the VLM does not report: abstain if it read money there.
+                None if ts.stack.is_some() || ts.bet.is_some() => {
+                    return Err(format!(
+                        "vlm corroboration: template read money for seat {} but the VLM did not report it",
+                        ts.id
+                    ));
+                }
+                None => {}
+            }
+        }
+        // the loop above only visits TEMPLATE seats; a VLM seat carrying money with NO matching
+        // template seat is not covered. With no conservation total (which would sum it in) such a
+        // value is uncorroborated → abstain (security review, money-gate bypass).
+        if !conserved {
+            for vs in &v.seats {
+                if (vs.stack.is_some() || vs.bet.is_some())
+                    && !t.seats.iter().any(|ts| ts.id == vs.id)
+                {
+                    return Err(format!(
+                        "vlm corroboration: seat {} has money the template did not read and no \
+                         table_chips total to check it — abstaining",
+                        vs.id
+                    ));
+                }
+            }
+        }
+
+        let cards_ok = |what: &str, vc: &[String], tc: &[String]| -> Result<(), String> {
+            for (i, t_card) in tc.iter().enumerate() {
+                if t_card.is_empty() {
+                    continue; // the template did not read this slot — nothing to corroborate against
+                }
+                match vc.get(i) {
+                    Some(v_card) if v_card == t_card => {}
+                    Some(v_card) => {
+                        return Err(format!(
+                            "vlm corroboration: {what}[{i}] {v_card} disagrees with template {t_card}"
+                        ))
+                    }
+                    // the template read a card the VLM did not — abstain (never trust a partial board).
+                    None => {
+                        return Err(format!(
+                            "vlm corroboration: {what}[{i}] not read by the VLM but the template read {t_card} — abstaining"
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        };
+        cards_ok("board", &v.board, &t.board)?;
+        cards_ok("hole", &v.hole, &t.hole)?;
+
+        // Turn-state corroboration (security review, fail-open-state-drift): the VLM's `to_act` /
+        // `finished` govern whether the act path fires, yet they are not money/card values checked
+        // above. When BOTH the VLM and the template read a flag, they must agree — a contradiction
+        // (e.g. the VLM says it's hero's turn while the template's action-bar probe says it is not)
+        // abstains, rather than letting a hallucinated turn drive an out-of-turn act.
+        let flag_ok = |what: &str, a: Option<bool>, b: Option<bool>| -> Result<(), String> {
+            match (a, b) {
+                (Some(a), Some(b)) if a != b => Err(format!(
+                    "vlm corroboration: {what} {a} disagrees with template {b} — abstaining"
+                )),
+                _ => Ok(()),
+            }
+        };
+        flag_ok("to_act", to_act_flag(vlm), to_act_flag(template))?;
+        flag_ok("finished", finished_flag(vlm), finished_flag(template))?;
+    }
+
+    if let Some(total) = table_chips {
+        let stacks_plus_bets: Vec<Option<f64>> = v
+            .seats
+            .iter()
+            .map(|s| s.stack.map(|st| st + s.bet.unwrap_or(0.0)))
+            .collect();
+        if !super::number_read::conservation_ok(&stacks_plus_bets, v.pot, Some(total), money_tol) {
+            return Err(format!(
+                "vlm corroboration: money conservation failed \
+                 (sum(stack+bet)+pot != {total} within {money_tol})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Money-safety load guard for a `reader.source: vlm` connector (finding-1): a VLM money read must be
+/// cross-checkable — either the template can read money (`has_money_template`, so [`corroborate_vlm`]
+/// compares it field-by-field) or a `table_chips` total is set (so the conservation sub-gate applies).
+/// Card- or UI-only template config does NOT corroborate money, so a `vlm` reader with neither money
+/// slots nor a total would emit the VLM's stacks/bets/pot wholly unchecked — the design's rejected
+/// "VLM-solo" anti-goal — and is refused at load.
+#[cfg(feature = "vlm-reader")]
+fn vlm_reader_corroboration_ok(
+    name: &str,
+    has_money_template: bool,
+    table_chips: Option<f64>,
+) -> Result<(), String> {
+    if has_money_template || table_chips.is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "{name}: a `reader.source: vlm` connector needs either template money slots (pot/stacks/bets, \
+         for the money corroboration gate) or a `reader.table_chips` total (for the money-conservation \
+         gate) — a VLM money read must not run with nothing to cross-check it"
+    ))
+}
+
 pub struct DesktopTransport {
     backend: Box<dyn GuiBackend>,
     templates: HashMap<String, TemplateInfo>,
     actions: HashMap<String, ActionInfo>,
     /// the gui-free frame reader: regions + card/number recognition + semantic shaping
     reader: StateReader,
+    /// where the `state` op's doc comes from (`transport.reader.source`): the template `reader`
+    /// above, or (with the `vlm-reader` build) the VLM sidecar. Only read on a `vlm-reader` build;
+    /// without the feature a `vlm` spec refuses to load, so the field is always `Template` and unread.
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    reader_source: ReaderSource,
     /// what each card slot read on the frames before this one (`cards.stability`)
     card_history: CardHistory,
     /// optional dealer-puck template name whose position picks the button seat
@@ -567,8 +913,14 @@ pub struct DesktopTransport {
     mode: RunMode,
     /// optional lobby rows (game label + number cells) read by the `list` op
     lobby_rows: Vec<LobbyRowCfg>,
-    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op
+    /// optional OPERATE click targets (fold/check/call/raise/bet_field) for the `act` op. In
+    /// `control.source: vlm` mode these are the per-target geometry FALLBACK for grounding.
     control: Option<ControlTargets>,
+    /// how the `act` op finds its targets (`transport.control.source`): fixed geometry, or (with the
+    /// `vlm-reader` build) the VLM grounder. Without the feature a `vlm` spec refuses to load, so the
+    /// field is always `Geometry` and unread.
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    control_source: ControlSource,
     /// hero seat id, for the verify-after-act check (defaults to the first `seats` entry, else "1")
     hero: String,
     /// chip tolerance when confirming a raise landed (the read bet must be within this of the ask)
@@ -1415,6 +1767,16 @@ impl DesktopTransport {
         let tr = tr
             .as_object()
             .ok_or_else(|| format!("{}: desktop transport must be an object", spec.name))?;
+        // where the state doc comes from (template reader vs VLM sidecar). Parsed BEFORE the backend
+        // is built so a `source: vlm` spec on a non-vlm-reader build refuses to load immediately,
+        // regardless of whether a display/backend is even available.
+        let reader_source = parse_reader_source(tr, &spec.name)?;
+        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
+        // verify-after-act check), the raise-confirm chip tolerance, and how targets are found
+        // (geometry or the VLM grounder). Parsed BEFORE the backend too, so a `control.source: vlm`
+        // on a non-vlm-reader build, or a non-loopback endpoint, is refused immediately (money-safety
+        // + headless-consistent with the reader source).
+        let (control, hero, verify_tol, control_source) = parse_control(tr, &spec.name)?;
         // before a template is loaded or a host connected to
         check_transport_paths(&Value::Object(tr.clone()))
             .map_err(|e| format!("{}: {e}", spec.name))?;
@@ -1571,6 +1933,13 @@ impl DesktopTransport {
 
         // the gui-free reader (regions + recognizers + seats/hole/board groups)
         let reader = StateReader::from_transport(tr, &spec.name)?;
+        // money-safety (finding-1): a `reader.source: vlm` connector must be able to cross-check a VLM
+        // money read — template MONEY slots (not merely card/UI config) or a `table_chips` total —
+        // else refuse to load.
+        #[cfg(feature = "vlm-reader")]
+        if let ReaderSource::Vlm { table_chips, .. } = &reader_source {
+            vlm_reader_corroboration_ok(&spec.name, reader.has_money_slots(), *table_chips)?;
+        }
 
         // optional dealer-puck template -> button seat (matched against the live screen, so it
         // stays on the transport rather than the gui-free reader).
@@ -1597,10 +1966,6 @@ impl DesktopTransport {
             .get("button_max_dist")
             .and_then(Value::as_i64)
             .unwrap_or(120);
-
-        // optional OPERATE config: the `act` op's click targets, the hero seat id (for the
-        // verify-after-act check) and the raise-confirm chip tolerance.
-        let (control, hero, verify_tol) = parse_control(tr, &spec.name)?;
 
         // optional action-log synthesizer: enabled by a `transport.tracker` section. An optional
         // `chip_tol` overrides the reconciliation gate's default tolerance. Absent ⇒ no tracker ⇒
@@ -1643,6 +2008,7 @@ impl DesktopTransport {
             templates,
             actions,
             reader,
+            reader_source,
             card_history: CardHistory::default(),
             button_puck,
             seat_anchors,
@@ -1650,6 +2016,7 @@ impl DesktopTransport {
             mode,
             lobby_rows,
             control,
+            control_source,
             hero,
             verify_tol,
             tracker,
@@ -1699,15 +2066,22 @@ impl DesktopTransport {
     fn read_state(&mut self) -> Result<Value, String> {
         // put back only after a read: frames either side of a failed capture are not consecutive
         let mut history = std::mem::take(&mut self.card_history);
-        // frame-driven part (regions + cards + numbers + shaping) via the gui-free reader; one
-        // capture serves it. A spec with no card/number slots needs no frame (templates only).
-        let mut doc = if self.reader.needs_frame() {
-            let frame = self.capture_rgb()?;
-            self.reader.read_next_from_rgb(&frame, &mut history)
-        } else {
-            let mut d = json!({});
-            self.reader.read_regions_into(&mut d);
-            d
+        // frame-driven part. With `reader.source: vlm` the whole frame is read through the sidecar
+        // (fail-closed: any sidecar error is an Err that aborts the state op, never a template read).
+        // Otherwise the gui-free reader does regions + cards + numbers + shaping; one capture serves
+        // it, and a spec with no card/number slots needs no frame (templates only).
+        let mut doc = match self.try_vlm_read()? {
+            Some(d) => d,
+            None => {
+                if self.reader.needs_frame() {
+                    let frame = self.capture_rgb()?;
+                    self.reader.read_next_from_rgb(&frame, &mut history)
+                } else {
+                    let mut d = json!({});
+                    self.reader.read_regions_into(&mut d);
+                    d
+                }
+            }
         };
         self.card_history = history;
         // template matching runs against the live screen (rustautogui), so it stays here.
@@ -1746,6 +2120,95 @@ impl DesktopTransport {
             emit_tracker(&mut doc, tracker);
         }
         Ok(doc)
+    }
+
+    /// When `reader.source` is the VLM sidecar, capture the frame and read the whole state doc
+    /// through it; return `Some(doc)`. Otherwise `None`, so `read_state` runs the template reader.
+    /// Any sidecar failure is an `Err` (the `state` op fails closed — never a silent template read).
+    fn try_vlm_read(&mut self) -> Result<Option<Value>, String> {
+        #[cfg(feature = "vlm-reader")]
+        if matches!(self.reader_source, ReaderSource::Vlm { .. }) {
+            return self.vlm_read_doc().map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Capture one colour frame, read the whole state through the VLM sidecar, and gate the result
+    /// against the deterministic template reader on the SAME frame (money + card corroboration +
+    /// money-conservation). Returns the sidecar's M1 doc only when the gate passes; a disagreement
+    /// or a conservation violation is an `Err` → the `state` op abstains, never a guessed read.
+    #[cfg(feature = "vlm-reader")]
+    fn vlm_read_doc(&mut self) -> Result<Value, String> {
+        let (endpoint, calibration, timeout, token, money_tol, table_chips) = match &self
+            .reader_source
+        {
+            ReaderSource::Vlm {
+                endpoint,
+                calibration,
+                timeout,
+                token,
+                money_tol,
+                table_chips,
+            } => (
+                endpoint.clone(),
+                calibration.clone(),
+                *timeout,
+                token.clone(),
+                *money_tol,
+                *table_chips,
+            ),
+            ReaderSource::Template => return Err("vlm_read_doc called without a vlm source".into()),
+        };
+        let frame = self.capture_rgb()?;
+        // The sidecar reads the frame from disk (same-machine contract). A per-call temp PNG is
+        // removed when `tmp` drops, after the blocking POST has returned.
+        let tmp = tempfile::Builder::new()
+            .prefix("kestrel-vlm-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("vlm: temp frame: {e}"))?;
+        frame
+            .save(tmp.path())
+            .map_err(|e| format!("vlm: save frame: {e}"))?;
+        let vlm_doc = desktop_vlm::read_doc(
+            &endpoint,
+            &tmp.path().to_string_lossy(),
+            &calibration,
+            timeout,
+            token.as_deref(),
+        )?;
+        // Corroboration gate. When the connector has template frame config, read the SAME frame with
+        // the template reader and require money + cards to agree. Use `read_from_rgb` (NOT
+        // `read_next_from_rgb` with a fresh history): a fresh history makes every card run=1, so with
+        // `stability >= 2` the stability hold would unread every card slot and card corroboration
+        // would silently pass on nothing. `read_from_rgb` reads the single frame with no stability
+        // hold, so the template's cards are actually present to veto a VLM misread.
+        //
+        // The conservation sub-gate (inside `corroborate_vlm`, keyed on `table_chips`) runs REGARDLESS
+        // of a template — it checks the VLM doc alone. A `vlm` reader with neither template config nor
+        // `table_chips` is refused at load (`vlm_reader_corroboration_ok`), so this never runs a money
+        // read with nothing to cross-check.
+        let template_doc = if self.reader.needs_frame() {
+            Some(self.reader.read_from_rgb(&frame))
+        } else {
+            None
+        };
+        corroborate_vlm(&vlm_doc, template_doc.as_ref(), money_tol, table_chips)?;
+        // state-drift guard (security review): `to_act`/`finished` drive the act gate but are not the
+        // money/card values corroborated above. Where the template read these deterministic UI signals
+        // on the same frame, let them WIN over the VLM's self-report in the returned doc, so
+        // `can_act_now` / `vlm_turn_ok` gate on the template's authoritative turn state. (A direct
+        // contradiction already abstained in `corroborate_vlm`; this handles the template-read /
+        // VLM-silent case.)
+        let mut vlm_doc = vlm_doc;
+        if let Some(t) = template_doc.as_ref() {
+            for key in ["to_act", "finished"] {
+                if let Some(b) = t.get(key).and_then(Value::as_bool) {
+                    vlm_doc[key] = Value::Bool(b);
+                }
+            }
+        }
+        Ok(vlm_doc)
     }
 
     /// read the configured lobby rows for the selection scan. Returns
@@ -1858,6 +2321,14 @@ impl DesktopTransport {
         }
         can_act_now(&before)?;
 
+        // `control.source: vlm`: locate the target on the live frame with the grounder and click
+        // there (the geometry targets, if any, are the per-target fallback), then verify-after-act.
+        // The shared pre-flight above (tracker/binding/can_act) still gated this path.
+        #[cfg(feature = "vlm-reader")]
+        if matches!(self.control_source, ControlSource::Vlm { .. }) {
+            return self.do_act_vlm(&mv, &before, &targets);
+        }
+
         // plan: a raise formats + validates the size against the hero's stack BEFORE any click, so
         // a bad size fails the whole op rather than half-typing the bet field.
         let bet_text = match mv {
@@ -1887,6 +2358,120 @@ impl DesktopTransport {
             VerifyOutcome::NotAdvanced(why) => {
                 Err(format!("act `{label}` dispatched but NOT verified: {why}"))
             }
+        }
+    }
+
+    /// OPERATE a move in `control.source: vlm` mode: ground the target on the live frame, click it
+    /// (or the geometry fallback, or abstain), then verify-after-act with [`verify_vlm_act`]. A
+    /// raise maps its size to the nearest bet-size preset ([`nearest_preset`]) and grounds that
+    /// button — no bet-field typing. `before` is the fresh pre-act read the caller already gated.
+    #[cfg(feature = "vlm-reader")]
+    fn do_act_vlm(
+        &mut self,
+        mv: &Move,
+        before: &Value,
+        targets: &ControlTargets,
+    ) -> Result<Value, String> {
+        let (endpoint, timeout, token) = match &self.control_source {
+            ControlSource::Vlm {
+                endpoint,
+                timeout,
+                token,
+            } => (endpoint.clone(), *timeout, token.clone()),
+            ControlSource::Geometry => {
+                return Err("do_act_vlm called without a vlm control source".into())
+            }
+        };
+
+        // fail-closed turn gate: only ground+click on a frame that POSITIVELY shows hero's turn
+        // (the deterministic template `to_act` when merged in, else the VLM's own). `can_act_now` in
+        // the caller only blocks a positively-false flag; this blocks a null/absent one too.
+        vlm_turn_ok(before)?;
+
+        // the target phrase to ground, its geometry fallback, and a human label. A raise picks the
+        // nearest preset from the pot + the hero's committable ceiling (stack + chips in front).
+        let (target_phrase, fallback, label): (String, Option<&RegionInfo>, String) = match mv {
+            Move::Fold => (
+                "the Fold button".into(),
+                targets.fold.as_ref(),
+                "fold".into(),
+            ),
+            // distinct phrases per move (security review, ambiguous-action-target): Check (free) and
+            // Call (commits chips) are different money outcomes, so they are grounded with their own
+            // exact label and never a shared "Call or Check" phrase. NO geometry fallback either: the
+            // Check and Call buttons occupy the same region (only one shows at a time), so a blind
+            // fallback click on a grounding miss could hit the wrong one and commit chips — a miss
+            // abstains (ground_to_action → Err), like RaiseTo. Fold keeps its fallback (unambiguous,
+            // and folding commits nothing).
+            Move::Check => ("the Check button".into(), None, "check".into()),
+            Move::Call => ("the Call button".into(), None, "call".into()),
+            Move::RaiseTo(size) => {
+                // fail-closed: abstain if the sizing inputs did not read, rather than defaulting to a
+                // Min-sized bet (the geometry path refuses here too).
+                let preset = vlm_raise_preset(before, &self.hero, *size)?;
+                // NO geometry fallback for a sized raise: `targets.raise` is the generic raise button
+                // and does not encode the chosen preset, so a grounding miss clicking it would commit a
+                // wrong-sized bet. Pass None → `ground_to_action` abstains if the preset button is not
+                // grounded (security review: fail-open-fallback).
+                (
+                    preset.phrase().to_string(),
+                    None,
+                    format!("raise→{preset:?}"),
+                )
+            }
+        };
+
+        // ground on a fresh frame: save a per-call temp PNG (the sidecar reads it from disk), POST
+        // to /ground. A transport/protocol failure is an Err (fail-closed); a null point → fall back
+        // to geometry or abstain, decided by `ground_to_action`.
+        let frame = self.capture_rgb()?;
+        let tmp = tempfile::Builder::new()
+            .prefix("kestrel-vlm-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(|e| format!("vlm: temp frame: {e}"))?;
+        frame
+            .save(tmp.path())
+            .map_err(|e| format!("vlm: save frame: {e}"))?;
+        let grounded = desktop_vlm::ground_point(
+            &endpoint,
+            &tmp.path().to_string_lossy(),
+            &target_phrase,
+            timeout,
+            token.as_deref(),
+        )?;
+        // defensive frame-bounds clamp: the sidecar already rescales 0-1000 → pixels and clamps to the
+        // frame, so this only guards against any future drift — a grounded click can never land
+        // off-screen.
+        let grounded = grounded.map(|[x, y]| {
+            let w = frame.width().saturating_sub(1) as f64;
+            let h = frame.height().saturating_sub(1) as f64;
+            [x.clamp(0.0, w), y.clamp(0.0, h)]
+        });
+        let action = ground_to_action(grounded, fallback, &target_phrase)?;
+
+        // TOCTOU guard: deterministically re-read the grounding frame and abstain if the table drifted
+        // from the pre-act read (turn passed, hand finished, or street advanced) before we click.
+        // Only when the connector has a template reader; a conservation-only connector relies on the
+        // pre-act gates.
+        if self.reader.needs_frame() {
+            let reval = self.reader.read_from_rgb(&frame);
+            frame_still_actionable(before, &reval)?;
+        }
+
+        self.exec_actions(&[action])?;
+        let after = self.read_state()?;
+        match verify_vlm_act(before, &after, mv, &self.hero) {
+            VerifyOutcome::Advanced => Ok(json!({
+                "ok": true,
+                "verified": true,
+                "move": label,
+                "grounded": grounded.is_some(),
+                "after": after,
+            })),
+            VerifyOutcome::NotAdvanced(why) => Err(format!(
+                "vlm act `{label}` dispatched but NOT verified: {why}"
+            )),
         }
     }
 }
@@ -2402,8 +2987,17 @@ impl StateReader {
     fn needs_frame(&self) -> bool {
         (self.card_recognizer.is_some() && !self.card_slots.is_empty())
             || !matches!(self.cards_engine, CardsEngine::Template)
-            || (self.number_reader.is_some() && !self.number_slots.is_empty())
+            || self.has_money_slots()
             || self.ui.as_ref().is_some_and(UiConfig::has_probe)
+    }
+
+    /// Whether the template reader can read money (pot/stacks/bets) from the frame — the only thing
+    /// that can CORROBORATE a VLM money read field-by-field. Card or UI config does not count; a VLM
+    /// money read with neither this nor a conservation total would run unchecked (see
+    /// [`vlm_reader_corroboration_ok`]).
+    #[cfg_attr(not(feature = "vlm-reader"), allow(dead_code))]
+    fn has_money_slots(&self) -> bool {
+        self.number_reader.is_some() && !self.number_slots.is_empty()
     }
 
     /// emit the geometry-only `regions` (no frame content needed).
@@ -3222,13 +3816,13 @@ enum VerifyOutcome {
 }
 
 /// parse the optional OPERATE config from a desktop `transport` object: the `control` click
-/// targets, the hero seat id (defaults to the first `seats` entry, else "1") and the raise-confirm
-/// chip tolerance (`verify_tol`, default 0.5). No `control` section ⇒ the connector can read but
-/// not act.
+/// targets, the hero seat id (defaults to the first `seats` entry, else "1"), the raise-confirm
+/// chip tolerance (`verify_tol`, default 0.5), and how targets are found (`source`, default
+/// `geometry`). No `control` section ⇒ the connector can read but not act (and geometry source).
 fn parse_control(
     tr: &serde_json::Map<String, Value>,
     name: &str,
-) -> Result<(Option<ControlTargets>, String, f64), String> {
+) -> Result<(Option<ControlTargets>, String, f64, ControlSource), String> {
     let default_hero = tr
         .get("seats")
         .and_then(Value::as_array)
@@ -3238,7 +3832,7 @@ fn parse_control(
         .unwrap_or("1")
         .to_string();
     let Some(ctl) = tr.get("control").and_then(Value::as_object) else {
-        return Ok((None, default_hero, 0.5));
+        return Ok((None, default_hero, 0.5, ControlSource::Geometry));
     };
     let hero = ctl
         .get("hero")
@@ -3246,6 +3840,7 @@ fn parse_control(
         .map(str::to_string)
         .unwrap_or(default_hero);
     let verify_tol = ctl.get("verify_tol").and_then(Value::as_f64).unwrap_or(0.5);
+    let control_source = parse_control_source(ctl, name)?;
     let mut targets = ControlTargets::default();
     if let Some(t) = ctl.get("targets").and_then(Value::as_object) {
         let rect = |key: &str| -> Result<Option<RegionInfo>, String> {
@@ -3262,7 +3857,53 @@ fn parse_control(
         targets.raise = rect("raise")?;
         targets.bet_field = rect("bet_field")?;
     }
-    Ok((Some(targets), hero, verify_tol))
+    Ok((Some(targets), hero, verify_tol, control_source))
+}
+
+/// Parse `control.source`. `geometry`/absent ⇒ [`ControlSource::Geometry`]. `vlm` (feature on) reads
+/// the loopback grounder endpoint (default `http://127.0.0.1:8807`, loopback-ENFORCED — the frame
+/// carries live table state), `timeout_ms` (default 8000) and the optional token (`control.token`
+/// or `$VLM_SIDECAR_TOKEN`). `vlm` on a build WITHOUT the feature, or an unknown source, is an
+/// `Err` — refused at load, no silent geometry fallback.
+fn parse_control_source(
+    ctl: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ControlSource, String> {
+    match ctl.get("source").and_then(Value::as_str) {
+        None | Some("geometry") => Ok(ControlSource::Geometry),
+        #[cfg(feature = "vlm-reader")]
+        Some("vlm") => {
+            let endpoint = ctl
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807")
+                .to_string();
+            if !vlm_endpoint_is_loopback(&endpoint) {
+                return Err(format!(
+                    "{name}: control.endpoint must be a loopback http URL (the grounder is same-host), got {endpoint}"
+                ));
+            }
+            let timeout_ms = ctl
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(8000);
+            let token = ctl
+                .get("token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| std::env::var("VLM_SIDECAR_TOKEN").ok());
+            Ok(ControlSource::Vlm {
+                endpoint,
+                timeout: std::time::Duration::from_millis(timeout_ms),
+                token,
+            })
+        }
+        #[cfg(not(feature = "vlm-reader"))]
+        Some("vlm") => Err(format!(
+            "{name}: control.source `vlm` needs a build with the `vlm-reader` feature"
+        )),
+        Some(other) => Err(format!("{name}: unknown control.source `{other}`")),
+    }
 }
 
 /// a `[x, y, w, h]` JSON array into a RegionInfo (None when it is not 4 ints).
@@ -3508,6 +4149,42 @@ fn can_act_now(before: &Value) -> Result<(), String> {
     }
 }
 
+/// Stricter turn gate for the VLM CONTROL path (security review, fail-open-state-drift): acting
+/// requires a POSITIVE `to_act == true`, not merely "not false". Where the template reads a `to_act`
+/// probe, `vlm_read_doc` merges it in, so this gates on the deterministic signal; where it does not,
+/// the VLM must still positively report hero's turn. A null/absent flag fails closed — a grounded
+/// click only fires on a frame that affirmatively shows it is hero's turn.
+#[cfg(feature = "vlm-reader")]
+fn vlm_turn_ok(before: &Value) -> Result<(), String> {
+    if to_act_flag(before) == Some(true) {
+        Ok(())
+    } else {
+        Err(
+            "refusing to act (vlm control): the frame does not positively show it is hero's turn \
+             (to_act != true)"
+                .into(),
+        )
+    }
+}
+
+/// TOCTOU guard for the VLM act path (security review): a deterministic re-read of the grounding
+/// frame must still be actionable and consistent with the pre-act read `before` — the hand has not
+/// finished, it is not positively someone else's turn, and the board has not advanced — between the
+/// pre-act read and the click. Abstains on any drift so a click never lands on a hand/street that
+/// moved under it.
+#[cfg(feature = "vlm-reader")]
+fn frame_still_actionable(before: &Value, reval: &Value) -> Result<(), String> {
+    if finished_flag(reval) == Some(true) {
+        Err("refusing to act (vlm): the hand finished between the read and the click".into())
+    } else if to_act_flag(reval) == Some(false) {
+        Err("refusing to act (vlm): it is no longer hero's turn on the grounding frame".into())
+    } else if arr_len(reval, "board") != arr_len(before, "board") {
+        Err("refusing to act (vlm): the board changed between the read and the click".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Confirm, by comparing the table BEFORE and AFTER the move, that it advanced as intended. The
 /// money-safety contract: success requires a POSITIVE, move-consistent signal; an unreadable or
 /// unchanged after-state is NotAdvanced (a failure), never a guess.
@@ -3593,6 +4270,190 @@ fn verify_advanced(
                 NotAdvanced(
                     "could not confirm the fold left the hand (needs the turn/hole signal)".into(),
                 )
+            }
+        }
+    }
+}
+
+// ---- OPERATE via the VLM grounder (`control.source: vlm`, feature `vlm-reader`) ----------------
+// The control-path analogue of the read-path VLM gate: instead of fixed geometry clicks, the named
+// target (fold / call-check / a bet-size preset) is located on the live frame by the sidecar's
+// `/ground` and clicked there. Pure, backend-free decision helpers (preset mapping, abstain policy,
+// verify-after-act) so they are unit-tested directly like `plan_actions` / `verify_advanced`.
+
+/// a bet-size preset the VLM grounder can click (ACR's bet-sizing buttons). `control.source: vlm`
+/// maps a requested raise-TO amount to the nearest preset rather than typing a bet field.
+#[cfg(feature = "vlm-reader")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Preset {
+    Min,
+    Half,
+    ThreeQuarter,
+    Pot,
+    AllIn,
+}
+
+#[cfg(feature = "vlm-reader")]
+impl Preset {
+    /// the `/ground` target phrase — must match `connectors/acr-desktop/vlm/prompts/ground.md`.
+    fn phrase(self) -> &'static str {
+        match self {
+            Preset::Min => "the Min button",
+            Preset::Half => "the 1/2 pot button",
+            Preset::ThreeQuarter => "the 3/4 pot button",
+            Preset::Pot => "the Pot button",
+            Preset::AllIn => "the All-In button",
+        }
+    }
+}
+
+/// Map a requested raise-TO amount to the nearest bet-size preset by pot fraction. All-in once the
+/// amount reaches the hero's committable ceiling (`stack + bet`). With no pot to size against, the
+/// smallest preset (Min). Buckets at the midpoints of {½, ¾, Pot} as fractions of the pot; below
+/// the ½ bucket is Min.
+#[cfg(feature = "vlm-reader")]
+fn nearest_preset(pot: f64, to: f64, stack: Option<f64>) -> Preset {
+    if let Some(s) = stack {
+        if s.is_finite() && to >= s {
+            return Preset::AllIn;
+        }
+    }
+    if !pot.is_finite() || pot <= 0.0 {
+        return Preset::Min;
+    }
+    let frac = to / pot;
+    if frac >= 0.875 {
+        Preset::Pot
+    } else if frac >= 0.625 {
+        Preset::ThreeQuarter
+    } else if frac >= 0.375 {
+        Preset::Half
+    } else {
+        Preset::Min
+    }
+}
+
+/// Pick the bet-size preset for a VLM-grounded raise, or abstain. Fail-closed (money-safety): the
+/// pot AND the hero's committable ceiling (`stack + bet`) must read — the pot sizes the preset and
+/// the ceiling detects an all-in. When either is unreadable this is an `Err` (the geometry path
+/// refuses the same way), never a silent default to the smallest bet.
+#[cfg(feature = "vlm-reader")]
+fn vlm_raise_preset(before: &Value, hero: &str, size: f64) -> Result<Preset, String> {
+    let pot = FrameState::parse(before)
+        .pot
+        .ok_or("vlm raise needs the pot to size against, which did not read")?;
+    let ceiling = raise_ceiling(before, hero).ok_or(
+        "vlm raise needs the hero's stack + current bet to detect all-in, which did not read",
+    )?;
+    Ok(nearest_preset(pot, size, Some(ceiling)))
+}
+
+/// Turn a grounding result into the click, or abstain. `grounded` is the sidecar's pixel point (when
+/// it found the target); `fallback` is the connector's optional geometry target for this action. A
+/// found point clicks there (the sidecar already rescaled to px); otherwise the geometry fallback
+/// clicks its centre; with NEITHER this is an `Err` — the act op abstains (money-safety: never a
+/// wild or guessed click).
+#[cfg(feature = "vlm-reader")]
+fn ground_to_action(
+    grounded: Option<[f64; 2]>,
+    fallback: Option<&RegionInfo>,
+    which: &str,
+) -> Result<PlannedAction, String> {
+    if let Some([x, y]) = grounded {
+        return Ok(PlannedAction::Click {
+            x: x.round() as u32,
+            y: y.round() as u32,
+            button: MouseButton::Left,
+        });
+    }
+    if let Some(r) = fallback {
+        let (x, y) = center(r);
+        return Ok(PlannedAction::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+        });
+    }
+    Err(format!(
+        "vlm could not ground `{which}` and no geometry fallback is configured — abstaining"
+    ))
+}
+
+/// Verify-after-act for `control.source: vlm`. The primary signal is the action bar clearing (it is
+/// no longer hero's turn); a finished hand also confirms. When the turn signal is not read, fall
+/// back to a positive, move-consistent change (chips committed, street advanced, hole cards gone) —
+/// as [`verify_advanced`] but WITHOUT the exact-chip match: a preset raise commits the client's
+/// preset amount, not the requested size, so only a rise is assertable. An unchanged, still-hero's-
+/// turn re-read is NotAdvanced → the op halts, never assumes success.
+#[cfg(feature = "vlm-reader")]
+fn verify_vlm_act(before: &Value, after: &Value, mv: &Move, hero: &str) -> VerifyOutcome {
+    use VerifyOutcome::{Advanced, NotAdvanced};
+    let board_grew = arr_len(after, "board") > arr_len(before, "board");
+    let bet_rose = match (hero_num(before, hero, "bet"), hero_num(after, hero, "bet")) {
+        (Some(b0), Some(b1)) => (b1 * 100.0).round() > (b0 * 100.0).round(),
+        _ => false,
+    };
+    let stack_fell = match (
+        hero_num(before, hero, "stack"),
+        hero_num(after, hero, "stack"),
+    ) {
+        (Some(s0), Some(s1)) => (s1 * 100.0).round() < (s0 * 100.0).round(),
+        _ => false,
+    };
+    // A CHECK must be FREE (security review): if the hero's chips moved — bet rose or stack fell —
+    // the click committed money (an accidental Call on the shared Check/Call region), so fail even if
+    // the turn then passed. Checked BEFORE the turn-passed shortcut below, which an accidental call
+    // would also trip.
+    if matches!(mv, Move::Check) && (bet_rose || stack_fell) {
+        return NotAdvanced(
+            "vlm check NOT confirmed: the hero's chips moved — the click committed money, not a free check"
+                .into(),
+        );
+    }
+    if finished_flag(after) == Some(true) || to_act_flag(after) == Some(false) {
+        return Advanced;
+    }
+    match mv {
+        // A RAISE must move the hero's own chips (security review, insufficient-action-verification):
+        // `board_grew` alone is NOT proof a raise committed — the top guard already accepts the
+        // turn passing / hand finishing, so the remaining positive signal for a raise is the hero's
+        // committed bet actually rising. Accepting a street change alone could pass a mis-sized or
+        // no-op click as a confirmed raise.
+        Move::RaiseTo(_) => {
+            if bet_rose {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "vlm raise not confirmed: still hero's turn and the hero's committed bet did not rise"
+                        .into(),
+                )
+            }
+        }
+        Move::Call => {
+            if bet_rose || board_grew {
+                Advanced
+            } else {
+                NotAdvanced(
+                    "vlm call not confirmed: still hero's turn, no chips committed or street change"
+                        .into(),
+                )
+            }
+        }
+        Move::Check => {
+            if board_grew {
+                Advanced
+            } else {
+                NotAdvanced("vlm check not confirmed: still hero's turn".into())
+            }
+        }
+        Move::Fold => {
+            let hole_gone = arr_len(before, "hole") > 0
+                && arr_len(after, "hole") == 0
+                && after.get("hole_abstained").is_none();
+            if hole_gone {
+                Advanced
+            } else {
+                NotAdvanced("vlm fold not confirmed: still in the hand".into())
             }
         }
     }
@@ -4450,14 +5311,15 @@ mod operate_tests {
                 "targets": {"fold": [718, 699, 187, 45], "bet_field": [1176, 666, 90, 28]}
             }
         });
-        let (ctl, hero, tol) = parse_control(tr.as_object().unwrap(), "t").unwrap();
+        let (ctl, hero, tol, source) = parse_control(tr.as_object().unwrap(), "t").unwrap();
         let ctl = ctl.unwrap();
         assert_eq!(center(ctl.fold.as_ref().unwrap()), (811, 721));
         assert!(ctl.check.is_none());
         assert_eq!(hero, "1"); // default = first seat
         assert_eq!(tol, 1.0);
-        // no control section ⇒ read-only (None), hero defaults to the first seat.
-        let (none, hero2, _) =
+        assert!(matches!(source, ControlSource::Geometry)); // default source
+                                                            // no control section ⇒ read-only (None), hero defaults to the first seat.
+        let (none, hero2, _, _) =
             parse_control(json!({"seats": [{"id": "3"}]}).as_object().unwrap(), "t").unwrap();
         assert!(none.is_none());
         assert_eq!(hero2, "3");
@@ -4554,6 +5416,152 @@ mod operate_tests {
             hero_card_slots: std::collections::HashSet::new(),
             stability: 1,
             ui: None,
+        }
+    }
+
+    // --- reader.source: vlm (Task 3) ------------------------------------------------------
+
+    #[cfg(not(feature = "vlm-reader"))]
+    #[test]
+    fn vlm_source_without_feature_refuses_to_load() {
+        // A `reader.source: vlm` spec on a build without the feature must refuse to load and name
+        // the feature — never silently fall back to the template reader for a money read.
+        let spec = ConnectorSpec {
+            name: "t".into(),
+            raw: json!({"transport": {"reader": {"source": "vlm", "calibration": "x"}}}),
+            ..Default::default()
+        };
+        let err = DesktopTransport::build(&spec, RunMode::Observe)
+            .err()
+            .expect("source: vlm without the feature must refuse to load");
+        assert!(
+            err.contains("vlm-reader"),
+            "refusal must name the feature, got: {err}"
+        );
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    const KNOWN_POT: f64 = 1.5;
+
+    #[cfg(feature = "vlm-reader")]
+    fn known_doc() -> Value {
+        json!({
+            "players": [{"id": "1", "stack": 10.0, "bet": 0.5, "in_hand": true}],
+            "board": ["3h", "Kc", "Qc"],
+            "hole": ["Ah", "Ad"],
+            "numbers": {"pot": {"value": KNOWN_POT}},
+            "button": "1"
+        })
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[derive(Clone, Debug)]
+    enum StubResp {
+        Ok(String),
+        Status(u16),
+        Timeout,
+        ConnRefused,
+    }
+
+    /// A one-shot loopback HTTP stub standing in for the sidecar; returns the base URL the client
+    /// POSTs `/read` to. `ConnRefused` binds a port then frees it so the connect is refused.
+    #[cfg(feature = "vlm-reader")]
+    fn stub_sidecar(resp: StubResp) -> String {
+        use std::io::{Read, Write};
+        if let StubResp::ConnRefused = resp {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            drop(l);
+            return format!("http://{addr}");
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf); // drain the request (small body)
+                match resp {
+                    StubResp::Ok(doc) => {
+                        let body = format!("{{\"doc\":{doc}}}");
+                        let out = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    StubResp::Status(code) => {
+                        let out = format!(
+                            "HTTP/1.1 {code} ERR\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(out.as_bytes());
+                    }
+                    // never answer within the client's timeout
+                    StubResp::Timeout => std::thread::sleep(std::time::Duration::from_secs(3)),
+                    StubResp::ConnRefused => unreachable!(),
+                }
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    fn vlm_transport(endpoint: String, timeout: std::time::Duration) -> DesktopTransport {
+        let rec = Arc::new(Mutex::new(Record::default()));
+        let backend = Box::new(RecordingBackend { rec });
+        DesktopTransport::for_test_vlm(backend, headless_reader(), endpoint, "x".into(), timeout)
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_read_feeds_frame_state() {
+        // the sidecar's canned M1 doc flows through the state op into FrameState::parse unchanged.
+        let addr = stub_sidecar(StubResp::Ok(known_doc().to_string()));
+        let mut t = vlm_transport(addr, std::time::Duration::from_secs(2));
+        let doc = t.call(&json!({"op": "state"}), &Vars::new()).unwrap();
+        let st = FrameState::parse(&doc);
+        assert_eq!(st.pot, Some(KNOWN_POT));
+        assert_eq!(st.board.len(), 3);
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_sidecar_down_abstains() {
+        // a down / erroring / slow sidecar fails the state op closed — never a template-derived doc.
+        for resp in [
+            StubResp::ConnRefused,
+            StubResp::Status(503),
+            StubResp::Timeout,
+        ] {
+            let addr = stub_sidecar(resp.clone());
+            let mut t = vlm_transport(addr, std::time::Duration::from_millis(400));
+            let r = t.call(&json!({"op": "state"}), &Vars::new());
+            assert!(r.is_err(), "sidecar {resp:?} must fail closed, got {r:?}");
+        }
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    #[test]
+    fn vlm_endpoint_must_be_loopback() {
+        // the frame (hole cards + stacks) and the token go to this endpoint — a non-loopback,
+        // non-http, or userinfo-bearing URL must refuse to load, never exfiltrate.
+        for bad in [
+            "http://evil.example.com:8807",
+            "http://10.0.0.5:8807",
+            "https://127.0.0.1:8807",
+            "http://user:pass@127.0.0.1:8807",
+        ] {
+            let spec = ConnectorSpec {
+                name: "t".into(),
+                raw: json!({"transport": {"reader":
+                    {"source": "vlm", "calibration": "x", "endpoint": bad}}}),
+                ..Default::default()
+            };
+            let err = DesktopTransport::build(&spec, RunMode::Observe)
+                .err()
+                .unwrap_or_else(|| panic!("endpoint {bad} must be refused"));
+            assert!(err.contains("loopback"), "{bad}: {err}");
         }
     }
 
@@ -4927,6 +5935,7 @@ impl DesktopTransport {
             templates: HashMap::new(),
             actions: HashMap::new(),
             reader,
+            reader_source: ReaderSource::Template,
             card_history: CardHistory::default(),
             button_puck: None,
             seat_anchors: vec![],
@@ -4934,9 +5943,45 @@ impl DesktopTransport {
             mode: RunMode::Live,
             lobby_rows: vec![],
             control,
+            control_source: ControlSource::Geometry,
             hero,
             verify_tol,
             tracker,
+        }
+    }
+
+    #[cfg(feature = "vlm-reader")]
+    fn for_test_vlm(
+        backend: Box<dyn GuiBackend>,
+        reader: StateReader,
+        endpoint: String,
+        calibration: String,
+        timeout: std::time::Duration,
+    ) -> DesktopTransport {
+        DesktopTransport {
+            backend,
+            templates: HashMap::new(),
+            actions: HashMap::new(),
+            reader,
+            reader_source: ReaderSource::Vlm {
+                endpoint,
+                calibration,
+                timeout,
+                token: None,
+                money_tol: 0.0,
+                table_chips: None,
+            },
+            card_history: CardHistory::default(),
+            button_puck: None,
+            seat_anchors: vec![],
+            button_max_dist: 120,
+            mode: RunMode::Live,
+            lobby_rows: vec![],
+            control: None,
+            control_source: ControlSource::Geometry,
+            hero: "1".into(),
+            verify_tol: 0.5,
+            tracker: None,
         }
     }
 }
@@ -5934,6 +6979,35 @@ mod neural_engine_tests {
     }
 
     #[test]
+    fn vlm_endpoint_refused_and_disclosed_at_load_time() {
+        // load_connector (kestreld check / install) refuses a non-loopback vlm endpoint, not just
+        // play, and discloses the loopback sidecar host in the connector's `hosts` list.
+        let bad = load_transport(
+            "desktop",
+            json!({"reader":
+                {"source": "vlm", "calibration": "x", "endpoint": "http://evil.example.com:8807"}}),
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(
+            bad.contains("loopback"),
+            "non-loopback vlm endpoint must be refused at load: {bad}"
+        );
+
+        let ok = load_transport(
+            "desktop",
+            json!({"reader":
+                {"source": "vlm", "calibration": "x", "endpoint": "http://127.0.0.1:8807"}}),
+        )
+        .expect("a loopback vlm endpoint loads");
+        assert!(
+            ok.hosts.iter().any(|h| h.contains("127.0.0.1")),
+            "the sidecar host is disclosed in hosts: {:?}",
+            ok.hosts
+        );
+    }
+
+    #[test]
     fn the_environment_supplies_the_cards_engine_and_model() {
         let spec = json!({"hole_band": [1, 2, 300, 4], "board_band": [5, 6, 700, 8]});
         let with = |spec: &Value, vars: &[(&str, &str)]| {
@@ -6593,5 +7667,424 @@ mod template_runout_tests {
         // where another seat's shown card was recorded
         let doc = reader(SPIN).read_from_rgb(&flop_and(&[(0, 444)]));
         assert_eq!(doc["board"].as_array().map(Vec::len), Some(3));
+    }
+}
+
+#[cfg(all(test, feature = "vlm-reader"))]
+mod vlm_gate_tests {
+    use super::*;
+    use serde_json::json;
+
+    // a one-seat M1 doc: pot, seat "1" stack/bet, board, hole.
+    fn doc(pot: f64, stack: f64, bet: f64, board: &[&str], hole: &[&str]) -> Value {
+        json!({
+            "players": [{"id": "1", "stack": stack, "bet": bet, "in_hand": true}],
+            "board": board,
+            "hole": hole,
+            "numbers": {"pot": {"value": pot}},
+        })
+    }
+
+    #[test]
+    fn vlm_template_agree_emits() {
+        // vlm and template agree on cards + money → the gate passes (caller emits the vlm doc).
+        let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &["Ah", "Ad"]);
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).is_ok());
+    }
+
+    #[test]
+    fn vlm_template_money_disagree_abstains() {
+        // vlm pot 0.05, template pot 0.50 → abstain (NEITHER value is emitted).
+        let vlm = doc(0.05, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("pot"), "{err}");
+    }
+
+    #[test]
+    fn vlm_card_disagree_abstains() {
+        // a board card the template read differently from the vlm → abstain (rank-gate).
+        let vlm = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Jd"], &[]);
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).is_err());
+    }
+
+    #[test]
+    fn vlm_money_conservation_violation_abstains() {
+        // sum(stack+bet)+pot inconsistent with table_chips beyond tol → abstain.
+        // stacks+bets = 98 + 2 = 100; pot 0.50 → 100.50, so a claimed total of 1000 violates it.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(1000.0)).unwrap_err();
+        assert!(err.contains("conservation"), "{err}");
+        // …and it holds when the total matches (100 + 0.50).
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_conservation_runs_without_a_template() {
+        // C1: the conservation sub-gate must apply even with NO template (no frame config) — it is a
+        // property of the VLM doc alone. A connector that sets table_chips but reads no templates
+        // must still have its VLM money read conservation-checked.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]); // sum(stack+bet)+pot = 100.50
+        let err = corroborate_vlm(&vlm, None, 0.0, Some(1000.0)).unwrap_err();
+        assert!(err.contains("conservation"), "{err}");
+        assert!(corroborate_vlm(&vlm, None, 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_reader_needs_something_to_corroborate_against() {
+        // C1 + finding-1 load guard: a vlm reader must be able to CROSS-CHECK its money read — either
+        // the template reads money (arg 1) or a table_chips total is set. Card/UI-only config (arg 1
+        // false) with no total means money would run unchecked → refused.
+        assert!(vlm_reader_corroboration_ok("t", false, None).is_err()); // nothing checks money
+        assert!(vlm_reader_corroboration_ok("t", true, None).is_ok()); // template money slots
+        assert!(vlm_reader_corroboration_ok("t", false, Some(100.0)).is_ok()); // conservation total
+    }
+
+    #[test]
+    fn vlm_missing_value_is_disagreement() {
+        // security review (fail-open-corroboration): a value the template read RELIABLY but the VLM
+        // DID NOT report must count as a disagreement (abstain), not a silent pass — otherwise the
+        // VLM could drop a money field or a board card the template saw and slip the gate.
+
+        // (a) the VLM omits the pot the template read.
+        let v_no_pot = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {},
+        });
+        let tmpl = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let err = corroborate_vlm(&v_no_pot, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("pot"), "{err}");
+
+        // (b) the VLM board is SHORTER than the template's (it missed a card the template read).
+        let v_short = doc(0.50, 98.0, 2.0, &["3h", "Kc"], &[]);
+        let t_full = doc(0.50, 98.0, 2.0, &["3h", "Kc", "Qc"], &[]);
+        assert!(corroborate_vlm(&v_short, Some(&t_full), 0.0, None).is_err());
+
+        // (c) the template read money for a seat the VLM does not report at all.
+        let v_one = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": [], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let t_two = json!({
+            "players": [
+                {"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true},
+                {"id": "2", "stack": 50.0, "bet": 0.0, "in_hand": true},
+            ],
+            "board": [], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let err = corroborate_vlm(&v_one, Some(&t_two), 0.0, None).unwrap_err();
+        assert!(err.contains("seat 2"), "{err}");
+    }
+
+    #[test]
+    fn vlm_uncorroborated_money_abstains_without_conservation() {
+        // finding-1 STRICT: a VLM money value the template could NOT read this frame, with no
+        // table_chips total to conservation-check it, has nothing cross-checking it → abstain.
+        // vlm reads pot 0.50 + seat money; the template read the cards but NOT the pot.
+        let vlm = doc(0.50, 98.0, 2.0, &["3h"], &[]);
+        let t_no_pot = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {},
+        });
+        let err = corroborate_vlm(&vlm, Some(&t_no_pot), 0.0, None).unwrap_err();
+        assert!(err.contains("pot") && err.contains("table_chips"), "{err}");
+
+        // a table_chips total IS the backstop: with conservation available, the same read is accepted
+        // (pot 0.50 + stack 98 + bet 2 = 100.50).
+        assert!(corroborate_vlm(&vlm, Some(&t_no_pot), 0.0, Some(100.5)).is_ok());
+    }
+
+    #[test]
+    fn vlm_to_act_disagreement_abstains() {
+        // state-drift: when the template's action-bar probe contradicts the VLM's turn signal, the
+        // read abstains rather than letting a hallucinated turn drive an out-of-turn act.
+        let vlm = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": true,
+        });
+        let tmpl = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": false,
+        });
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("to_act"), "{err}");
+        // agreement is fine.
+        let tmpl_ok = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}}, "to_act": true,
+        });
+        assert!(corroborate_vlm(&vlm, Some(&tmpl_ok), 0.0, None).is_ok());
+    }
+
+    #[test]
+    fn vlm_invented_money_seat_abstains_without_conservation() {
+        // security review (money-gate bypass): the template-seat loop does not visit a VLM seat that
+        // has no template counterpart. A VLM seat carrying money the template never read, with no
+        // conservation total to sum it in, is uncorroborated → abstain.
+        let vlm = json!({
+            "players": [
+                {"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true},
+                {"id": "2", "stack": 50.0, "bet": 0.0, "in_hand": true},
+            ],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let tmpl = json!({
+            "players": [{"id": "1", "stack": 98.0, "bet": 2.0, "in_hand": true}],
+            "board": ["3h"], "hole": [], "numbers": {"pot": {"value": 0.50}},
+        });
+        let err = corroborate_vlm(&vlm, Some(&tmpl), 0.0, None).unwrap_err();
+        assert!(err.contains("seat 2"), "{err}");
+        // with a conservation total the invented seat IS summed in (98+2 + 50+0 + 0.50 = 150.50).
+        assert!(corroborate_vlm(&vlm, Some(&tmpl), 0.0, Some(150.5)).is_ok());
+    }
+}
+
+#[cfg(all(test, feature = "vlm-reader"))]
+mod vlm_control_tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::{Read, Write};
+
+    // ---- pure decision helpers (the money-safety surface), tested directly like plan_actions ----
+
+    #[test]
+    fn raise_size_maps_to_nearest_preset() {
+        assert_eq!(nearest_preset(100.0, 100.0, None), Preset::Pot); // pot-sized -> Pot
+        assert_eq!(nearest_preset(100.0, 52.0, None), Preset::Half); // ~half -> 1/2
+        assert_eq!(nearest_preset(100.0, 75.0, None), Preset::ThreeQuarter); // ~3/4
+        assert_eq!(nearest_preset(100.0, 20.0, None), Preset::Min); // tiny -> Min
+        assert_eq!(nearest_preset(100.0, 1000.0, Some(1000.0)), Preset::AllIn); // shove -> All-In
+        assert_eq!(nearest_preset(0.0, 50.0, None), Preset::Min); // no pot to size against -> Min
+    }
+
+    #[test]
+    fn vlm_raise_abstains_on_unreadable_sizing() {
+        // I2: fail-closed — an unreadable pot or hero stack/bet must abstain (Err), not min-bet.
+        // deep stack (ceiling 900) so a raise-to of 100 is pot-sized, not all-in.
+        let full = json!({
+            "players": [{"id": "1", "stack": 900.0, "bet": 0.0}],
+            "numbers": {"pot": {"value": 100.0}},
+        });
+        assert_eq!(vlm_raise_preset(&full, "1", 100.0).unwrap(), Preset::Pot);
+        // pot missing -> abstain
+        let no_pot = json!({"players": [{"id": "1", "stack": 900.0, "bet": 0.0}]});
+        assert!(vlm_raise_preset(&no_pot, "1", 100.0).is_err());
+        // hero stack missing -> abstain (cannot detect all-in)
+        let no_stack = json!({
+            "players": [{"id": "1", "bet": 0.0}],
+            "numbers": {"pot": {"value": 100.0}},
+        });
+        assert!(vlm_raise_preset(&no_stack, "1", 100.0).is_err());
+    }
+
+    #[test]
+    fn vlm_ground_fold_clicks_point() {
+        // a grounded pixel point becomes a left-click there (the sidecar already rescaled to px).
+        let a = ground_to_action(Some([806.0, 719.0]), None, "the Fold button").unwrap();
+        assert_eq!(
+            a,
+            PlannedAction::Click {
+                x: 806,
+                y: 719,
+                button: MouseButton::Left
+            }
+        );
+    }
+
+    #[test]
+    fn vlm_ground_fail_money_act_abstains() {
+        // /ground returned null AND no geometry fallback configured -> abstain (Err), no click.
+        assert!(ground_to_action(None, None, "the Call or Check button").is_err());
+        // but a configured geometry fallback is used when grounding fails.
+        let rect = RegionInfo {
+            x: 900,
+            y: 700,
+            w: 100,
+            h: 40,
+        };
+        let a = ground_to_action(None, Some(&rect), "the Call or Check button").unwrap();
+        assert_eq!(
+            a,
+            PlannedAction::Click {
+                x: 950,
+                y: 720,
+                button: MouseButton::Left
+            }
+        );
+    }
+
+    #[test]
+    fn vlm_act_verify_mismatch_halts() {
+        // post-click re-read STILL shows hero-to-act with no chips/board change -> NotAdvanced (halt).
+        let before = json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": true});
+        let after = before.clone();
+        assert!(matches!(
+            verify_vlm_act(&before, &after, &Move::Call, "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // …and the action registering (turn passed) verifies.
+        let passed =
+            json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": false});
+        assert!(matches!(
+            verify_vlm_act(&before, &passed, &Move::Call, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_turn_ok_requires_positive_to_act() {
+        // state-drift gate: the vlm act path fires only on a frame that POSITIVELY shows hero's turn.
+        assert!(vlm_turn_ok(&json!({"to_act": true})).is_ok());
+        assert!(vlm_turn_ok(&json!({"to_act": false})).is_err());
+        assert!(vlm_turn_ok(&json!({})).is_err()); // absent/null → fail closed
+    }
+
+    #[test]
+    fn vlm_raise_needs_hero_bet_to_rise() {
+        // insufficient-action-verification: a RAISE is confirmed only when the hero's committed bet
+        // actually rises — a street change alone (board grew) while it is still hero's turn is NOT
+        // proof the raise committed.
+        let before = json!({"players": [{"id": "1", "bet": 2.0}], "board": ["3h"], "to_act": true});
+        let board_only = json!({
+            "players": [{"id": "1", "bet": 2.0}], "board": ["3h", "Kc", "Qc"], "to_act": true,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &board_only, &Move::RaiseTo(20.0), "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // the hero's bet rising IS proof.
+        let bet_rose =
+            json!({"players": [{"id": "1", "bet": 20.0}], "board": ["3h"], "to_act": true});
+        assert!(matches!(
+            verify_vlm_act(&before, &bet_rose, &Move::RaiseTo(20.0), "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_check_that_commits_chips_fails() {
+        // security review: a "check" that moved the hero's chips is an accidental Call — fail even if
+        // the turn then passed (the turn-passed shortcut must NOT rescue it).
+        let before = json!({
+            "players": [{"id": "1", "bet": 0.0, "stack": 100.0}], "board": ["3h"], "to_act": true,
+        });
+        // bet rose AND turn passed (to_act false) — an accidental call on the Check/Call region.
+        let committed = json!({
+            "players": [{"id": "1", "bet": 5.0, "stack": 95.0}], "board": ["3h"], "to_act": false,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &committed, &Move::Check, "1"),
+            VerifyOutcome::NotAdvanced(_)
+        ));
+        // a genuine free check that advances the street is fine.
+        let free = json!({
+            "players": [{"id": "1", "bet": 0.0, "stack": 100.0}],
+            "board": ["3h", "Kc", "Qc"], "to_act": true,
+        });
+        assert!(matches!(
+            verify_vlm_act(&before, &free, &Move::Check, "1"),
+            VerifyOutcome::Advanced
+        ));
+    }
+
+    #[test]
+    fn vlm_toctou_abstains_on_drift() {
+        // security review: a deterministic re-read of the grounding frame must match the pre-act read
+        // or the click abstains — the hand/street/turn moving between read and click is a drift.
+        let before = json!({"board": ["3h", "Kc"], "to_act": true});
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "to_act": true}))
+                .is_ok()
+        );
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "to_act": false}))
+                .is_err()
+        );
+        assert!(
+            frame_still_actionable(&before, &json!({"board": ["3h", "Kc"], "finished": true}))
+                .is_err()
+        );
+        assert!(frame_still_actionable(
+            &before,
+            &json!({"board": ["3h", "Kc", "Qc"], "to_act": true})
+        )
+        .is_err());
+    }
+
+    // ---- the /ground HTTP client (desktop_vlm::ground_point), against a one-shot stub ------------
+
+    /// Bind a loopback TcpListener, answer ONE request with `200 {"point": <point>}`, return the URL.
+    fn stub_ground(point: &str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = format!("{{\"point\": {point}}}");
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes());
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn ground_point_parses_pixel() {
+        let url = stub_ground("[806, 719]");
+        let got = desktop_vlm::ground_point(
+            &url,
+            "/tmp/frame.png",
+            "the Fold button",
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got, Some([806.0, 719.0]));
+    }
+
+    #[test]
+    fn ground_point_null_is_none() {
+        let url = stub_ground("null");
+        let got = desktop_vlm::ground_point(
+            &url,
+            "/tmp/frame.png",
+            "the All-In button",
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(got, None);
+    }
+
+    // ---- loopback enforcement on the control endpoint (SSRF / frame-exfil guard) -----------------
+
+    #[test]
+    fn control_vlm_endpoint_must_be_loopback() {
+        let ok = json!({"source": "vlm", "endpoint": "http://127.0.0.1:8807"});
+        assert!(parse_control_source(ok.as_object().unwrap(), "t").is_ok());
+        let bad = json!({"source": "vlm", "endpoint": "http://10.0.0.5:8807"});
+        assert!(parse_control_source(bad.as_object().unwrap(), "t").is_err());
+    }
+}
+
+#[cfg(all(test, not(feature = "vlm-reader")))]
+mod vlm_control_nofeature_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn control_source_vlm_refuses_without_feature() {
+        let ctl = json!({"source": "vlm"});
+        let err = parse_control_source(ctl.as_object().unwrap(), "t")
+            .expect_err("vlm control source must refuse to parse without the vlm-reader feature");
+        assert!(err.contains("vlm-reader"), "{err}");
     }
 }
