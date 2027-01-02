@@ -18,6 +18,11 @@
 # Seat labels use the F-seat convention "1".."3" (hero = "1"), shared by button / me / players.
 
 name: acr-spin3max
+codec: structured
+game: {variant: nlhe, players: 3, format: tournament}
+# Fail-closed: pinned to reads only. DesktopTransport::build forces Observe when observe_only is set,
+# regardless of --observe, so the act path below cannot commit until its TOCTOU binding (below) lands.
+observe_only: true
 
 transport:
   type: desktop
@@ -204,18 +209,46 @@ transport:
   tracker:
     derive_blinds_from_bets: true
 
-# Field mapping Kestrel reads. me/players/hole/board/sb/bb/ante are offline-gated (recognition);
+# Live-play wiring (kestreld play). The desktop transport exposes two ops: {op: state} reads the
+# table off the screen (regions + templates + tracker-synthesized action log) into the doc the
+# fields below map; {op: act} translates Kestrel's move into clicks/typing (control.targets above)
+# and re-reads to confirm it landed. The table is opened/registered by hand, so flow.start just
+# reads the first state rather than creating a table.
+#
+# SECURITY (act path). This spec is observe_only (enforced in code — forced to Observe), so the act
+# route below is suppressed and cannot commit. It also does not yet bind a decision to the hand id /
+# action count it was computed from, so a stale decision could otherwise click against a changed table
+# (TOCTOU). To enable live acting: thread hand/seq through the act op, make do_act refuse on a mismatch
+# with a fresh pre-click read (plus fold corroboration), THEN drop observe_only — and only with
+# explicit per-run user consent (real money).
+routes:
+  state: { op: state }
+  act:   { op: act, move: "${action}", size: "${num:amount}" }
+
+flow:
+  start: state
+  state: state
+  act:   act
+
+# Field mapping Kestrel reads. me/players/hole/board are offline-gated (recognition);
 # button/to_act/finished are frame-matched by the `ui:` block above (also offline-gradeable once its
 # templates are captured and slots calibrated).
 fields:
   me: { value: "1" }
-  players: { at: /players, items: { id: /id, stack: /stack } }
+  hand: /hand          # tracker-synthesized hand id (new hand => new betting tree)
+  # PRE-BLIND stacks (start_stack), the hand-start stacks the structured codec reconstructs from.
+  players: { at: /players, items: { id: /id, stack: /start_stack } }
   hole: /hole
   board: /board
-  # sb/bb/ante: spin blinds read from the HUD — calibrate the slots above, then uncomment.
-  # sb: /numbers/sb/value
-  # bb: /numbers/bb/value
-  # ante: /numbers/ante/value
+  # sb/bb/ante are NOT mapped: the spin client never shows the blinds, so the tracker derives them
+  # (derive_blinds_from_bets) and bakes the blind posts into the action log below.
   button: /button      # seat id of the dealer button (from ui.button)
   to_act: /to_act      # true when the action bar shows it is hero's turn (from ui.to_act)
   finished: /finished  # true when the hand-finished banner shows (from ui.finished)
+  actions: { at: /actions, items: { player: /player, street: /street, kind: /kind, to: /to } }
+
+# How Kestrel's chosen move maps to the act op (op: act, move/size): fold/check/call/raise are the
+# control.targets above; a raise carries its street-total size.
+answer:
+  actions: { fold: fold, check: check, call: call, raise: raise }
+  amount: to
