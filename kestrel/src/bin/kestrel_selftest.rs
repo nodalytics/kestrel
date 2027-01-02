@@ -12,9 +12,9 @@ use kestrel::core::buckets::{bucket_of, buckets_init};
 use kestrel::core::cfmt;
 use kestrel::core::headsup::{card_str, HUBlueprint};
 use kestrel::core::icm::{icm, icm_mw};
+use kestrel::core::mtt_search::SearchConfig;
+use kestrel::core::mtt_spot::{mtt_decide, NMAction, NMAdvice, NMPlayer, NMSpot};
 use kestrel::core::net::{features, start_equity, strength, Net, TourneyCtx};
-use kestrel::core::ninemax_search::SearchConfig;
-use kestrel::core::ninemax_spot::{ninemax_decide, NMAction, NMAdvice, NMPlayer, NMSpot};
 use kestrel::core::play_rules::{apply_mined_rules, apply_play_rules, parse_mined_rules};
 use kestrel::core::practice::{Answer, PracticeConfig, PracticeSeat, PracticeTournament};
 use kestrel::core::random::{discrete, Mt32, Mt64};
@@ -118,7 +118,7 @@ fn next_permutation(v: &mut [usize]) -> bool {
 }
 
 fn decide(net: &Net, sp: &NMSpot, sc: Option<&SearchConfig>) -> NMAdvice {
-    ninemax_decide(net, sp, sc).unwrap_or_else(|e| NMAdvice {
+    mtt_decide(net, sp, sc).unwrap_or_else(|e| NMAdvice {
         error: e,
         ..Default::default()
     })
@@ -523,7 +523,7 @@ fn run() -> Result<i32, String> {
                 bucket_of(&cs),
             ];
         }
-        // ninemax_decide applies the early-shove rule to its own moves; so does this reference
+        // mtt_decide applies the early-shove rule to its own moves; so does this reference
         let mut adapter = info.rules.clone();
         adapter.early_shove_bb = 15.0;
         let mut t = Table::new(&stacks, &menu, &adapter)?;
@@ -557,7 +557,7 @@ fn run() -> Result<i32, String> {
             let w = format!("hand {hand} decision {rdec}");
             rdec += 1;
             if info.feat_tourney {
-                // as ninemax_decide does (with the model's own mined rules, as it reads them)
+                // as mtt_decide does (with the model's own mined rules, as it reads them)
                 apply_play_rules(&t, i, hole[i][0], hole[i][1], &mut p, info.pro_rules);
                 apply_mined_rules(
                     &t,

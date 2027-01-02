@@ -12,6 +12,7 @@
 //! (2026-12-20-adaptive-ranges). The guarantee is on average over hands and for players like those pros.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
@@ -174,10 +175,39 @@ impl Model {
         })
     }
 
-    /// the shipped model
-    pub fn get() -> &'static Model {
-        static M: OnceLock<Model> = OnceLock::new();
-        M.get_or_init(|| Model::parse(MODEL).expect("the shipped ranges model parses"))
+    /// Resolve the ranges model, installable the way the net models are: an explicit
+    /// `KESTREL_RANGES_MODEL` file path wins; else an installed `<models_dir>/ranges-model.json`;
+    /// else the compiled-in default. A present override that cannot be read or parsed is an
+    /// error — once an operator installs one, we never silently fall back to the default.
+    fn load(models_dir: &Path, env_override: Option<&str>) -> Result<Model, String> {
+        if let Some(p) = env_override.filter(|p| !p.is_empty()) {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| format!("ranges model KESTREL_RANGES_MODEL {p}: {e}"))?;
+            return Model::parse(&text);
+        }
+        let installed = models_dir.join("ranges-model.json");
+        if installed.is_file() {
+            let text = std::fs::read_to_string(&installed)
+                .map_err(|e| format!("ranges model {}: {e}", installed.display()))?;
+            return Model::parse(&text);
+        }
+        Model::parse(MODEL)
+    }
+
+    /// the ranges model: an installed one (see [`Model::load`]) or the shipped default.
+    ///
+    /// Resolved and parsed once. A bad installed or overridden model returns `Err` (surfaced by
+    /// the ranges endpoints) instead of panicking, so a malformed file in the models directory
+    /// cannot crash the request path; the compiled-in default always parses.
+    pub fn get() -> Result<&'static Model, String> {
+        static M: OnceLock<Result<Model, String>> = OnceLock::new();
+        M.get_or_init(|| {
+            let env = std::env::var("KESTREL_RANGES_MODEL").ok();
+            let dir = super::models::default_models_dir();
+            Model::load(Path::new(&dir), env.as_deref())
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
     }
 
     /// P(fold, check/call, bet/raise) for one feature row, as sklearn's HistGradientBoosting computes it
@@ -529,5 +559,40 @@ mod tests {
         assert_eq!(class(card("Ah").unwrap(), card("Kh").unwrap()), "AKs");
         assert_eq!(class(card("2c").unwrap(), card("Ad").unwrap()), "A2o");
         assert_eq!(class(card("7c").unwrap(), card("7d").unwrap()), "77");
+    }
+
+    #[test]
+    fn load_prefers_env_override_then_installed_then_default() {
+        // no override, empty models dir -> the shipped default parses
+        let empty = tempfile::tempdir().unwrap();
+        Model::load(empty.path(), None).expect("bundled default loads");
+
+        // an installed <models_dir>/ranges-model.json is used
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("ranges-model.json"), MODEL).unwrap();
+        Model::load(dir.path(), None).expect("installed model loads");
+
+        // an explicit env-override path wins
+        let f = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        std::fs::write(f.path(), MODEL).unwrap();
+        Model::load(empty.path(), Some(&f.path().to_string_lossy())).expect("override loads");
+
+        // an empty override string is ignored (falls through to the default)
+        Model::load(empty.path(), Some("")).expect("empty override ignored");
+    }
+
+    #[test]
+    fn load_errors_on_bad_override_never_silently_defaults() {
+        let empty = tempfile::tempdir().unwrap();
+        // missing file
+        assert!(Model::load(empty.path(), Some("/no/such/ranges-model.json")).is_err());
+        // present but unparseable JSON
+        let bad = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        std::fs::write(bad.path(), b"{ not valid").unwrap();
+        assert!(Model::load(empty.path(), Some(&bad.path().to_string_lossy())).is_err());
+        // present, valid JSON, wrong format tag
+        let wrong = tempfile::Builder::new().suffix(".json").tempfile().unwrap();
+        std::fs::write(wrong.path(), br#"{"format":"nope"}"#).unwrap();
+        assert!(Model::load(empty.path(), Some(&wrong.path().to_string_lossy())).is_err());
     }
 }

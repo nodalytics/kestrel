@@ -254,6 +254,52 @@ pub fn load_connector(path: &str) -> Result<ConnectorSpec, String> {
                 url_host(url).unwrap_or_else(|| "a number model url that cannot be read".into()),
             );
         }
+        // a `reader.source: vlm` connector POSTs the captured frame + token to a sidecar: refuse a
+        // non-loopback endpoint at check/install time (not only at play), and disclose the host.
+        if tr
+            .get("reader")
+            .and_then(|r| r.get("source"))
+            .and_then(Value::as_str)
+            == Some("vlm")
+        {
+            let endpoint = tr
+                .get("reader")
+                .and_then(|r| r.get("endpoint"))
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807");
+            if !super::desktop::vlm_endpoint_is_loopback(endpoint) {
+                return Err(format!(
+                    "{}: transport.reader.endpoint must be a loopback http URL \
+                     (e.g. http://127.0.0.1:8807), got {endpoint:?}",
+                    c.name
+                ));
+            }
+            c.hosts
+                .push(url_host(endpoint).unwrap_or_else(|| "the vlm sidecar endpoint".into()));
+        }
+        // a `control.source: vlm` connector POSTs the captured frame + token to the grounder
+        // sidecar: same refusal + disclosure as the reader source above.
+        if tr
+            .get("control")
+            .and_then(|c| c.get("source"))
+            .and_then(Value::as_str)
+            == Some("vlm")
+        {
+            let endpoint = tr
+                .get("control")
+                .and_then(|c| c.get("endpoint"))
+                .and_then(Value::as_str)
+                .unwrap_or("http://127.0.0.1:8807");
+            if !super::desktop::vlm_endpoint_is_loopback(endpoint) {
+                return Err(format!(
+                    "{}: transport.control.endpoint must be a loopback http URL \
+                     (e.g. http://127.0.0.1:8807), got {endpoint:?}",
+                    c.name
+                ));
+            }
+            c.hosts
+                .push(url_host(endpoint).unwrap_or_else(|| "the vlm grounder endpoint".into()));
+        }
     } else {
         let ws = value_str(tr, "websocket", "")?; // default worked out first, as the C++ argument is
         let base = value_str(tr, "base_url", &ws)?;
@@ -1312,6 +1358,39 @@ fields:
             r.is_ok(),
             "a desktop op-route connector should load, got {:?}",
             r.err()
+        );
+    }
+
+    /// Regression guard on the SHIPPED data file: connectors/acr-desktop/spin3max.yaml is the
+    /// desktop (in-guest / local-capture) PLAY connector. It must load as a playable structured
+    /// connector, not regress to the codec-less read-only scaffold that `kestreld check`/`play`
+    /// reject with "no codec". Also pins the money-safety invariants the file must keep: the
+    /// in-guest desktop transport and the fail-closed `observe_only`.
+    #[test]
+    fn shipped_desktop_spin3max_loads() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../connectors/acr-desktop/spin3max.yaml"
+        );
+        let c = load_connector(path).expect(
+            "shipped connectors/acr-desktop/spin3max.yaml must load as a playable connector",
+        );
+        assert_eq!(
+            c.codec, "structured",
+            "desktop spin3max must declare a structured codec, not the read-only scaffold"
+        );
+        assert_eq!(c.name, "acr-spin3max");
+        assert_eq!(c.variant, "nlhe");
+        assert_eq!(c.players, 3);
+        assert_eq!(
+            c.raw["transport"]["type"].as_str(),
+            Some("desktop"),
+            "must use the in-guest desktop transport"
+        );
+        assert_eq!(
+            c.raw.get("observe_only").and_then(|v| v.as_bool()),
+            Some(true),
+            "must stay observe_only (fail-closed reads)"
         );
     }
 

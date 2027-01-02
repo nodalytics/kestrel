@@ -7,9 +7,9 @@ use std::path::Path;
 use serde_json::{json, Value};
 
 use kestrel::core::buckets::buckets_init;
+use kestrel::core::mtt_search::SearchConfig;
+use kestrel::core::mtt_spot::{mtt_decide, NMSpot};
 use kestrel::core::net::Net;
-use kestrel::core::ninemax_search::SearchConfig;
-use kestrel::core::ninemax_spot::{ninemax_decide, NMSpot};
 
 /// the spot's "_search" settings, as kestrel_spot_dump reads them
 fn search_config(j: &Value) -> Option<SearchConfig> {
@@ -48,7 +48,7 @@ fn main() {
     let mut res = Vec::new();
     for j in s.as_array().unwrap() {
         let cfg = search_config(j);
-        match NMSpot::from_json(j).and_then(|sp| ninemax_decide(&net, &sp, cfg.as_ref())) {
+        match NMSpot::from_json(j).and_then(|sp| mtt_decide(&net, &sp, cfg.as_ref())) {
             Ok(adv) => {
                 let e: Vec<f64> = adv.embedding.iter().map(|&x| x as f64).collect();
                 res.push(json!({"advice": adv.to_json(), "embedding": e}));

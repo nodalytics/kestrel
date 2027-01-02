@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 
 use super::opponents::OpponentStats;
-use crate::core::ninemax_search::OpponentTilt;
+use crate::core::mtt_search::OpponentTilt;
 use crate::core::random::std_sort;
 
 pub const PROFILE_DIM: usize = 6;
