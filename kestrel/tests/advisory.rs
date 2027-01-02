@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use common::{model, pack, s};
 use kestrel::connectors::connector::load_connector;
-use kestrel::connectors::session::{run_ninemax_session, OnEvent, SessionPlan};
+use kestrel::connectors::session::{run_mtt_session, OnEvent, SessionPlan};
 use kestrel::core::buckets::buckets_init;
 use kestrel::core::net::Net;
 use serde_json::{json, Value};
@@ -111,7 +111,7 @@ fn observe(
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink = events.clone();
     let on_event: OnEvent = Arc::new(move |e| sink.lock().unwrap().push(e));
-    run_ninemax_session(&spec, &plan, &net, None, None, Some(on_event)).expect("the session runs");
+    run_mtt_session(&spec, &plan, &net, None, None, Some(on_event)).expect("the session runs");
     let events = events.lock().unwrap().clone();
     let paths = paths.lock().unwrap().clone();
     (events, paths, dir)
@@ -221,7 +221,7 @@ fn advice_carries_the_reads_and_nothing_is_sent() {
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));
     let sink = events.clone();
     let on_event: OnEvent = Arc::new(move |e| sink.lock().unwrap().push(e));
-    run_ninemax_session(&spec, &plan, &net, None, None, Some(on_event)).expect("the session runs");
+    run_mtt_session(&spec, &plan, &net, None, None, Some(on_event)).expect("the session runs");
 
     let events = events.lock().unwrap();
     let decisions: Vec<&Value> = events.iter().filter(|e| e["type"] == "decision").collect();
