@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use super::advisory::{self, waiting_reason, ModelInputs, Stall};
 use super::codec_acpc::{self, Game};
 use super::connector::{
     make_transport, patient, render, CallError, ConnectorSpec, Transport, Vars,
@@ -791,9 +792,24 @@ struct Nm<'a> {
     db: DbLog,
     log_path: String,
     on_event: Option<OnEvent>,
+    /// observe: the last reason reported for giving no advice (empty once advice is given)
+    waiting: String,
 }
 
 impl Nm<'_> {
+    /// observe: say why this poll gave no advice, when the reason changes, so that silence never passes for
+    /// "the last advice still stands"
+    fn stall(&mut self, observe: bool, why: &Stall, doc: &Value, inputs: &ModelInputs) {
+        if !observe {
+            return;
+        }
+        let reason = waiting_reason(why, doc, inputs);
+        if reason != self.waiting {
+            self.emit(json!({"type": "waiting", "observe": true, "reason": reason}));
+            self.waiting = reason;
+        }
+    }
+
     fn emit(&self, e: Value) {
         if let Some(f) = &self.on_event {
             f(e);
@@ -1097,6 +1113,7 @@ pub fn run_mtt_session(
         db: DbLog::new(plan, &spec.name),
         log_path: open_log(&plan.out_dir),
         on_event: on_event.clone(),
+        waiting: String::new(),
     };
     let mut rng = Mt64::new(plan.seed);
     sum.connector = spec.name.clone();
@@ -1394,6 +1411,8 @@ pub fn run_mtt_session(
             platform_error(&r)?
         };
         if !e.is_empty() {
+            let why = Stall::PlatformError(e.clone());
+            st.stall(plan.observe, &why, &r, &ModelInputs::default());
             sum.errors += 1;
             if sum.errors >= plan.max_errors {
                 sum.stopped = format!("too many platform errors: {e}");
@@ -1467,6 +1486,10 @@ pub fn run_mtt_session(
         let players = at(&r, &fields, "players")?;
         let hand = id_of(&at(&r, &fields, "hand")?);
         let Some(plist) = players.as_array().filter(|_| !hand.is_empty()) else {
+            let why = Stall::NoHand {
+                have_players: players.is_array(),
+            };
+            st.stall(plan.observe, &why, &r, &ModelInputs::default());
             if stream {
                 continue;
             }
@@ -1490,9 +1513,30 @@ pub fn run_mtt_session(
             }
         }
         sp.button = id_of(&at(&r, &fields, "button")?);
-        sp.sb = num(&at(&r, &fields, "sb")?, 0.0);
-        sp.bb = num(&at(&r, &fields, "bb")?, 0.0);
+        // the hand tracker's blinds (read or derived) before a mapped field; 0 when neither has them
+        let blind = |k: &str| -> Result<f64, String> {
+            let v = get(get(&r, "tracker_blinds"), k);
+            Ok(if v.is_null() {
+                num(&at(&r, &fields, k)?, 0.0)
+            } else {
+                num(v, 0.0)
+            })
+        };
+        sp.sb = blind("sb")?;
+        sp.bb = blind("bb")?;
         sp.ante = num(&at(&r, &fields, "ante")?, 0.0);
+        // what the model is given, so a read that became 0 or a seat left out shows in the advice
+        let mut inputs = ModelInputs {
+            sb: sp.sb,
+            bb: sp.bb,
+            ante: sp.ante,
+            pot_bb: None,
+            dropped: plist
+                .iter()
+                .filter(|p| num(get(p, "stack"), 0.0) <= 0.0)
+                .map(|p| id_of(get(p, "id")))
+                .collect(),
+        };
         if hand != st.cur_hand {
             st.close_hand(my_start(&sp), &r, &mut on_hand)?;
             if st.results.len() as i32 >= plan.hands {
@@ -1546,6 +1590,10 @@ pub fn run_mtt_session(
             id_of(&ta) != sp.me && !(ta.is_boolean() && truthy(&ta))
         };
         if not_ours {
+            let why = Stall::NotOurTurn {
+                to_act_unread: !stream && at(&r, &fields, "to_act")?.is_null(),
+            };
+            st.stall(plan.observe, &why, &r, &inputs);
             if stream {
                 continue;
             }
@@ -1554,6 +1602,8 @@ pub fn run_mtt_session(
         }
         let hole = cards(&at(&r, &fields, "hole")?)?;
         if hole.len() != 2 {
+            let why = Stall::NoHole { read: hole.len() };
+            st.stall(plan.observe, &why, &r, &inputs);
             std::thread::sleep(poll);
             continue;
         }
@@ -1640,6 +1690,7 @@ pub fn run_mtt_session(
             }
         );
         if key == acted_at {
+            st.stall(plan.observe, &Stall::AlreadyAdvised, &r, &inputs);
             std::thread::sleep(poll);
             continue;
         }
@@ -1882,6 +1933,11 @@ pub fn run_mtt_session(
             .as_array_mut()
             .expect("a list")
             .push(d);
+        // the raw reads beside the model's view, for a person to check before acting (advisory only)
+        let reads = plan.observe.then(|| {
+            inputs.pot_bb = adv.view["pot_bb"].as_f64();
+            advisory::reads(&r, &inputs)
+        });
         if plan.observe {
             // paper-trading log: the advised action + its options and the spot as the model saw it.
             // The outcome is the subsequent decisions (next advancing `key`) and the hand's record
@@ -1890,7 +1946,7 @@ pub fn run_mtt_session(
                 &format!("{}/observe.jsonl", plan.out_dir),
                 &json!({"type": "decision", "observe": true, "hand": hand, "key": acted_at.clone(),
                         "street": street, "chose": chose, "options": opts, "hole": hole,
-                        "spot": adv.view, "model": plan.model}),
+                        "spot": adv.view, "model": plan.model, "reads": reads}),
             );
         }
         if plan.store.is_some() && !adv.embedding.is_empty() {
@@ -1943,6 +1999,10 @@ pub fn run_mtt_session(
             ev["field_players"] = json!(adv.field_players);
         }
         ev["places"] = json!(places);
+        if let Some(reads) = reads {
+            ev["reads"] = reads;
+        }
+        st.waiting.clear(); // the next wait is news again, whatever its reason
         tag_observe_decision(
             &mut ev,
             plan.observe,

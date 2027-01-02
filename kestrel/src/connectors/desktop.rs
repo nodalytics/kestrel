@@ -1729,7 +1729,7 @@ fn effective_mode(observe_only: bool, requested: RunMode) -> RunMode {
 /// `load_connector` rejects a malformed value outright so a user gets a clear error; this keeps the
 /// transport safe even when built directly from a spec that skipped that check — the read-only
 /// capture example, or the dry-run path.
-fn observe_only_flag(raw: &Value) -> bool {
+pub(super) fn observe_only_flag(raw: &Value) -> bool {
     match raw.get("observe_only") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -3500,7 +3500,7 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 }
 
 /// advance the tracker with this frame and write its outputs back into the doc ADDITIVELY: `hand`
-/// (string|null), `actions` (array), and each `players[i].start_stack` set to the frozen pre-blind
+/// (string|null), `actions` (array), `tracker_blinds` (`{sb, bb}`|null), `tracker` (its verdict, for the advisory output), and each `players[i].start_stack` set to the frozen pre-blind
 /// value (null until a clean hand). Nothing else in the doc changes.
 ///
 /// Two money-safety invariants (security review):
@@ -3514,22 +3514,37 @@ fn actions_to_json(actions: &[SynthAction]) -> Value {
 ///    idles instead of acting on a log that contradicts the chips on the table.
 fn emit_tracker(doc: &mut Value, tracker: &mut HandTracker) {
     // an unknown board would parse as an empty one, i.e. pre-flop: the tracker does not see it
-    let outcome = if board_unknown(doc) {
+    let unknown = board_unknown(doc);
+    let outcome = if unknown {
         tracker.skip_frame()
     } else {
         tracker.observe(&FrameState::parse(doc))
     };
+    // why there is or is not a hand, for the advisory output
+    doc["tracker"] = json!(match outcome {
+        _ if unknown => "board_unread",
+        FrameOutcome::NewHand => "new_hand",
+        FrameOutcome::Reconciled => "reconciled",
+        FrameOutcome::Inconclusive => "inconclusive",
+        FrameOutcome::Failed => "failed",
+        FrameOutcome::NoHand => "no_hand",
+    });
     if matches!(outcome, FrameOutcome::NewHand | FrameOutcome::Reconciled) {
         // ONLY a positively reconciled frame (everything needed was read AND checked) surfaces a
         // hand/actions the session may act on.
         doc["hand"] = tracker.hand_id().map_or(Value::Null, |h| json!(h));
         doc["actions"] = actions_to_json(tracker.actions());
+        // the hand's blinds, read or derived: a client that never shows them has no other source
+        doc["tracker_blinds"] = tracker
+            .blinds()
+            .map_or(Value::Null, |(sb, bb)| json!({"sb": sb, "bb": bb}));
     } else {
         // Inconclusive (a felt read missing/partial — unverified), Failed (contradicts the felt) or
         // NoHand: withhold the decision inputs so the session idles on a null hand rather than
         // acting on a log that was not positively reconciled (three-state money-safety invariant).
         doc["hand"] = Value::Null;
         doc["actions"] = json!([]);
+        doc["tracker_blinds"] = Value::Null;
     }
     if let Some(arr) = doc.get_mut("players").and_then(Value::as_array_mut) {
         for entry in arr.iter_mut() {
@@ -5023,6 +5038,25 @@ mod observe_tests {
     }
 
     #[test]
+    fn the_tracker_verdict_is_recorded_in_the_doc() {
+        // advisory mode says WHY there is no hand, so the doc has to carry the verdict
+        let mut tracker = HandTracker::default();
+        let mut doc = json!({});
+        emit_tracker(&mut doc, &mut tracker);
+        assert_eq!(doc["hand"], Value::Null);
+        assert!(
+            matches!(
+                doc["tracker"].as_str(),
+                Some("no_hand" | "inconclusive" | "failed")
+            ),
+            "{doc}"
+        );
+        let mut doc = json!({"board": null});
+        emit_tracker(&mut doc, &mut tracker);
+        assert_eq!(doc["tracker"], json!("board_unread"));
+    }
+
+    #[test]
     fn observe_only_flag_fails_closed() {
         assert!(!observe_only_flag(&json!({}))); // absent
         assert!(!observe_only_flag(&json!({ "observe_only": false })));
@@ -5856,6 +5890,52 @@ mod operate_tests {
             "an unreconciled frame emits no hand"
         );
         assert_eq!(d2["actions"], json!([]), "and no actions to act on");
+    }
+
+    /// a fresh 3-max deal whose blinds the client never shows: button seat 1, seats 2 and 3 posting
+    fn blindless_deal(sb_stack: f64, sb: f64, bb_stack: f64, bb: f64) -> Value {
+        let mut d = shaped_preflop(200.0, 0.0, sb_stack, sb, bb_stack, bb, sb + bb);
+        let n = d["numbers"].as_object_mut().unwrap();
+        n.remove("sb");
+        n.remove("bb");
+        d
+    }
+
+    #[test]
+    fn emit_tracker_reports_the_derived_blinds_of_an_actionable_hand_only() {
+        let mut tracker = HandTracker::default().derive_blinds_from_bets(true);
+        let mut d1 = blindless_deal(95.0, 5.0, 90.0, 10.0);
+        emit_tracker(&mut d1, &mut tracker);
+        assert_eq!(d1["hand"], json!("1"));
+        assert_eq!(d1["tracker_blinds"], json!({"sb": 5.0, "bb": 10.0}));
+        // a raise: the bets in front change, the hand's blinds do not
+        let mut d2 = blindless_deal(95.0, 5.0, 90.0, 10.0);
+        d2["players"][2]["stack"] = json!(40.0);
+        d2["players"][2]["bet"] = json!(60.0);
+        d2["numbers"]["pot"]["value"] = json!(65.0);
+        emit_tracker(&mut d2, &mut tracker);
+        assert_eq!(d2["hand"], json!("1"));
+        assert_eq!(d2["tracker_blinds"], json!({"sb": 5.0, "bb": 10.0}));
+        // an unverified frame carries none
+        let mut d3 = d2.clone();
+        d3["players"][1]["stack"] = Value::Null;
+        emit_tracker(&mut d3, &mut tracker);
+        assert_eq!(d3["hand"], Value::Null);
+        assert_eq!(d3["tracker_blinds"], Value::Null);
+    }
+
+    #[test]
+    fn emit_tracker_reports_no_derived_blinds_when_a_blind_seat_is_all_in() {
+        // an all-in post may be short of the level, so the bet in front is not the blind
+        for mut d in [
+            blindless_deal(95.0, 5.0, 0.0, 8.0),
+            blindless_deal(0.0, 3.0, 90.0, 10.0),
+        ] {
+            let mut tracker = HandTracker::default().derive_blinds_from_bets(true);
+            emit_tracker(&mut d, &mut tracker);
+            assert_eq!(d["hand"], json!("1"), "the hand is still tracked");
+            assert_eq!(d["tracker_blinds"], Value::Null, "{d}");
+        }
     }
 
     #[test]

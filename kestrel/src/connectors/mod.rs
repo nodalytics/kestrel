@@ -1,5 +1,6 @@
 //! The connectors, ported from the C++ `connectors/` (research/kestrel-cpp/PORTING.md lists what is ported).
 
+pub mod advisory;
 pub mod behaviour;
 pub mod card_assign;
 pub mod card_detect;
