@@ -6,8 +6,8 @@ use std::path::Path;
 
 use kestrel::core::buckets::{bucket_of, buckets_init};
 use kestrel::core::icm::{end_stacks, icm};
+use kestrel::core::mtt_search::{mtt_search, OppDecision, SearchConfig};
 use kestrel::core::net::{end_equity, features, start_equity, strength, Net, TourneyCtx};
-use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
 use kestrel::core::random::{discrete, Mt64};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -73,7 +73,7 @@ fn part_bounty(c: &mut Checks, data: &str) -> Result<(), String> {
                 min_ess: 0.0,
                 ..Default::default()
             };
-            let r = ninemax_search(&net, &sp.t, &sp.ctx, &sp.hist, sp.hero, [0, 5], &[], &cfg)?;
+            let r = mtt_search(&net, &sp.t, &sp.ctx, &sp.hist, sp.hero, [0, 5], &[], &cfg)?;
             let mut f = sp.t.clone();
             f.step(0)?;
             let st0: Vec<f64> = sp.t.stack.iter().map(|&x| x as f64).collect();
@@ -204,7 +204,7 @@ fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Re
         };
         for floor in [0.0, 1.01] {
             cfg.min_ess = floor;
-            let r = ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?;
+            let r = mtt_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?;
             let st = s.t.street();
             let nb = [0usize, 3, 4, 5];
             let mut cards = vec![s.hole[0], s.hole[1]];
@@ -241,7 +241,7 @@ fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Re
             samples: 256,
             ..Default::default()
         };
-        let r = ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &d)?;
+        let r = mtt_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &d)?;
         println!(
             "    spot ess {:.1} of 256: {}",
             r.ess,
@@ -272,9 +272,7 @@ fn part_ess_crn(c: &mut Checks, data: &str, nspots: usize, repeats: usize) -> Re
                     rollout_seed: 1000 + k as u64,
                     ..Default::default()
                 };
-                q.push(
-                    ninemax_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?.q,
-                );
+                q.push(mtt_search(&net, &s.t, &s.ctx, &s.hist, s.hero, s.hole, &s.board, &cfg)?.q);
             }
             for a in 0..q[0].len() {
                 for b in a + 1..q[0].len() {

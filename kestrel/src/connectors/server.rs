@@ -23,7 +23,7 @@ use super::json_util::{
 };
 use super::observe_score::PaperTrade;
 use super::opponents::{self, OpponentBook};
-use super::session::{run_ninemax_session, run_session, OnEvent, SessionPlan};
+use super::session::{run_mtt_session, run_session, OnEvent, SessionPlan};
 use super::store::{Store, WriteErrors};
 use crate::core::buckets::buckets_init;
 use crate::core::headsup::{
@@ -33,9 +33,9 @@ use crate::core::hu_hand::play_hand;
 use crate::core::icm::{icm, icm_mw};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
 use crate::core::models::{default_models_dir, list_models, sha256_file, verify_model};
+use crate::core::mtt_search::SearchConfig;
+use crate::core::mtt_spot::{mtt_decide, NMSpot};
 use crate::core::net::Net;
-use crate::core::ninemax_search::SearchConfig;
-use crate::core::ninemax_spot::{ninemax_decide, NMSpot};
 use crate::core::practice::{
     practice_mismatch, raise_json, Answer, HeadsUp, PracticeConfig, PracticeSeat,
     PracticeTournament,
@@ -1848,7 +1848,7 @@ fn table_thread(
     });
     let stop = Some(t.stop.clone());
     let r = match &engine {
-        Err(net) => run_ninemax_session(&t.spec, &plan, net, None, stop, Some(on_event)),
+        Err(net) => run_mtt_session(&t.spec, &plan, net, None, stop, Some(on_event)),
         Ok(e) => run_session(&t.spec, &plan, e, None, stop, Some(on_event)),
     };
     match r {
@@ -3017,7 +3017,7 @@ fn decide(c: &Ctx, _: &Arc<Ctx>, req: &mut Request, res: &mut Response) -> Res {
             buckets_init(Path::new(&c.o.pack))?;
             let net = c.engines.net(&m.1)?;
             let sp = NMSpot::from_json(&b)?;
-            let adv = ninemax_decide(&net, &sp, if solver == "none" { None } else { Some(&sc) })?;
+            let adv = mtt_decide(&net, &sp, if solver == "none" { None } else { Some(&sc) })?;
             let mut j = adv.to_json();
             j["model"] = json!(model);
             j["solver"] = json!(solver);

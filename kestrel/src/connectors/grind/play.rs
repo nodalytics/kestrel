@@ -6,7 +6,7 @@
 //! `Transport` trait, plugs in without a change here. The function is generic
 //! over the session driver (`play`), so it unit-tests against a mock transport
 //! with no model/pack/client/money — production wires `play` to
-//! `run_ninemax_session`.
+//! `run_mtt_session`.
 //!
 //! ## Transport contract this expects (for the operate half)
 //! The connector spec declares two flow steps naming two routes:
@@ -105,7 +105,7 @@ where
     // SEAT (sit + buy in): a failure aborts before any play — nothing committed.
     t.call(&routes.seat, &vars)
         .map_err(|e| format!("seat '{}': {e}", cand.name))?;
-    // PLAY the session (injected; production = run_ninemax_session, its own transport).
+    // PLAY the session (injected; production = run_mtt_session, its own transport).
     if let Err(e) = play(cand) {
         // best-effort leave so we never sit idle at a live table; keep the play error.
         let _ = t.call(&routes.leave, &vars);

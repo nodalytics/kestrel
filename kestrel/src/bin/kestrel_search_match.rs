@@ -17,8 +17,8 @@ use kestrel::cards::eval::evaluate_7cards;
 use kestrel::core::buckets::{bucket_of, buckets_init};
 use kestrel::core::cfmt;
 use kestrel::core::icm::{end_stacks, icm};
+use kestrel::core::mtt_search::{mtt_search, OppDecision, SearchConfig};
 use kestrel::core::net::{features, start_equity, strength, Net, TourneyCtx};
-use kestrel::core::ninemax_search::{ninemax_search, OppDecision, SearchConfig};
 use kestrel::core::random::{Mt64, Normal};
 use kestrel::core::table::{Menu, Table, BB};
 
@@ -204,7 +204,7 @@ fn play(
                     ..sc.clone()
                 };
                 let t0 = Instant::now();
-                let r = ninemax_search(
+                let r = mtt_search(
                     net,
                     &t,
                     &g.ctx,

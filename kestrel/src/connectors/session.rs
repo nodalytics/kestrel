@@ -26,11 +26,11 @@ use super::store::{Spot, Store, WriteErrors};
 use super::yaml::stod;
 use crate::core::headsup::{HUBlueprint, HUOption};
 use crate::core::luck::{luck_estimate, luck_hand, LuckHand};
-use crate::core::net::Net;
-use crate::core::ninemax_search::SearchConfig;
-use crate::core::ninemax_spot::{
-    concede_action, ninemax_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta,
+use crate::core::mtt_search::SearchConfig;
+use crate::core::mtt_spot::{
+    concede_action, mtt_decide, NMAction, NMOption, NMPlayer, NMSpot, ResolveDelta,
 };
+use crate::core::net::Net;
 use crate::core::play_rules::{open_bet_rate, postflop_aggression, shove_rate};
 use crate::core::random::{discrete, Mt64};
 
@@ -986,7 +986,7 @@ fn tag_observe_decision(
 }
 
 /// a 2-9 handed table (codec structured) played by a 9-max tournament network
-pub fn run_ninemax_session(
+pub fn run_mtt_session(
     spec: &ConnectorSpec,
     plan: &SessionPlan,
     net: &Net,
@@ -1741,7 +1741,7 @@ pub fn run_ninemax_session(
         if search_on && sc.samples <= 0 {
             sc.samples = SearchConfig::default().samples;
         }
-        let mut adv = ninemax_decide(net, &sp, if search_on { Some(&sc) } else { None })?;
+        let mut adv = mtt_decide(net, &sp, if search_on { Some(&sc) } else { None })?;
         if plan.collude_concede && pinned {
             if let Some(action) = concede_action(net, &sp, &adv.options) {
                 if let Some(o) = adv.options.iter().find(|o| o.action == action) {
