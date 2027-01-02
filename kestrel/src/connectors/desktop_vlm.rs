@@ -55,7 +55,10 @@ pub fn read_doc(
     // With redirects disabled a 3xx is returned as a normal response: require exactly 200 so a
     // sidecar that answers with anything but a read is an error, not a parsed body.
     if resp.status() != 200 {
-        return Err(format!("vlm sidecar returned HTTP {}", resp.status().as_u16()));
+        return Err(format!(
+            "vlm sidecar returned HTTP {}",
+            resp.status().as_u16()
+        ));
     }
     let text = resp
         .body_mut()
@@ -107,7 +110,10 @@ pub fn ground_point(
         .send(body.as_str())
         .map_err(|e| format!("vlm sidecar request failed: {e}"))?;
     if resp.status() != 200 {
-        return Err(format!("vlm sidecar returned HTTP {}", resp.status().as_u16()));
+        return Err(format!(
+            "vlm sidecar returned HTTP {}",
+            resp.status().as_u16()
+        ));
     }
     let text = resp
         .body_mut()
@@ -134,7 +140,9 @@ pub fn ground_point(
         .as_f64()
         .ok_or_else(|| "vlm sidecar 'point' y is not a number".to_string())?;
     if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
-        return Err(format!("vlm sidecar 'point' [{x}, {y}] is not a valid pixel"));
+        return Err(format!(
+            "vlm sidecar 'point' [{x}, {y}] is not a valid pixel"
+        ));
     }
     Ok(Some([x, y]))
 }

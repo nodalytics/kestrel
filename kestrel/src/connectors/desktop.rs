@@ -594,7 +594,11 @@ fn parse_reader_source(
             .as_object()
             .ok_or_else(|| format!("{name}: transport.reader must be an object"))?,
     };
-    match reader.get("source").and_then(Value::as_str).unwrap_or("template") {
+    match reader
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("template")
+    {
         "template" => Ok(ReaderSource::Template),
         "vlm" => {
             #[cfg(feature = "vlm-reader")]
@@ -771,7 +775,7 @@ fn corroborate_vlm(
 
 /// Money-safety load guard for a `reader.source: vlm` connector: a VLM money read must have SOMETHING
 /// to cross-check it against — either template frame config (so [`corroborate_vlm`] can compare money
-/// + cards) or a `table_chips` total (so the conservation sub-gate applies). A `vlm` reader with
+/// and cards) or a `table_chips` total (so the conservation sub-gate applies). A `vlm` reader with
 /// NEITHER would emit the VLM's stacks/bets/pot wholly unchecked — the design's rejected "VLM-solo"
 /// anti-goal — so it is refused at load.
 #[cfg(feature = "vlm-reader")]
@@ -2273,7 +2277,11 @@ impl DesktopTransport {
         // the target phrase to ground, its geometry fallback, and a human label. A raise picks the
         // nearest preset from the pot + the hero's committable ceiling (stack + chips in front).
         let (target_phrase, fallback, label): (String, Option<&RegionInfo>, String) = match mv {
-            Move::Fold => ("the Fold button".into(), targets.fold.as_ref(), "fold".into()),
+            Move::Fold => (
+                "the Fold button".into(),
+                targets.fold.as_ref(),
+                "fold".into(),
+            ),
             Move::Check => (
                 "the Call or Check button".into(),
                 targets.check.as_ref(),
@@ -2292,7 +2300,11 @@ impl DesktopTransport {
                 // and does not encode the chosen preset, so a grounding miss clicking it would commit a
                 // wrong-sized bet. Pass None → `ground_to_action` abstains if the preset button is not
                 // grounded (security review: fail-open-fallback).
-                (preset.phrase().to_string(), None, format!("raise→{preset:?}"))
+                (
+                    preset.phrase().to_string(),
+                    None,
+                    format!("raise→{preset:?}"),
+                )
             }
         };
 
@@ -2327,9 +2339,9 @@ impl DesktopTransport {
                 "grounded": grounded.is_some(),
                 "after": after,
             })),
-            VerifyOutcome::NotAdvanced(why) => {
-                Err(format!("vlm act `{label}` dispatched but NOT verified: {why}"))
-            }
+            VerifyOutcome::NotAdvanced(why) => Err(format!(
+                "vlm act `{label}` dispatched but NOT verified: {why}"
+            )),
         }
     }
 }
@@ -4131,7 +4143,7 @@ fn nearest_preset(pot: f64, to: f64, stack: Option<f64>) -> Preset {
             return Preset::AllIn;
         }
     }
-    if !(pot > 0.0) {
+    if !pot.is_finite() || pot <= 0.0 {
         return Preset::Min;
     }
     let frac = to / pot;
@@ -5099,7 +5111,7 @@ mod operate_tests {
         assert_eq!(hero, "1"); // default = first seat
         assert_eq!(tol, 1.0);
         assert!(matches!(source, ControlSource::Geometry)); // default source
-        // no control section ⇒ read-only (None), hero defaults to the first seat.
+                                                            // no control section ⇒ read-only (None), hero defaults to the first seat.
         let (none, hero2, _, _) =
             parse_control(json!({"seats": [{"id": "3"}]}).as_object().unwrap(), "t").unwrap();
         assert!(none.is_none());
@@ -5310,7 +5322,11 @@ mod operate_tests {
     #[test]
     fn vlm_sidecar_down_abstains() {
         // a down / erroring / slow sidecar fails the state op closed — never a template-derived doc.
-        for resp in [StubResp::ConnRefused, StubResp::Status(503), StubResp::Timeout] {
+        for resp in [
+            StubResp::ConnRefused,
+            StubResp::Status(503),
+            StubResp::Timeout,
+        ] {
             let addr = stub_sidecar(resp.clone());
             let mut t = vlm_transport(addr, std::time::Duration::from_millis(400));
             let r = t.call(&json!({"op": "state"}), &Vars::new());
@@ -7620,7 +7636,14 @@ mod vlm_control_tests {
             h: 40,
         };
         let a = ground_to_action(None, Some(&rect), "the Call or Check button").unwrap();
-        assert_eq!(a, PlannedAction::Click { x: 950, y: 720, button: MouseButton::Left });
+        assert_eq!(
+            a,
+            PlannedAction::Click {
+                x: 950,
+                y: 720,
+                button: MouseButton::Left
+            }
+        );
     }
 
     #[test]
@@ -7633,7 +7656,8 @@ mod vlm_control_tests {
             VerifyOutcome::NotAdvanced(_)
         ));
         // …and the action registering (turn passed) verifies.
-        let passed = json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": false});
+        let passed =
+            json!({"players": [{"id": "1", "bet": 0.0}], "board": ["3h"], "to_act": false});
         assert!(matches!(
             verify_vlm_act(&before, &passed, &Move::Call, "1"),
             VerifyOutcome::Advanced
@@ -7710,8 +7734,7 @@ mod vlm_control_nofeature_tests {
     fn control_source_vlm_refuses_without_feature() {
         let ctl = json!({"source": "vlm"});
         let err = parse_control_source(ctl.as_object().unwrap(), "t")
-            .err()
-            .expect("vlm control source must refuse to parse without the vlm-reader feature");
+            .expect_err("vlm control source must refuse to parse without the vlm-reader feature");
         assert!(err.contains("vlm-reader"), "{err}");
     }
 }

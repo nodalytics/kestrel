@@ -6,7 +6,10 @@
 
 use std::collections::BTreeSet;
 
-use image::{imageops, GrayImage};
+use image::GrayImage;
+// `imageops` is used only by `preprocess_line`, which is gated the same way.
+#[cfg(any(feature = "neural-reader", test))]
+use image::imageops;
 
 #[cfg(feature = "neural-reader")]
 pub use runtime::OrtLineReader;
